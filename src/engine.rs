@@ -57,9 +57,7 @@ pub enum SourceInput {
     Bytes(Vec<u8>),
 }
 
-pub struct Backend {
-    pub model: ultralytics_inference::YOLOModel,
-}
+pub use crate::runtime::Backend;
 
 pub struct SlotInner {
     pub state: ModelState,
@@ -596,19 +594,13 @@ impl Engine {
             return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
         }
         let (h, w) = (slot.manifest.profile_data.input.height as usize, slot.manifest.profile_data.input.width as usize);
-        let config = ultralytics_inference::InferenceConfig::new()
-            .with_imgsz(h, w)
-            .with_device(ultralytics_inference::Device::Cpu)
-            .with_save(false)
-            .with_rect(false);
-        let model = ultralytics_inference::YOLOModel::load_with_config(&slot.onnx_path, config).map_err(|e| {
-            let msg = e.to_string();
-            match e {
-                ultralytics_inference::InferenceError::Io(_) => LoadFail::Transient(msg),
-                _ => LoadFail::Terminal(pb::ModelFailureReason::Backend, msg),
+        Backend::load(&slot.onnx_path, h, w, 1).map_err(|(terminal, msg)| {
+            if terminal {
+                LoadFail::Terminal(pb::ModelFailureReason::Backend, msg)
+            } else {
+                LoadFail::Transient(msg)
             }
-        })?;
-        Ok(Backend { model })
+        })
     }
 
     fn evict_if_needed(&self, current: &Arc<ModelSlot>) -> Result<(), String> {
@@ -1265,17 +1257,13 @@ fn run_inference(
         for (i, t) in tensors.iter().enumerate() {
             buf[i * per..(i + 1) * per].copy_from_slice(t);
         }
-        let input = ndarray::Array4::from_shape_vec((n, 3, target_h as usize, target_w as usize), buf)
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("tensor shape error: {e}")))?;
-        let outs = run_session(session, input)?;
+        let outs = run_session(session, &buf, &[n, 3, target_h as usize, target_w as usize])?;
         for _ in 0..n {
             raw_outputs.push(map_outputs(slot, &outs, Some(n)));
         }
     } else {
         for t in &tensors {
-            let input = ndarray::Array4::from_shape_vec((1, 3, target_h as usize, target_w as usize), t.clone())
-                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("tensor shape error: {e}")))?;
-            let outs = run_session(session, input)?;
+            let outs = run_session(session, t, &[1, 3, target_h as usize, target_w as usize])?;
             raw_outputs.push(map_outputs(slot, &outs, Some(1)));
         }
     }
@@ -1341,16 +1329,17 @@ fn run_inference(
 
 fn run_session(
     session: &Arc<Mutex<Backend>>,
-    input: ndarray::Array4<f32>,
+    input: &[f32],
+    shape: &[usize],
 ) -> CResult<Vec<(String, Vec<usize>, Vec<f32>)>> {
     let sess = session.clone();
+    let shape = shape.to_vec();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut guard = sess.lock().unwrap_or_else(|e| e.into_inner());
-        guard.model.run_raw(&input)
+        guard.run(input, &shape)
     }));
     match res {
-        Ok(Ok(outs)) => Ok(outs),
-        Ok(Err(e)) => Err(CErr::new(Code::EngineUnavailable, format!("inference failed: {e}"))),
+        Ok(r) => r,
         Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
     }
 }

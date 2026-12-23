@@ -7,6 +7,7 @@ pub mod imaging;
 pub mod manifest;
 pub mod onnx_check;
 pub mod proto;
+pub mod runtime;
 pub mod service;
 pub mod shm;
 pub mod validate;

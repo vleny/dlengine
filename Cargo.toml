@@ -3,14 +3,13 @@ name = "dlengine"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Vleny inference engine (gRPC, Rust, ultralytics-inference)"
+description = "Vleny inference engine (gRPC, Rust, ONNX Runtime)"
 
 [[bin]]
 name = "dlengine"
 path = "src/main.rs"
 
 [dependencies]
-ultralytics-inference = { path = "vendor/ultralytics-inference", default-features = false }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "half", "tls-native", "num-complex"] }
 tonic = "0.14"
 tonic-prost = "0.14"
@@ -29,7 +28,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2", "
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
 hayro-jpeg2000 = { version = "0.6", features = ["image"], default-features = false }
 rand = "0.9"
-ndarray = "0.17"
 bytemuck = "1"
 libc = "0.2"
 tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
