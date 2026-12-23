@@ -1,79 +1,195 @@
 # dlengine
 
-dlengine 是 Vleny 深度学习推理规范（[vleny/dl-specifications](https://github.com/vleny/dl-specifications)）的引擎实现。它以独立进程运行，通过 gRPC 向同机调用方提供模型生命周期管理与结构化推理服务：调用方只声明模型意图并提交图像，加载、预热、预处理、推理、解码与坐标还原全部由引擎完成。
+Vleny 推理引擎（Rust crate `dlengine` 0.1.0）：以独立进程运行，通过 gRPC `dl.engine.v1.InferenceService` 仅向同机调用方提供模型登记/加载与推理。线格式定义见 [`proto/dl/engine/v1/inference.proto`](proto/dl/engine/v1/inference.proto)，字段语义以 proto 注释为准；完整协议见 `vleny/dl-specifications` 规范文档（本仓库未内置，路径 [需确认]）。
 
-## 快速开始
+## 定位与边界
+
+- 仅监听 loopback 明文 TCP（`127.0.0.1` 或 `::1`）；非回环地址拒绝启动（exit 1）；不支持 TLS。
+- `RegisterShmPool` 与 shm 载荷仅接受回环连接；`RegisterShmPool` 由运行时传输层调用，业务调用方不得直接调用。
+- 支持 Profile：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`；`profile_version` 主版本必须为 1，否则返回 `UNKNOWN_PROFILE`。
+- 模型包 `.vlenym` 为 ZIP：必须含 `manifest.json`、`model.onnx`（仅 ZSTD 压缩，解压后 ≤4 GiB），可选 `extra/*`；其他顶层条目拒绝；manifest 的 `model.sha256` 必须等于解压后 `model.onnx` 的 SHA-256。
+- ONNX 图约束：默认域 opset 1–23；禁止 external data；恰有 1 个非 initializer 输入；输入 float32、rank 4、静态 batch 只能为 1、静态通道必须为 3、静态 H/W 必须等于 `profile_data.input`；输出 float32、静态 batch 只能为 1；绑定角色齐全且与任务匹配。
+
+## 30 秒跑通
 
 ```bash
 cargo build --release
 ./target/release/dlengine --listen 127.0.0.1:0 --endpoint /absolute/path/engine-endpoint.json
 ```
 
-进程就绪后发布 `engine-endpoint.json`，声明协议包 `dl.engine.v1`、传输方式与地址；退出时自动删除。同机客户端按该文件连接 `dl.engine.v1.InferenceService` 即可，无需约定端口。
+- 构建：Rust edition 2021；`protoc` 由 `protoc-bin-vendored` 提供（设置了 `PROTOC` 时改用外部 `protoc`）；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
+- 启动：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
-运行前把 ONNX Runtime 官方运行库放到 `dlengine.exe` 同目录（见[部署](#部署)）；构建阶段不下载也不链接 ONNX Runtime。
+```json
+{"endpoint_version":1,"proto_package":"dl.engine.v1","transport":"tcp","address":"127.0.0.1:<port>","tls":{"enabled":false}}
+```
 
-常用选项：
+- 客户端读取该文件连接 `dl.engine.v1.InferenceService`，无需约定端口。仅 Ctrl-C 优雅退出时删除端点文件；强杀或崩溃不删。
+- 运行时依赖：ONNX Runtime 动态库按 `ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时才懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
-| 选项 | 说明 |
+## 常见场景
+
+### 登记、预检与卸载
+
+- `LoadModel`（客户端流）：首帧 `model_id` 非空且 ≤256 字节，source 二选一：
+  - `path`：流内仅一帧，路径非空；
+  - `package_chunk`：每块 1 B–1 MiB，后续帧 `model_id` 必须一致且不得混用分支。
+  - 调用内同步完成包结构、manifest、Profile、ONNX 图校验，持久化私有副本（`<state_dir>/models/<hash>/` 下 `model.onnx`、`package.vlenym`、`meta.json`），随后返回并在后台加载/预热；**返回不代表已 `READY`**。
+  - 同 `model_id` 且 sha256 与 manifest 语义一致时幂等返回；不一致返回 `MODEL_ID_CONFLICT`。模型已处于终态 `MODEL_STATE_ERROR` 时直接返回 `MODEL_FAILED`（先于 source 读取与包校验）。
+- `InspectModel`（客户端流）：source 规则同 `LoadModel`，无 `model_id`；只校验 ZIP 条目名规则、manifest 壳与 Profile 解析，不解压校验 `model.onnx`，结果非权威。
+- `UnloadModel`：`model_id` 为空或 >256 字节返回 `BAD_INPUT`；不存在的 `model_id` 静默成功；存在则移除模型、删除持久化副本，并清除终态错误。
+
+### 三种推理入口
+
+- `Infer`（一元）：错误以 gRPC 非 OK 状态返回，`google.rpc.Status.details` 内含 `type.googleapis.com/dl.engine.v1.EngineError`；`request_id` 原样回显（未设为空串）。
+- `InferStream`（双向流）：每帧必须带非空 `request_id`（≤256 字节）；同一流内 in-flight 的 `request_id` 重复返回帧级 `BAD_INPUT`；每流最多 64 帧 in-flight；**响应顺序不保证与请求帧一致**；帧级错误放在 `InferResponse.error`（不结束流）；客户端半关闭后等待在途响应写完再结束。
+- `Submit` + `Collect`（异步集合）：
+  - `Submit`：`collection_id` 非空且 ≤256 字节；`request` 必填；显式 `request_id` ≤256 字节且在集合内幂等（重复提交返回首次受理的 `SubmitResponse`）；未提供时生成 `auto-<16 位十六进制>`；集合已 sealed/consumed 返回 `COLLECTION_CONFLICT`；单集合上限 4096，全局 pending 上限 4096、结果字节上限 512 MiB，超限返回 `ENGINE_UNAVAILABLE`；空闲 600 秒的集合过期。
+  - `Collect`：`expected_count` ≥1；同一集合同时只允许一个 `Collect`（否则 `COLLECTION_CONFLICT`）；`expected_count` 与已 sealed 值不符或已受理数超过 `expected_count` 返回 `BAD_INPUT`；按受理顺序流式返回终态结果（含错误帧）；完整取回后集合置 consumed。
+
+### 推理请求
+
+- `items` 1–64 项；可选 `sha256` 须为 64 位小写十六进制并与登记值一致，否则 `BAD_INPUT` / `SHA256_MISMATCH`。`EngineError` 含 `code`、`message`、`request_id`、`item_index`（仅项级错误有值）。
+- 每项载荷三选一：
+  - `pixels`：需 `frame`（宽高 1–65536，`color_format` 为 RGB/BGR/GRAY，`stride` 为 0 表示紧凑，否则 ≥ 宽×通道）；字节长度须在 `(h-1)*stride+w*c` 与 `h*stride` 之间（`stride=0` 时 `stride` 取 `w*c`）。
+  - `shm`：需 `frame` 且同机连接；`data_size` ≤128 MiB；禁止重复引用同一槽位；槽位被占用返回 `ENGINE_UNAVAILABLE`；租约在响应完成时释放。池登记参数：`pool_name` 非空 ≤256 字节、`slot_count` 1–64、`slot_size` 1–128 MiB；会话空闲 600 秒过期。
+  - `encoded`：**禁止设置 `frame`**；`data` 非空 ≤128 MiB；`format` 可省略（按魔数识别，声明不符报错）；解码后宽高 1–65536、字节 ≤128 MiB。
+- 颜色兼容：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换（stderr 记 `dlengine: color fallback ...`）。
+- 预处理：classification 用 resize + center crop，其余任务 letterbox；输出 NCHW float32，除以 255，无 mean/std；仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
+- 载荷总量：整请求总载荷（pixels+shm+encoded）≤512 MiB、内联载荷（pixels+encoded）≤128 MiB、编码图像解码后总量 ≤512 MiB，超限 `PAYLOAD_TOO_LARGE`。
+
+### 编码图像支持范围
+
+`GetSystemInfo.supported_image_formats` 返回 JPEG、PNG、WEBP、BMP、TIFF、JPEG2000。推理解码规则：
+
+| 格式 | 规则 |
 |---|---|
-| `--listen HOST:PORT` | 监听地址，仅接受 loopback 明文本机连接（默认 `127.0.0.1:0`） |
-| `--port PORT` | 仅指定端口 |
-| `--endpoint PATH` | 端点描述符路径（覆盖 `VLENY_ENDPOINT_PATH` 与平台默认路径） |
-| `--device auto\|cpu\|cuda[:N]` | 执行设备，默认 `auto`（见[设备选择](#设备选择)） |
-| `--version`, `--help` | 版本与用法 |
+| JPEG | 仅 8-bit baseline/progressive；拒绝 lossless、arithmetic、CMYK |
+| PNG | 仅 8-bit；拒绝 16-bit、APNG；丢弃 alpha；palette 展开为 RGB |
+| WebP | 仅静态；丢弃 alpha |
+| BMP | 8/24/32 bpp 未压缩；8 bpp 灰度调色板视为 GRAY，否则 RGB |
+| TIFF | 单页；8-bit Gray/RGB；拒绝 16-bit、alpha、palette；压缩仅 None/LZW/Deflate/PackBits |
+| JPEG 2000 | 仅 `.jp2` 容器；推理仅 8-bit；Gray/RGB；拒绝 alpha |
 
-环境变量 `VLENY_ENDPOINT_PATH` 指定描述符路径（必须为绝对路径），`VLENY_ENGINE_STATE_DIR` 指定模型登记持久化目录。
+不应用 EXIF 方向。
 
-## 设备选择
+### 设备选择与驻留
 
 | 取值 | 行为 |
 |---|---|
-| `auto`（默认） | 优先尝试 CUDA 设备 0；CUDA 不可用时回退 CPU |
-| `cpu` | 只使用 CPU，不加载 CUDA 执行提供程序 |
-| `cuda` / `cuda:N` | 使用指定 CUDA 设备；初始化失败时回退 CPU 并打印原因 |
+| `auto`（默认） | 尝试 CUDA 0；失败回退 CPU，stderr 记 `dlengine: CUDA unavailable (...); falling back to CPU` |
+| `cpu` | 仅 CPU，不创建 CUDA EP |
+| `cuda` / `cuda:N` | 尝试指定卡；失败回退 CPU，stderr 记 `dlengine: CUDA device cuda:{N} failed (...); falling back to CPU` |
 
-- 回退时会用纯 CPU 执行提供程序重建会话：ONNX Runtime 在 `CUDA_PATH` 已设置但 cuDNN/CUDA 初始化失败时不会自动回退（[onnxruntime#21424](https://github.com/microsoft/onnxruntime/issues/21424)）。
-- 会话创建后核对 EP 图分配：若 CUDA 提供程序未接管任何节点，同样按 CUDA 不可用处理并回退。
-- 启动时自动把 `CUDA_PATH` 下的 `bin\x64`（CUDA 13）与 `bin`（CUDA 12），以及 `CUDNN_HOME` 下的 `bin` 前置到 `PATH`，ONNX Runtime 无需手动配置系统 PATH 即可找到 `cudart64_*`、`cublas64_*`、`cudnn64_9`。
-- `GetSystemInfo` 的 `device` 与 `vram_total_bytes` 返回实际生效设备（显卡型号 `(CUDA:N)` 或 `CPU`），模型就绪后刷新。
+- 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
+- CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider` 才判定 CUDA 不可用并回退；API 不可用或无子图信息时按 CUDA 处理（stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`）。
+- 启动及 ORT 环境初始化时，把 `CUDA_PATH/bin/x64`、`CUDA_PATH/bin`（存在时）与 `CUDNN_HOME`（含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
+- 常驻上限 `VLENY_MAX_RESIDENT_MODELS`（默认 4，按 `READY` 模型数量而非显存容量）：加载新模型前按 LRU 淘汰一个 `READY` 且无 in-flight 的模型（置 `IDLE` 释放会话）；无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
+- 持久化与恢复：重启后从状态目录恢复，正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。proto 中的 `MODEL_STATE_WARMING` 当前实现未赋值。
+- `GetSystemInfo`：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`、`limits` 见下表；`auto`/`cuda` 且尚无模型就绪时 `device="CPU"`、`vram_total_bytes=0`，模型就绪后刷新为实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）；`vram_used_bytes` 为 `READY` 模型 ONNX 文件字节数之和（CPU 模型计 0）。
 
-## 部署
+## 配置与限制
 
-Windows 发布目录只保留以下文件（可直接从 ONNX Runtime 官方 `onnxruntime-win-x64-gpu_*` 压缩包的 `lib/` 目录取用）：
+### 命令行
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--listen HOST:PORT`（别名 `--addr`） | `127.0.0.1:0` | 按最后一个 `:` 拆分；host 解析失败静默回落 `127.0.0.1`，缺 `:` 或端口非法按 0 处理 |
+| `--port PORT` | `0` | 非法值按 0 |
+| `--endpoint PATH` | 见环境变量 | 必须为绝对路径，否则 stderr 报错并 exit 2 |
+| `--device auto\|cpu\|cuda[:N]`（也接受 `--device=...`） | `auto` | 非法值 stderr 报错并 exit 2 |
+| `--version` | – | 打印 `dlengine-0.1.0`，exit 0 |
+| `--help`、`-h` | – | 打印用法行，exit 0 |
+
+未知参数静默忽略。`--listen` 与 `--port` 写入同一端口值，后出现者生效。
+
+### 环境变量
+
+| 变量 | 默认 / 取值 | 说明 |
+|---|---|---|
+| `VLENY_ENDPOINT_PATH` | Windows `%LOCALAPPDATA%\vleny\engine-endpoint.json`（否则 `temp_dir()/vleny/engine-endpoint.json`）；Unix `$XDG_RUNTIME_DIR/vleny/engine-endpoint.json`（非空），否则 `/tmp/vleny-<uid>/engine-endpoint.json` | `--endpoint` 未指定时使用；必须为绝对路径，空串同样报错 exit 2 |
+| `VLENY_ENGINE_STATE_DIR` | Windows `%LOCALAPPDATA%\vleny\dlengine`；否则 `$XDG_STATE_HOME/vleny/dlengine`；否则 `$HOME/.local/state/vleny/dlengine`；否则 `temp_dir()/vleny-dlengine` | 模型持久化目录，模型置于其下 `models/` |
+| `VLENY_MAX_RESIDENT_MODELS` | `4` | 常驻 `READY` 模型上限；解析失败按 4 |
+| `ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先 |
+| `CUDA_PATH`、`CUDNN_HOME` | – | 用于把 CUDA/cuDNN 运行时目录前置到 `PATH`；未设置时依赖系统 `PATH` |
+
+### 推理参数
+
+| 参数 | 类型 / 范围 | 默认 | 可被 manifest `inference.params` 覆盖 | 可随 Infer 传入 |
+|---|---|---|---|---|
+| `conf_threshold` | Number，有限且 ∈[0,1] | classification：无（未传取 top-1，并列取小 class_id；传入后返回分数严格大于阈值的全部类别，分数降序）；其余任务：`0.25` | classification：否；其余：是 | 是 |
+| `iou_threshold` | Number，有限且 ∈[0,1] | `0.5` | 是 | 是 |
+| `max_det` | 正整数 | `1000` | 是 | 是 |
+| `agnostic_nms` | Bool | `false` | 是 | 是 |
+
+- `iou_threshold`、`max_det`、`agnostic_nms` 仅 detection/segmentation/obb/pose 声明；classification 仅声明 `conf_threshold`。
+- 优先级：请求参数 > manifest `inference.params` > 默认。`LoadModelResponse.params` 返回合并后的有效默认参数。
+- 校验：最多 64 个参数；参数名 ≤64 字节；不允许未声明、重复或包不可覆盖的参数（`BAD_INPUT`）。
+- 判定语义：分数严格大于 `conf_threshold`；NMS 在 IoU 严格大于 `iou_threshold` 时抑制；最多 `max_det` 个结果。
+
+### 协议上限（`GetSystemInfo.limits`）
+
+| 字段 | 值 |
+|---|---|
+| `max_items` | 64 |
+| `max_model_id_bytes` / `max_request_id_bytes` | 256（`collection_id` 同为 256） |
+| `max_package_chunk_bytes` | 1,048,576（1 MiB） |
+| `max_item_payload_bytes` | 134,217,728（128 MiB） |
+| `max_total_payload_bytes` | 536,870,912（512 MiB） |
+| `max_inline_payload_bytes` | 134,217,728（128 MiB） |
+| `max_message_bytes` / 响应上限 | 135,266,304（约 129 MiB） |
+
+其他实现上限：宽高 1–65536；单集合 4096、全局 pending 4096、全局结果 512 MiB；集合与会话空闲过期各 600 秒；`model.onnx` 解压后 ≤4 GiB。
+
+## 高频报错
+
+### 退出码
+
+| 码 | 场景 |
+|---|---|
+| 0 | `--help`/`--version`；Ctrl-C 优雅退出（删除端点文件） |
+| 2 | 参数/设备非法；端点路径非绝对路径（stderr `dlengine: ...`） |
+| 1 | 绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；服务错误 |
+
+### 错误码与 gRPC 状态
+
+非流式 RPC 的业务错误放在 gRPC 状态的 `details`（`dl.engine.v1.EngineError`）；`InferStream` 帧错误与 `Collect` 终态错误帧放在 `InferResponse.error`。
+
+| ErrorCode | gRPC 状态 | 常见触发 |
+|---|---|---|
+| `MODEL_NOT_LOADED` | `FAILED_PRECONDITION` | 推理引用了未登记的 `model_id` |
+| `SHA256_MISMATCH` | `FAILED_PRECONDITION` | 请求 `sha256` 与登记值不符 |
+| `MODEL_FAILED` | `FAILED_PRECONDITION` | 模型处于终态错误（加载/预热确定性失败，含 ORT 库无法加载） |
+| `MODEL_ID_CONFLICT` | `ALREADY_EXISTS` | 同 `model_id` 但 sha256 或 manifest 语义不同 |
+| `COLLECTION_CONFLICT` | `ALREADY_EXISTS` | 集合已 sealed/consumed 或并发 `Collect` |
+| `UNKNOWN_PROFILE` | `NOT_FOUND` | 不支持的 family/task 或 `profile_version` 主版本非 1 |
+| `COLLECTION_NOT_FOUND` | `NOT_FOUND` | `Collect` 的集合不存在或已过期 |
+| `PACKAGE_INVALID` | `INVALID_ARGUMENT` | 包结构/manifest/图校验失败 |
+| `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
+| `BAD_INPUT` | `INVALID_ARGUMENT` | 字段缺失或超限、参数非法、`items` 不在 1–64 |
+| `PAYLOAD_TOO_LARGE` | `RESOURCE_EXHAUSTED` | 单项/内联/总载荷/解码后字节超限 |
+| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败 |
+
+### stderr 速查
+
+- `dlengine: CUDA unavailable (...); falling back to CPU` / `dlengine: CUDA device cuda:N failed (...); falling back to CPU`：CUDA 不可用，已用 CPU 重建会话。
+- `Failed to load ONNX Runtime from \`{path}\`: ...`：ORT 动态库缺失或不可加载，出现在模型失败原因中（`MODEL_FAILED`）。
+- `model.sha256 mismatch on load`：持久化副本被改动，模型进入终态错误。
+
+## 部署（Windows）
+
+发布目录放置 4 个文件，均取自同一 ONNX Runtime 官方 GPU 包的 `lib/` 目录 [需确认：官方包目录结构]：
 
 1. `dlengine.exe`
 2. `onnxruntime.dll`
 3. `onnxruntime_providers_shared.dll`
 4. `onnxruntime_providers_cuda.dll`
 
-宿主机按以下要点准备 GPU 运行环境：
-
-1. 安装 NVIDIA 驱动（`nvidia-smi` 可见显卡）。
-2. 安装 CUDA Toolkit 与 cuDNN 9，并保持与 ONNX Runtime GPU 包同大版本：ORT 1.27+ 官方 GPU 包默认 CUDA 13.0 + cuDNN 9（`onnxruntime-win-x64-gpu_cuda13-*`）；CUDA 12 环境使用 `onnxruntime-win-x64-gpu_cuda12-*`（要求 CUDA 12.8+）。
-3. 设置 `CUDA_PATH`（CUDA 安装器自动设置）与 `CUDNN_HOME`（指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；未设置时依赖系统 `PATH`。
-4. `onnxruntime.dll` 与 `onnxruntime_providers_cuda.dll` 必须来自同一个官方包；`ort` 2.0.0-rc.15 要求 ONNX Runtime 1.24+，建议直接使用 1.27 及以上（默认 CUDA 13 + cuDNN 9）。
-5. 可用 `ORT_DYLIB_PATH` 显式指定 `onnxruntime.dll` 的完整路径；默认查找 exe 同目录，其次当前目录。
-6. 无 NVIDIA GPU 的机器无需安装 CUDA/cuDNN，直接运行即可由 `auto` 回退 CPU。
-
-## 开发环境
-
-- Rust 工具链（edition 2021）
-- protobuf 编译由 `protoc-bin-vendored` 提供，无需系统预装
-- `ort` 使用 `load-dynamic`，编译期不下载、不链接 ONNX Runtime，因此本机没有 GPU 也能完整构建
-- 本地运行（含 CPU 路径）需要把任一版本官方 ONNX Runtime 运行库（CPU 版只需 `onnxruntime.dll`，GPU 版用上面 4 个文件）放到 `target/debug` 或 `target/release` 与 exe 同目录，或设置 `ORT_DYLIB_PATH`
-
-## 工作方式
-
-调用方通过 `LoadModel` 声明一个 `.vlenym` 模型包并指定 `model_id`，也可以用 `InspectModel` 在不登记的情况下预检包声明的家族、任务与 Profile。引擎在登记阶段完成包完整性、manifest、Profile 与 ONNX 图的一致性校验，随后在后台自动加载并预热；模型登记随进程持久化，重启后自动恢复，显存不足时按 LRU 淘汰并按需重载。确定性失败会将模型置于终态错误，直到调用方显式 `UnloadModel`。
-
-推理请求以 `Infer`、`InferStream`（双向流持续推帧）或 `Submit` + `Collect`（异步集合，按 `expected_count` 等齐取回）提交。每次请求包含 1–64 张图像，可以是原始像素（内联或同机共享内存）、编码图像（JPEG、PNG、WebP、BMP、TIFF、JPEG 2000）的任意组合，每张图像携带各自的尺寸与颜色格式；引擎负责弥补格式差异、按模型能力合批或逐项执行，并返回与输入同序的结果。业务错误以 `dl.engine.v1.EngineError` 详情返回，调用方按错误码决定重试。
-
-当前支持的 Profile 为 `yolov8` 与 `yolov11` 的 `classification`、`detection`、`segmentation`、`obb`、`pose` 五类任务。
-
-## 规范与一致性
-
-引擎行为遵循 `inference-protocol` v1、`model-package` v1.0 及各 Profile 文档。仓库内 `proto/` 同步自规范仓库的 `proto/` 目录。实现已按 Vleny 一致性用例覆盖 manifest、包容器、解码、编码图像、预处理、RLE、几何与端点描述符各项规则。
+- `onnxruntime.dll` 与 `onnxruntime_providers_cuda.dll` 必须来自同一个官方包 [需确认：官方说明]。
+- GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9，并与 ORT GPU 包同大版本。`ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime API 24（对应 1.24+）[需确认：精确最低版本对照 ORT 发布说明]。官方 GPU 包默认 CUDA 13.0 + cuDNN 9（`onnxruntime-win-x64-gpu_cuda13-*`）；CUDA 12 环境用 `onnxruntime-win-x64-gpu_cuda12-*`（CUDA 12.8+）[需确认：包名与 CUDA/cuDNN 版本要求以 ONNX Runtime 官方发布页为准]。
+- 设置 `CUDA_PATH`（CUDA 安装器通常自动设置）与 `CUDNN_HOME`（指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；未设置时依赖系统 `PATH`。
+- 回退时用纯 CPU 执行提供程序重建会话，因为 ONNX Runtime 在 `CUDA_PATH` 已设置但 cuDNN/CUDA 初始化失败时不会自动回退（[onnxruntime#21424](https://github.com/microsoft/onnxruntime/issues/21424)）[需确认：issue 内容与行为描述]。
+- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU。CPU 版运行时是否只需 `onnxruntime.dll` [需确认：以官方 CPU 包为准]。
 
 ## 许可
 
