@@ -1,4 +1,4 @@
-//! Shared geometry, RLE and preprocessing primitives (port of vkit Go semantics).
+//! Shared geometry, RLE and preprocessing primitives (inference-protocol / profile semantics).
 
 use crate::err::{CErr, CResult};
 use crate::manifest::{ColorFormat, Task};

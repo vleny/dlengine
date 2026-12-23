@@ -1,50 +1,46 @@
 # dlengine
 
-Rust 实现的 [vleny/dl-specifications](../specifications) 推理引擎，按 `specs/inference-protocol.md`（v1）通过 gRPC 提供服务，使用 `ultralytics-inference`（ONNX Runtime）执行模型。
+dlengine 是 Vleny 深度学习推理规范（[vleny/dl-specifications](https://github.com/vleny/dl-specifications)）的引擎实现。它以独立进程运行，通过 gRPC 向同机调用方提供模型生命周期管理与结构化推理服务：调用方只声明模型意图并提交图像，加载、预热、预处理、推理、解码与坐标还原全部由引擎完成。
 
-## 构建与运行
+## 快速开始
 
 ```bash
 cargo build --release
-./target/release/dlengine --listen 127.0.0.1:0 --endpoint /path/to/engine-endpoint.json
+./target/release/dlengine --listen 127.0.0.1:0 --endpoint /absolute/path/engine-endpoint.json
 ```
 
-参数：
+进程就绪后发布 `engine-endpoint.json`，声明协议包 `dl.engine.v1`、传输方式与地址；退出时自动删除。同机客户端按该文件连接 `dl.engine.v1.InferenceService` 即可，无需约定端口。
 
-- `--listen HOST:PORT`：监听地址，仅允许 loopback（`127.0.0.1` / `::1`）明文 TCP；默认 `127.0.0.1:0`（随机端口）。
-- `--port PORT`：单独指定端口。
-- `--endpoint PATH`：端点描述符路径，优先级同 `VLENY_ENDPOINT_PATH` > 平台默认路径。
-- `--version` / `--help`。
+常用选项：
 
-环境变量：
+| 选项 | 说明 |
+|---|---|
+| `--listen HOST:PORT` | 监听地址，仅接受 loopback 明文本机连接（默认 `127.0.0.1:0`） |
+| `--port PORT` | 仅指定端口 |
+| `--endpoint PATH` | 端点描述符路径（覆盖 `VLENY_ENDPOINT_PATH` 与平台默认路径） |
+| `--version`, `--help` | 版本与用法 |
 
-- `VLENY_ENDPOINT_PATH`：覆盖端点描述符路径（必须为绝对路径）。
-- `VLENY_ENGINE_STATE_DIR`：模型登记持久化目录，默认位于系统本地数据目录。
+环境变量 `VLENY_ENDPOINT_PATH` 指定描述符路径（必须为绝对路径），`VLENY_ENGINE_STATE_DIR` 指定模型登记持久化目录。
 
-监听就绪后以临时文件 + rename 原子发布 `engine-endpoint.json`（`endpoint_version: 1`、`proto_package: "dl.engine.v1"`、`transport: "tcp"`、`address`、`tls`），退出时删除。
+## 工作方式
 
-## 实现范围
+调用方通过 `LoadModel` 声明一个 `.vlenym` 模型包并指定 `model_id`，也可以用 `InspectModel` 在不登记的情况下预检包声明的家族、任务与 Profile。引擎在登记阶段完成包完整性、manifest、Profile 与 ONNX 图的一致性校验，随后在后台自动加载并预热；模型登记随进程持久化，重启后自动恢复，显存不足时按 LRU 淘汰并按需重载。确定性失败会将模型置于终态错误，直到调用方显式 `UnloadModel`。
 
-- **RPC**：`LoadModel`、`InspectModel`、`UnloadModel`、`Infer`、`InferStream`、`Submit`、`Collect`、`GetSystemInfo`、`RegisterShmPool`；gRPC 消息上限固定 135266304 字节；业务错误以 `google.rpc.Status.details` 中 `dl.engine.v1.EngineError` 返回。
-- **模型包**：`.vlenym` ZIP 校验（`model.onnx` 必须 ZSTD、条目白名单、路径安全）、`manifest.json` 外壳与 Profile 校验、解压后 `model.onnx` 的 SHA256 校验、ONNX 图结构（opset、输入输出名、形状、dtype、batch 维）交叉校验、可合批判定。
-- **Profile**：`yolov8` / `yolov11` × `classification` / `detection` / `segmentation` / `obb` / `pose`；预处理（letterbox / Resize+CenterCrop、OpenCV/PIL 双线性、颜色兜底与日志）、解码（NMS、OBB 多边形 IoU、分割掩码 RLE、姿态关键点）、参数覆盖与校验。
-- **编码图像**：JPEG、PNG、WebP、BMP、TIFF、JPEG 2000 探测与解码边界校验。
-- **输入载荷**：内联 `pixels`、`shm`（Windows `OpenFileMappingW` / Unix `shm_open`，会话与槽位 `seq`/占用原子校验）、`encoded`；多输入项执行与原生合批。
-- **生命周期**：登记持久化与重启恢复、自动就绪/预热、LRU 淘汰、终态 `MODEL_STATE_ERROR` 持久化、LIFO 无关的模型幂等与冲突判定。
-- **辅助模块**：`endpoint`（描述符与路径/权限校验，供运行时复用）、`validate`（标注几何校验）。
+推理请求以 `Infer`、`InferStream`（双向流持续推帧）或 `Submit` + `Collect`（异步集合，按 `expected_count` 等齐取回）提交。每次请求包含 1–64 张图像，可以是原始像素（内联或同机共享内存）、编码图像（JPEG、PNG、WebP、BMP、TIFF、JPEG 2000）的任意组合，每张图像携带各自的尺寸与颜色格式；引擎负责弥补格式差异、按模型能力合批或逐项执行，并返回与输入同序的结果。业务错误以 `dl.engine.v1.EngineError` 详情返回，调用方按错误码决定重试。
 
-## 目录
+当前支持的 Profile 为 `yolov8` 与 `yolov11` 的 `classification`、`detection`、`segmentation`、`obb`、`pose` 五类任务。
 
-- `src/main.rs`：进程入口、端点发布与 gRPC 服务装配
-- `src/service.rs`：gRPC 服务实现（流式上传、InferStream 并发帧、Submit/Collect 集合）
-- `src/engine.rs`：模型登记、生命周期、请求校验与推理管线
-- `src/manifest.rs`、`src/vlenym.rs`、`src/onnx_check.rs`：模型包契约与校验
-- `src/decode.rs`、`src/geom.rs`、`src/imaging.rs`：解码、几何/预处理、编码图像
-- `src/shm.rs`、`src/err.rs`、`src/proto.rs`：共享内存、错误模型、protobuf 生成
-- `src/endpoint.rs`、`src/validate.rs`：端点描述符与标注几何辅助校验
-- `proto/`：协议与 ONNX protobuf 定义
-- `vendor/ultralytics-inference/`：`ultralytics-inference` 0.0.71 本地副本，新增原始前向接口 `run_raw`
+## 构建依赖
 
-## 一致性
+- Rust 工具链（edition 2021）
+- protobuf 编译由 `protoc-bin-vendored` 提供，无需系统预装
+- ONNX Runtime 由 `ort` 的 `download-binaries` 特性在构建时获取
+- `ultralytics-inference` 以本地副本位于 `vendor/ultralytics-inference`（0.0.71，新增原始张量前向接口）
 
-按 `G:/vkit/conformance` 用例验证：`manifest`、`vlenym`、`decode`、`imaging`、`preprocess`、`rle`、`geometry` 全部通过；`endpoint` 用例使用旧 proto 包名 `vision.engine.v1`（规范已改为 `dl.engine.v1`），除该包名差异外全部通过。
+## 规范与一致性
+
+引擎行为遵循 `inference-protocol` v1、`model-package` v1.0 及各 Profile 文档。仓库内 `proto/` 同步自规范仓库的 `proto/` 目录。实现已按 Vleny 一致性用例覆盖 manifest、包容器、解码、编码图像、预处理、RLE、几何与端点描述符各项规则。
+
+## 许可
+
+AGPL-3.0-only
