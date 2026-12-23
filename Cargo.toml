@@ -10,7 +10,7 @@ name = "dlengine"
 path = "src/main.rs"
 
 [dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "half", "tls-native", "num-complex"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "cuda", "api-24", "half", "num-complex"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 prost = "0.14"
@@ -36,7 +36,7 @@ zune-jpeg = "0.5"
 png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_Security"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

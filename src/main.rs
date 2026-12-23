@@ -1,6 +1,7 @@
 //! dlengine: Vleny dl-specifications inference engine (gRPC server).
 
-use dlengine::engine::{self, Engine};
+use dlengine::engine::{self, DeviceRequest, Engine};
+use dlengine::runtime;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -83,10 +84,22 @@ fn remove_endpoint(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-fn parse_args() -> (String, u16, Option<PathBuf>) {
+struct Cli {
+    host: String,
+    port: u16,
+    endpoint: Option<PathBuf>,
+    device: DeviceRequest,
+}
+
+fn usage() -> &'static str {
+    "dlengine [--listen 127.0.0.1:PORT] [--port PORT] [--endpoint PATH] [--device auto|cpu|cuda[:N]]"
+}
+
+fn parse_args() -> Result<Cli, String> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 0;
     let mut endpoint: Option<PathBuf> = None;
+    let mut device = DeviceRequest::Auto;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -112,31 +125,50 @@ fn parse_args() -> (String, u16, Option<PathBuf>) {
                     i += 1;
                 }
             }
+            "--device" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--device requires a value: auto, cpu, or cuda[:N]".to_string());
+                };
+                device = DeviceRequest::parse(v)?;
+                i += 1;
+            }
             "--version" => {
                 println!("{}", engine::ENGINE_VERSION);
                 std::process::exit(0);
             }
             "--help" | "-h" => {
-                println!("dlengine [--listen 127.0.0.1:PORT] [--port PORT] [--endpoint PATH]");
+                println!("{}", usage());
                 std::process::exit(0);
+            }
+            other if other.starts_with("--device=") => {
+                let v = &other["--device=".len()..];
+                device = DeviceRequest::parse(v)?;
             }
             _ => {}
         }
         i += 1;
     }
-    (host, port, endpoint)
+    Ok(Cli { host, port, endpoint, device })
 }
 
 #[tokio::main]
 async fn main() {
-    let (host, port, endpoint_override) = parse_args();
-    let endpoint_path = endpoint_override.unwrap_or_else(default_endpoint_path);
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("dlengine: {e}");
+            std::process::exit(2);
+        }
+    };
+    let endpoint_path = cli.endpoint.unwrap_or_else(default_endpoint_path);
     if let Err(e) = validate_endpoint_path(&endpoint_path) {
         eprintln!("dlengine: {e}");
         std::process::exit(2);
     }
-    let ip: std::net::IpAddr = host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    let addr = SocketAddr::new(ip, port);
+    // Make CUDA/cuDNN runtime DLLs discoverable before the first ORT session is built.
+    runtime::prepare_cuda_environment();
+    let ip: std::net::IpAddr = cli.host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(ip, cli.port);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -154,7 +186,7 @@ async fn main() {
         eprintln!("dlengine: cannot publish endpoint descriptor `{}`: {e}", endpoint_path.display());
         std::process::exit(1);
     }
-    let engine = Engine::new();
+    let engine = Engine::new_with_device(cli.device);
     let service = dlengine::service::server(engine);
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
