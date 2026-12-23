@@ -57,7 +57,7 @@ pub enum SourceInput {
     Bytes(Vec<u8>),
 }
 
-pub use crate::runtime::Backend;
+pub use crate::runtime::{Backend, DeviceRequest};
 
 pub struct SlotInner {
     pub state: ModelState,
@@ -127,7 +127,10 @@ pub struct Engine {
     pub store_dir: PathBuf,
     pub max_resident: usize,
     pub backend_name: String,
-    pub device_name: String,
+    pub device_request: DeviceRequest,
+    /// Actual device of the most recently loaded backend (`None` until a session exists or
+    /// the backend was explicitly pinned to CPU).
+    pub active_device: Mutex<Option<crate::runtime::BackendDevice>>,
 }
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -242,12 +245,24 @@ pub fn manifest_to_value(m: &Manifest) -> Value {
 
 impl Engine {
     pub fn new() -> Arc<Engine> {
+        Self::new_with_device(DeviceRequest::Auto)
+    }
+
+    pub fn new_with_device(device_request: DeviceRequest) -> Arc<Engine> {
         let store_dir = default_store_dir();
         let _ = std::fs::create_dir_all(store_dir.join("models"));
         let max_resident = std::env::var("VLENY_MAX_RESIDENT_MODELS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
+        let initial_device = match device_request {
+            DeviceRequest::Cpu => Some(crate::runtime::BackendDevice {
+                name: "CPU".to_string(),
+                vram_total_bytes: 0,
+                is_cuda: false,
+            }),
+            _ => None,
+        };
         let engine = Arc::new(Engine {
             models: Mutex::new(BTreeMap::new()),
             collections: Mutex::new(BTreeMap::new()),
@@ -255,7 +270,8 @@ impl Engine {
             store_dir,
             max_resident,
             backend_name: "ONNX Runtime".to_string(),
-            device_name: "CPU".to_string(),
+            device_request,
+            active_device: Mutex::new(initial_device),
         });
         engine.restore_persisted();
         engine
@@ -549,10 +565,19 @@ impl Engine {
             let mut inner = slot.inner.lock().unwrap();
             match result {
                 Ok(backend) => {
+                    let device = backend.device_info().clone();
                     inner.session = Some(Arc::new(Mutex::new(backend)));
                     inner.state = ModelState::Ready;
-                    inner.vram_bytes = estimate_vram(slot);
+                    inner.vram_bytes = if device.is_cuda { estimate_vram(slot) } else { 0 };
                     inner.last_used = Instant::now();
+                    {
+                        let mut active = self.active_device.lock().unwrap();
+                        // Auto/CUDA mode may pick CPU when CUDA is unavailable; a CPU-only
+                        // request keeps CPU even if a stale CUDA record somehow exists.
+                        if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
+                            *active = Some(device);
+                        }
+                    }
                     slot.cv.notify_all();
                     return Ok(inner.session.clone().unwrap());
                 }
@@ -594,7 +619,7 @@ impl Engine {
             return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
         }
         let (h, w) = (slot.manifest.profile_data.input.height as usize, slot.manifest.profile_data.input.width as usize);
-        Backend::load(&slot.onnx_path, h, w, 1).map_err(|(terminal, msg)| {
+        Backend::load(&slot.onnx_path, h, w, 1, self.device_request).map_err(|(terminal, msg)| {
             if terminal {
                 LoadFail::Terminal(pb::ModelFailureReason::Backend, msg)
             } else {
@@ -681,11 +706,16 @@ impl Engine {
                 last_error,
             });
         }
+        let active = self.active_device.lock().unwrap().clone();
+        let (device_name, vram_total_bytes) = match active {
+            Some(d) => (d.name, d.vram_total_bytes),
+            None => ("CPU".to_string(), 0),
+        };
         pb::GetSystemInfoResponse {
             engine_version: ENGINE_VERSION.to_string(),
             backend: self.backend_name.clone(),
-            device: self.device_name.clone(),
-            vram_total_bytes: 0,
+            device: device_name,
+            vram_total_bytes,
             vram_used_bytes: vram_used,
             models: statuses,
             supported_image_formats: vec![
