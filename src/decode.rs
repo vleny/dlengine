@@ -1,8 +1,9 @@
 //! Profile decoding: yolov8/yolov11 × detection/classification/segmentation/obb/pose.
 
-use crate::err::{CErr, CResult, Code};
+use crate::err::{CErr, CResult};
 use crate::geom::{self, quad_iou, LetterboxGeom, Quad};
 use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
@@ -65,7 +66,9 @@ pub struct ItemOutput {
     pub scores: Vec<ClassScore>,
 }
 
-pub type RawOutputs = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+/// Role -> (shape, tensor data). Data borrows the session output so batched results can be
+/// decoded per item without cloning the whole batch tensor.
+pub type RawOutputs<'a> = BTreeMap<String, (Vec<usize>, Cow<'a, [f32]>)>;
 
 struct Cand {
     score: f32,
@@ -212,7 +215,7 @@ fn decode_boxes(
                 any = true;
             }
         }
-        if !any || !best.is_finite() || !(best > conf) {
+        if !any || !best.is_finite() || best <= conf {
             continue;
         }
         // xywh -> xyxy in canvas, then restore to original
@@ -231,7 +234,7 @@ fn decode_boxes(
     Ok(cands)
 }
 
-fn output<'a>(outs: &'a RawOutputs, role: &str) -> CResult<&'a (Vec<usize>, Vec<f32>)> {
+fn output<'a, 'b>(outs: &'a RawOutputs<'b>, role: &str) -> CResult<&'a (Vec<usize>, Cow<'b, [f32]>)> {
     outs.get(role)
         .ok_or_else(|| CErr::package("bindings", format!("required output role `{role}` missing from graph outputs")))
 }
@@ -240,18 +243,14 @@ pub fn decode(
     task: Task,
     pd: &ProfileData,
     params: &Params,
-    outs: &RawOutputs,
+    outs: &RawOutputs<'_>,
     batch_index: usize,
     orig_w: u32,
     orig_h: u32,
 ) -> CResult<ItemOutput> {
     let ow = orig_w as f32;
     let oh = orig_h as f32;
-    let geom = if task == Task::Classification {
-        geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height)
-    } else {
-        geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height)
-    };
+    let geom = geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height);
     let ctx = DecodeCtx { pd, ow, oh, geom, params };
 
     match task {
@@ -263,7 +262,7 @@ pub fn decode(
     }
 }
 
-fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "scores")?;
     if shape.len() != 2 {
         return Err(CErr::package("outputs", "scores output must be rank 2"));
@@ -316,7 +315,7 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: us
     Ok(ItemOutput { detections: vec![], scores })
 }
 
-fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "detections")?;
     let nc = ctx.pd.labels.len();
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, 0)?;
@@ -337,7 +336,7 @@ fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) 
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
-fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "detections")?;
     let nc = ctx.pd.labels.len();
     let c = 8 + nc;
@@ -357,14 +356,14 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CRe
         // corners in canvas
         let mut q: Quad = [(0.0, 0.0); 4];
         let mut ok = true;
-        for k in 0..4 {
+        for (k, corner) in q.iter_mut().enumerate() {
             let x = at(2 * k, anchor);
             let y = at(2 * k + 1, anchor);
             if !is_finite_f32(x) || !is_finite_f32(y) {
                 ok = false;
                 break;
             }
-            q[k] = (x as f64, y as f64);
+            *corner = (x as f64, y as f64);
         }
         if !ok {
             continue;
@@ -386,14 +385,14 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CRe
                 any = true;
             }
         }
-        if !any || !best.is_finite() || !(best > conf) {
+        if !any || !best.is_finite() || best <= conf {
             continue;
         }
         // restore each corner + clamp; fill bbox as enclosing box for NMS bookkeeping (unused for OBB)
         let mut rq: Quad = [(0.0, 0.0); 4];
-        for k in 0..4 {
+        for (k, corner) in rq.iter_mut().enumerate() {
             let (xo, yo) = scale_xy(q[k].0 as f32, q[k].1 as f32, ctx.ow, ctx.oh, &ctx.geom);
-            rq[k] = (xo as f64, yo as f64);
+            *corner = (xo as f64, yo as f64);
         }
         let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for p in rq {
@@ -426,7 +425,7 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CRe
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
-fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "pose_detections")?;
     let nc = ctx.pd.labels.len();
     let nk = ctx.pd.keypoint_names.len();
@@ -500,7 +499,7 @@ fn bilinear_f32(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, crop: O
     out
 }
 
-fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "detections")?;
     let (pshape, pdata) = output(outs, "prototypes")?;
     let nc = ctx.pd.labels.len();
@@ -621,35 +620,3 @@ pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult
     }
     Ok(out)
 }
-
-/// Validate params for conformance-style decode (params as JSON-ish map values).
-pub fn validate_json_params(task: Task, params: &serde_json::Map<String, serde_json::Value>) -> CResult<BTreeMap<String, ParamValue>> {
-    let mut out = BTreeMap::new();
-    for (k, v) in params {
-        let path = format!("params.{k}");
-        let d = param_decl(task, k)
-            .ok_or_else(|| CErr::bad_path(&path, format!("undeclared parameter `{k}`")))?;
-        if !d.infer_passable {
-            return Err(CErr::bad_path(&path, format!("parameter `{k}` cannot be passed")));
-        }
-        let pv = crate::manifest::check_param_json(&d, v).map_err(|e| CErr::bad_path(&path, e))?;
-        out.insert(k.clone(), pv);
-    }
-    Ok(out)
-}
-
-/// Apply requested params to effective defaults for direct decode use.
-pub fn effective_params_for(task: Task, req: &BTreeMap<String, ParamValue>) -> BTreeMap<String, ParamValue> {
-    let mut m = BTreeMap::new();
-    for d in crate::manifest::param_decl_list(task) {
-        if let Some(def) = d.default {
-            m.insert(d.name.to_string(), def);
-        }
-    }
-    for (k, v) in req {
-        m.insert(k.clone(), v.clone());
-    }
-    m
-}
-
-fn _unused(_: Code) {}

@@ -170,7 +170,8 @@ fn environment() -> Result<Environment, String> {
     if let Some(existing) = env.as_ref() {
         return Ok(existing.clone());
     }
-    prepare_cuda_environment();
+    // PATH must already be prepared by the caller before any threads are spawned
+    // (`std::env::set_var` is not thread-safe); see `prepare_cuda_environment`.
     let lib = ort_library_path();
     let built = ort::init_from(&lib)
         .map_err(|e| format!("Failed to load ONNX Runtime from `{}`: {e}", lib.display()))?
@@ -193,8 +194,10 @@ fn configure_builder(env: &Environment) -> Result<SessionBuilder, String> {
         .map_err(|e| format!("Failed to set intra-op thread count: {e}"))?
         .with_inter_threads(1)
         .map_err(|e| format!("Failed to set inter-op thread count: {e}"))?
-        .with_memory_pattern(true)
-        .map_err(|e| format!("Failed to enable memory pattern: {e}"))
+        // Memory pattern only applies to fixed shapes; graphs with dynamic dimensions must
+        // not reuse a pattern across differently shaped runs.
+        .with_memory_pattern(false)
+        .map_err(|e| format!("Failed to disable memory pattern: {e}"))
 }
 
 fn build_cpu_session(env: &Environment, path: &Path) -> Result<Session, String> {
@@ -255,6 +258,7 @@ fn session_uses_cuda(session: &Session) -> Result<bool, String> {
         return Ok(true);
     }
     if subgraphs.is_null() || num_subgraphs == 0 {
+        eprintln!("dlengine: could not verify CUDA EP graph assignment (no subgraph info); assuming CUDA");
         return Ok(true);
     }
     // SAFETY: ORT guarantees `subgraphs` points to `num_subgraphs` valid pointers owned by the
@@ -404,6 +408,9 @@ pub struct Backend {
     device: BackendDevice,
 }
 
+/// Raw graph outputs as `(name, shape, flat_data)` in graph output order.
+pub type RawOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
+
 impl Backend {
     /// Load an ONNX model and run one warmup pass at `[batch, 3, height, width]`.
     /// Errors carry `(terminal, message)`: deterministic backend failures are terminal,
@@ -477,7 +484,17 @@ impl Backend {
             .ok_or_else(|| "model has no input tensor".to_string())?;
         let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
         let mut backend = Self { session, input_name, output_names, device };
-        let dummy = vec![0f32; batch * 3 * height * width];
+        // Warmup tensor uses the same 3-channel input layout as preprocess_for_profile; guard
+        // against manifests whose declared H/W would make the dummy tensor enormous.
+        let n = batch
+            .checked_mul(3)
+            .and_then(|v| v.checked_mul(height))
+            .and_then(|v| v.checked_mul(width))
+            .ok_or_else(|| "warmup tensor size overflow".to_string())?;
+        if (n as u64) * 4 > 512 * 1024 * 1024 {
+            return Err("profile input tensor exceeds 512 MiB".to_string());
+        }
+        let dummy = vec![0f32; n];
         backend
             .run(&dummy, &[batch, 3, height, width])
             .map_err(|e| e.message)?;
@@ -490,7 +507,7 @@ impl Backend {
 
     /// Run a raw forward pass with a flat NCHW `f32` tensor and return every graph output as
     /// `(name, shape, flat_data)` in graph output order.
-    pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<Vec<(String, Vec<usize>, Vec<f32>)>> {
+    pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<RawOutputs> {
         let shape_i64: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let tensor = TensorRef::from_array_view((shape_i64, input))
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create input tensor: {e}")))?;

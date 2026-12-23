@@ -1,10 +1,17 @@
-use crate::err::{CErr, CResult, Code};
+use crate::err::{CErr, CResult};
 use crate::manifest::{Manifest, Shell};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 use zip::CompressionMethod;
+
+/// Upper bound for `model.onnx` after decompression (matches the README contract).
+pub const MAX_ONNX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Upper bound for `manifest.json` (it is a small JSON document).
+pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound for the declared uncompressed total of `extra/*` entries.
+pub const MAX_EXTRA_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub struct Container {
     pub entries: BTreeMap<String, EntryMeta>,
@@ -56,10 +63,13 @@ impl Container {
             let name = std::str::from_utf8(&raw)
                 .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
                 .to_string();
-            let is_dir = e.is_dir();
             let is_symlink = e.is_symlink();
-            if is_dir {
-                // Directory entries are ignored (do not count as files).
+            if e.is_dir() {
+                // Directory entries are ignored (do not count as files), but their names still
+                // must obey the entry-name rules and not hide path traversal or reserved names.
+                if !valid_entry_name(&name) {
+                    return Err(CErr::package("package", format!("invalid entry name `{name}`")));
+                }
                 continue;
             }
             if name != "model.onnx" && name != "manifest.json" && !name.starts_with("extra/") {
@@ -85,9 +95,10 @@ impl Container {
                     ))
                 }
             };
+            check_declared_size(&name, e.size())?;
             entries.insert(
                 name,
-                EntryMeta { index: idx, method, encrypted: e.encrypted(), is_symlink, is_dir },
+                EntryMeta { index: idx, method, encrypted: e.encrypted(), is_symlink, is_dir: false },
             );
         }
         if !entries.contains_key("model.onnx") {
@@ -135,6 +146,9 @@ impl Container {
                 .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
                 .to_string();
             if e.is_dir() {
+                if !valid_entry_name(&name) {
+                    return Err(CErr::package("package", format!("invalid entry name `{name}`")));
+                }
                 continue;
             }
             if name != "model.onnx" && name != "manifest.json" && !name.starts_with("extra/") {
@@ -146,6 +160,7 @@ impl Container {
             if e.is_symlink() {
                 return Err(CErr::package("package", format!("entry `{name}` is a symbolic link")));
             }
+            check_declared_size(&name, e.size())?;
             entries.insert(
                 name,
                 EntryMeta {
@@ -166,16 +181,50 @@ impl Container {
         Ok(Self { entries, archive })
     }
 
-    pub fn read_entry(&mut self, name: &str) -> Result<Vec<u8>, zip::result::ZipError> {
+    /// Read one entry fully, refusing entries whose declared uncompressed size exceeds `max`.
+    /// The zip reader itself stops decompression at the declared size, so `max` bounds memory
+    /// even for a forged archive (a mismatch fails with an IO/CRC error).
+    pub fn read_entry_limited(
+        &mut self,
+        name: &str,
+        max: Option<u64>,
+    ) -> Result<Vec<u8>, zip::result::ZipError> {
         let idx = match self.entries.get(name) {
             Some(m) => m.index,
             None => return Err(zip::result::ZipError::FileNotFound),
         };
         let mut f = self.archive.by_index(idx)?;
-        let mut buf = Vec::new();
+        if let Some(max) = max {
+            if f.size() > max {
+                return Err(zip::result::ZipError::InvalidArchive(std::borrow::Cow::Borrowed(
+                    "entry exceeds size limit",
+                )));
+            }
+        }
+        let mut buf = Vec::with_capacity((f.size() as usize).min(16 * 1024 * 1024));
         f.read_to_end(&mut buf)?;
         Ok(buf)
     }
+
+    /// Consume the container and return the archive's raw bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.archive.into_inner().into_inner()
+    }
+}
+
+/// Reject entries whose declared uncompressed size exceeds the per-kind limits.
+fn check_declared_size(name: &str, size: u64) -> CResult<()> {
+    let limit = if name == "model.onnx" {
+        MAX_ONNX_BYTES
+    } else if name == "manifest.json" {
+        MAX_MANIFEST_BYTES
+    } else {
+        MAX_EXTRA_UNCOMPRESSED_BYTES
+    };
+    if size > limit {
+        return Err(CErr::package("package", format!("entry `{name}` is too large")));
+    }
+    Ok(())
 }
 
 pub struct InspectedPackage {
@@ -189,7 +238,7 @@ pub struct InspectedPackage {
 pub fn inspect_package(data: Vec<u8>) -> CResult<InspectedPackage> {
     let mut c = Container::open_inspect(data)?;
     let manifest_bytes = c
-        .read_entry("manifest.json")
+        .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| CErr::package("package", format!("cannot read manifest.json: {e}")))?;
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
@@ -207,6 +256,7 @@ pub struct LoadedPackage {
     pub manifest: Manifest,
     pub graph: GraphInfo,
     pub model_onnx: Vec<u8>,
+    pub package_bytes: Vec<u8>,
     pub model_sha256: String,
 }
 
@@ -215,7 +265,7 @@ pub struct LoadedPackage {
 pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
     let mut c = Container::open(data)?;
     let manifest_bytes = c
-        .read_entry("manifest.json")
+        .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| CErr::package("package", format!("cannot read manifest.json: {e}")))?;
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
@@ -228,10 +278,10 @@ pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
         return Err(CErr::package("model.file", "model.file must be \"model.onnx\""));
     }
     let model_onnx = c
-        .read_entry("model.onnx")
+        .read_entry_limited("model.onnx", Some(MAX_ONNX_BYTES))
         .map_err(|e| CErr::package("package", format!("cannot decompress model.onnx: {e}")))?;
 
-    if model_onnx.len() as u64 > 4 * 1024 * 1024 * 1024 {
+    if model_onnx.len() as u64 > MAX_ONNX_BYTES {
         return Err(CErr::package("package", "model.onnx is too large"));
     }
 
@@ -246,9 +296,8 @@ pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
     }
 
     let graph = onnx_check::parse_onnx(&model_onnx, &manifest)?;
-    Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
+    // Hand the original archive bytes back without an extra copy of the whole package.
+    let package_bytes = c.into_bytes();
+    Ok(LoadedPackage { manifest, graph, model_onnx, package_bytes, model_sha256: digest })
 }
 
-pub fn code_is_package(e: &CErr) -> bool {
-    e.code == Code::PackageInvalid
-}

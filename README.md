@@ -24,7 +24,7 @@ just build
 {"endpoint_version":1,"proto_package":"dl.engine.v1","transport":"tcp","address":"127.0.0.1:<port>","tls":{"enabled":false}}
 ```
 
-- 客户端读取该文件连接 `dl.engine.v1.InferenceService`，无需约定端口。仅 Ctrl-C 优雅退出时删除端点文件；强杀或崩溃不删。
+- 客户端读取该文件连接 `dl.engine.v1.InferenceService`，无需约定端口。收到 Ctrl-C 或 SIGTERM 时优雅退出并删除端点文件（仅当文件仍指向本实例地址）；强杀或崩溃不删。
 - 运行时依赖：ONNX Runtime 动态库按 `ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时才懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
 ## 常见场景
@@ -139,7 +139,7 @@ just build
 | `max_inline_payload_bytes` | 134,217,728（128 MiB） |
 | `max_message_bytes` / 响应上限 | 135,266,304（约 129 MiB） |
 
-其他实现上限：宽高 1–65536；单集合 4096、全局 pending 4096、全局结果 512 MiB；集合与会话空闲过期各 600 秒；`model.onnx` 解压后 ≤4 GiB。
+其他实现上限：宽高 1–65536；包总大小（路径读取或分块流累计）≤4 GiB；单集合 4096、全局 pending 4096、全局结果 512 MiB、待执行快照载荷 512 MiB、最多 4096 个集合；shm 会话最多 64 个；集合与 shm 会话空闲过期各 600 秒；`model.onnx` 解压后 ≤4 GiB。
 
 ## 高频报错
 
@@ -147,7 +147,7 @@ just build
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；Ctrl-C 优雅退出（删除端点文件） |
+| 0 | `--help`/`--version`；Ctrl-C / SIGTERM 优雅退出（删除端点文件） |
 | 2 | 参数/设备非法；端点路径非绝对路径（stderr `dlengine: ...`） |
 | 1 | 绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；服务错误 |
 
@@ -194,7 +194,7 @@ just build
 
 ## 开发环境
 
-- Rust 工具链（edition 2021）与 [just](https://github.com/casey/just)
+- Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)
 - `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `DLENGINE_ORT_CACHE` 覆盖）；之后的每次编译、调试、发布、`just clean` 与切换 worktree 都直接复用缓存，不会重复下载
 
 | 命令 | 作用 |

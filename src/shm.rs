@@ -8,7 +8,7 @@ mod imp {
 
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{
-        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ, MEM_COMMIT,
         MEMORY_BASIC_INFORMATION,
     };
 
@@ -23,6 +23,7 @@ mod imp {
     fn region_total(base: *const u8, want: u64) -> usize {
         let mut total = 0usize;
         let mut addr = base;
+        let mut first_allocation_base: *mut core::ffi::c_void = std::ptr::null_mut();
         loop {
             let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
             let q = unsafe {
@@ -32,7 +33,13 @@ mod imp {
                     std::mem::size_of::<MEMORY_BASIC_INFORMATION>() as usize,
                 )
             };
-            if q == 0 || mbi.State == 0 || mbi.RegionSize == 0 {
+            if q == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
+                break;
+            }
+            if first_allocation_base.is_null() {
+                first_allocation_base = mbi.AllocationBase;
+            } else if mbi.AllocationBase != first_allocation_base {
+                // Do not walk past the mapped section into unrelated adjacent allocations.
                 break;
             }
             total = total.saturating_add(mbi.RegionSize);
@@ -81,23 +88,23 @@ mod imp {
     }
 
     impl MappedPool {
-        pub fn slice(&self, start: usize, len: usize) -> Option<&[u8]> {
+        pub fn read_into(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
             if start.checked_add(len)? > self.len {
                 return None;
             }
-            unsafe { Some(std::slice::from_raw_parts(self.base.add(start), len)) }
+            out.clear();
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.base.add(start), len) });
+            Some(())
         }
     }
 }
 
 #[cfg(unix)]
 mod imp {
-    use crate::err::{CErr, CResult, Code};
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
 
     pub struct MappedPool {
-        base: *const u8,
+        fd: i32,
         len: usize,
     }
     unsafe impl Send for MappedPool {}
@@ -119,29 +126,52 @@ mod imp {
                 libc::close(fd);
                 return Err((false, "shared memory object smaller than requested size".into()));
             }
-            let ptr = libc::mmap(std::ptr::null_mut(), st.st_size as usize, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
-            libc::close(fd);
-            if ptr == libc::MAP_FAILED {
-                return Err((true, "mmap failed".into()));
-            }
-            Ok(MappedPool { base: ptr as *const u8, len: st.st_size as usize })
+            Ok(MappedPool { fd, len: st.st_size as usize })
         }
     }
 
     impl Drop for MappedPool {
         fn drop(&mut self) {
             unsafe {
-                libc::munmap(self.base as *mut libc::c_void, self.len);
+                libc::close(self.fd);
             }
         }
     }
 
     impl MappedPool {
-        pub fn slice(&self, start: usize, len: usize) -> Option<&[u8]> {
-            if start.checked_add(len)? > self.len {
+        /// Read a slot via `pread` so a truncated/removed shm object returns an error instead
+        /// of raising SIGBUS from a stale mapping.
+        pub fn read_into(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
+            let end = start.checked_add(len)?;
+            if end > self.len {
                 return None;
             }
-            unsafe { Some(std::slice::from_raw_parts(self.base.add(start), len)) }
+            out.clear();
+            out.resize(len, 0);
+            let mut done = 0usize;
+            while done < len {
+                let n = unsafe {
+                    libc::pread(
+                        self.fd,
+                        out[done..].as_mut_ptr() as *mut libc::c_void,
+                        len - done,
+                        (start + done) as libc::off_t,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return None;
+                }
+                if n == 0 {
+                    // Object shrank below the registered size.
+                    return None;
+                }
+                done += n as usize;
+            }
+            Some(())
         }
     }
 }
@@ -158,15 +188,6 @@ pub struct RegisteredPool {
     pub occupied: Vec<bool>,
 }
 
-impl RegisteredPool {
-    pub fn read_slot(&self, idx: u32, data_size: u64) -> CResult<&[u8]> {
-        let start = (idx as u64).checked_mul(self.slot_size).ok_or_else(|| CErr::input_item(0, "slot offset overflow"))? as usize;
-        self.mapped
-            .slice(start, data_size as usize)
-            .ok_or_else(|| CErr::new(Code::InputMismatch, "slot data out of mapped range"))
-    }
-}
-
 pub struct ShmSession {
     pub session_id: String,
     pub pools: BTreeMap<String, RegisteredPool>,
@@ -177,6 +198,15 @@ pub struct ShmSession {
 pub struct ShmRegistry {
     pub sessions: BTreeMap<String, ShmSession>,
     pub session_timeout: std::time::Duration,
+}
+
+/// Maximum live (unexpired) shm sessions; each session pins a mapped region.
+pub const MAX_SHM_SESSIONS: usize = 64;
+
+impl Default for ShmRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShmRegistry {
@@ -224,6 +254,10 @@ pub fn register_pool(
     let total = (slot_count as u64)
         .checked_mul(slot_size)
         .ok_or_else(|| CErr::bad("slot_count * slot_size overflows"))?;
+    reg.expire();
+    if reg.sessions.len() >= MAX_SHM_SESSIONS {
+        return Err(CErr::new(Code::EngineUnavailable, "shm session capacity reached"));
+    }
     let mapped = match imp::open_pool(pool_name, total) {
         Ok(m) => m,
         Err((true, msg)) => return Err(CErr::new(Code::EngineUnavailable, msg)),

@@ -74,7 +74,7 @@ package cuda=default_cuda: (_ort_dlls "target/release" cuda)
         echo "no Visual Studio installation found by vswhere" >&2
         exit 1
     fi
-    crt=$(ls -d "$(cygpath -u "$vs_root")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1)
+    crt=$(ls -d "$(cygpath -u "$vs_root")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1 || true)
     if [ -z "$crt" ]; then
         echo "VC++ runtime not found under $vs_root/VC/Redist" >&2
         exit 1

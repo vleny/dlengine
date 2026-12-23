@@ -13,6 +13,7 @@ fn main() {
     for p in &protos {
         println!("cargo:rerun-if-changed={p}");
     }
+    println!("cargo:rerun-if-env-changed=PROTOC");
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)

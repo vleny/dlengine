@@ -12,7 +12,7 @@ pub enum Task {
 }
 
 impl Task {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "classification" => Some(Task::Classification),
             "detection" => Some(Task::Detection),
@@ -431,7 +431,7 @@ pub const SUPPORTED_FAMILIES: &[&str] = &["yolov8", "yolov11"];
 pub const SUPPORTED_PROFILE_MAJOR: &str = "1";
 
 pub fn resolve_profile(shell: &Shell) -> CResult<Task> {
-    let task = Task::from_str(&shell.task_type);
+    let task = Task::parse(&shell.task_type);
     let known = SUPPORTED_FAMILIES.contains(&shell.family.as_str()) && task.is_some();
     if !known || version_major(&shell.profile_version) != SUPPORTED_PROFILE_MAJOR {
         return Err(CErr::path(
@@ -528,28 +528,6 @@ pub fn check_param(d: &ParamDecl, v: &ParamValue) -> Result<(), String> {
         (ParamKind::Integer, _) => Err(format!("`{}` must be an integer", d.name)),
         (ParamKind::Bool, ParamValue::Bool(_)) => Ok(()),
         (ParamKind::Bool, _) => Err(format!("`{}` must be a boolean", d.name)),
-    }
-}
-
-pub fn json_to_param(v: &Value) -> Option<ParamValue> {
-    match v {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if n.is_f64() && n.as_f64().is_some_and(|f| f.fract() != 0.0) {
-                    return Some(ParamValue::Number(n.as_f64().unwrap()));
-                }
-                // Exact integer representation in JSON. Integer params require an integer token;
-                // number params accept any JSON number.
-                Some(ParamValue::Integer(i))
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u).ok().map(ParamValue::Integer).or_else(|| Some(ParamValue::Number(u as f64)))
-            } else {
-                n.as_f64().map(ParamValue::Number)
-            }
-        }
-        Value::Bool(b) => Some(ParamValue::Bool(*b)),
-        Value::String(s) => Some(ParamValue::String(s.clone())),
-        _ => None,
     }
 }
 
@@ -827,9 +805,4 @@ pub fn param_value_to_json(v: &ParamValue) -> Value {
         ParamValue::Bool(b) => serde_json::json!(b),
         ParamValue::String(s) => serde_json::json!(s),
     }
-}
-
-/// Validate only `profile_data` for direct decode (conformance decode op).
-pub fn validate_profile_for_decode(shell: &Shell, task: Task) -> CResult<ProfileData> {
-    check_profile_data(&shell.profile_data, task)
 }

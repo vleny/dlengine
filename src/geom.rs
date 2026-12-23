@@ -297,15 +297,14 @@ pub fn letterbox_geom(w: u32, h: u32, target_w: u32, target_h: u32) -> Letterbox
 }
 
 /// OpenCV INTER_LINEAR resize (half-pixel center, clamped edges).
-pub fn resize_opencv(src: &Image, dst_w: u32, dst_h: u32) -> Image {
+pub fn resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
     if dst_w == src.width && dst_h == src.height {
-        return src.clone();
+        return Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
     }
     let ch = src.color.channels();
     let mut out = Image::new(dst_w, dst_h, src.color);
     let xs = opencv_samples(src.width as usize, dst_w as usize, ch);
     let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch);
-    let sw = src.width as usize;
     for j in 0..dst_h as usize {
         let yj = &ys[j];
         for i in 0..dst_w as usize {
@@ -322,7 +321,6 @@ pub fn resize_opencv(src: &Image, dst_w: u32, dst_h: u32) -> Image {
             }
         }
     }
-    let _ = sw;
     out
 }
 
@@ -358,7 +356,7 @@ fn clamp_u8(v: f64) -> u8 {
 }
 
 /// Letterbox to target canvas: resized content centered, fill 114.
-pub fn letterbox(src: &Image, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
+pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
     let resized = resize_opencv(src, geom.content_w, geom.content_h);
     let ch = src.color.channels();
@@ -391,8 +389,8 @@ fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> PilPlan {
     let support = filter_scale;
     let mut offsets = vec![0usize; out_size + 1];
     let mut taps = Vec::with_capacity(out_size * 2 + 16);
-    for xx in 0..out_size {
-        offsets[xx] = taps.len();
+    for (xx, offset) in offsets.iter_mut().enumerate().take(out_size) {
+        *offset = taps.len();
         let center = (xx as f64 + 0.5) * scale;
         let xmin = ((center - support + 0.5) as isize).max(0) as usize;
         let xmax = ((center + support + 0.5) as isize).min(in_size as isize) as usize;
@@ -439,12 +437,12 @@ fn clip8_fixed(v: i64) -> u8 {
 }
 
 /// PIL bilinear resize (two-pass, 8-bit intermediate).
-pub fn resize_pil(src: &Image, dst_w: u32, dst_h: u32) -> Image {
+pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
     if dst_w == src.width && dst_h == src.height {
-        return src.clone();
+        return Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
     }
     let ch = src.color.channels();
-    let mut cur = src.clone();
+    let mut cur = Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
     if dst_w != src.width {
         let plan = pil_plan(src.width as usize, dst_w as usize, ch);
         let mut inter = Image::new(dst_w, src.height, src.color);
@@ -493,7 +491,7 @@ pub fn resize_pil(src: &Image, dst_w: u32, dst_h: u32) -> Image {
 }
 
 /// Classification Resize + CenterCrop.
-pub fn resize_center_crop(src: &Image, target_w: u32, target_h: u32) -> Image {
+pub fn resize_center_crop(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Image {
     if target_w != target_h {
         return resize_pil(src, target_w, target_h);
     }
@@ -531,31 +529,46 @@ pub fn resize_center_crop(src: &Image, target_w: u32, target_h: u32) -> Image {
     out
 }
 
+/// Borrowed view of a pixel buffer; lets preprocessing avoid cloning large inputs.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub color: ColorFormat,
+    pub pix: &'a [u8],
+}
+
+impl<'a> ImageRef<'a> {
+    pub fn new(width: u32, height: u32, color: ColorFormat, pix: &'a [u8]) -> Self {
+        Self { width, height, color, pix }
+    }
+}
+
 /// Color conversion. Returns `Err` for RGB/BGR -> GRAY (rejected) and for invalid inputs.
-pub fn convert_color(src: &Image, dst: ColorFormat) -> Result<(Image, bool), &'static str> {
+pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow::Cow<'_, [u8]>, bool), &'static str> {
     if src.color == dst {
-        return Ok((src.clone(), false));
+        return Ok((std::borrow::Cow::Borrowed(src.pix), false));
     }
     let n = src.width as usize * src.height as usize;
     match (src.color, dst) {
         (ColorFormat::Gray, ColorFormat::Rgb) | (ColorFormat::Gray, ColorFormat::Bgr) => {
-            let mut out = Image::new(src.width, src.height, dst);
+            let mut out = vec![0u8; n * 3];
             for i in 0..n {
                 let v = src.pix[i];
-                out.pix[i * 3] = v;
-                out.pix[i * 3 + 1] = v;
-                out.pix[i * 3 + 2] = v;
+                out[i * 3] = v;
+                out[i * 3 + 1] = v;
+                out[i * 3 + 2] = v;
             }
-            Ok((out, true))
+            Ok((std::borrow::Cow::Owned(out), true))
         }
         (ColorFormat::Rgb, ColorFormat::Bgr) | (ColorFormat::Bgr, ColorFormat::Rgb) => {
-            let mut out = Image::new(src.width, src.height, dst);
+            let mut out = vec![0u8; n * 3];
             for i in 0..n {
-                out.pix[i * 3] = src.pix[i * 3 + 2];
-                out.pix[i * 3 + 1] = src.pix[i * 3 + 1];
-                out.pix[i * 3 + 2] = src.pix[i * 3];
+                out[i * 3] = src.pix[i * 3 + 2];
+                out[i * 3 + 1] = src.pix[i * 3 + 1];
+                out[i * 3 + 2] = src.pix[i * 3];
             }
-            Ok((out, true))
+            Ok((std::borrow::Cow::Owned(out), true))
         }
         _ => Err("color reduction not allowed"),
     }
@@ -572,7 +585,7 @@ pub struct Prepared {
 }
 
 pub fn preprocess_for_profile(
-    src: &Image,
+    src: ImageRef<'_>,
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
@@ -593,13 +606,23 @@ pub fn preprocess_for_profile(
             );
         }
     }
-    let orig_w = converted.width;
-    let orig_h = converted.height;
+    let orig_w = src.width;
+    let orig_h = src.height;
+    // Validate the profile canvas before allocating: a manifest may declare up to 65536x65536,
+    // which would otherwise try to allocate tens of GiB for one tensor.
+    let canvas_bytes = (target_w as u64)
+        .checked_mul(target_h as u64)
+        .and_then(|v| v.checked_mul(12))
+        .ok_or_else(|| CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor size overflow"))?;
+    if canvas_bytes > 512 * 1024 * 1024 {
+        return Err(CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"));
+    }
+    let converted = ImageRef::new(orig_w, orig_h, dst_color, &converted);
     let (canvas, geom) = if task == Task::Classification {
-        let img = resize_center_crop(&converted, target_w, target_h);
+        let img = resize_center_crop(converted, target_w, target_h);
         (img, LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 })
     } else {
-        letterbox(&converted, target_w, target_h)
+        letterbox(converted, target_w, target_h)
     };
     // Convert to NCHW f32 normalized /255. Canvas is always 3-channel at this point.
     let hw = target_h as usize * target_w as usize;

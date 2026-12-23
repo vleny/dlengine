@@ -1,5 +1,4 @@
 pub mod decode;
-pub mod endpoint;
 pub mod engine;
 pub mod err;
 pub mod geom;
@@ -10,7 +9,6 @@ pub mod proto;
 pub mod runtime;
 pub mod service;
 pub mod shm;
-pub mod validate;
 pub mod vlenym;
 
 pub use proto::dl::engine::v1 as pb;

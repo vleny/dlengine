@@ -1,8 +1,8 @@
 use crate::err::{CErr, CResult};
-use crate::manifest::{Binding, ColorFormat, Manifest, Task};
+use crate::manifest::{Manifest, Task};
 use crate::proto::onnx as onnx_pb;
 use prost::Message;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const FLOAT32: i32 = 1;
 
@@ -68,6 +68,8 @@ fn tensor_from_vi(vi: &onnx_pb::ValueInfoProto) -> (String, Option<TensorInfo>) 
 }
 
 fn collect_graph(g: &onnx_pb::GraphProto, init: &mut BTreeSet<String>) {
+    // Only the main graph's initializers shadow graph inputs; subgraph initializers are
+    // scoped to their subgraph and must not filter top-level input names.
     for i in &g.initializer {
         if let Some(n) = &i.name {
             init.insert(n.clone());
@@ -80,16 +82,91 @@ fn collect_graph(g: &onnx_pb::GraphProto, init: &mut BTreeSet<String>) {
             }
         }
     }
-    for n in &g.node {
-        for a in &n.attribute {
-            if let Some(sub) = &a.g {
-                collect_graph(sub, init);
+}
+
+fn has_external(t: &onnx_pb::TensorProto) -> bool {
+    t.data_location == Some(1)
+}
+
+fn sparse_external(s: &onnx_pb::SparseTensorProto) -> bool {
+    s.values.as_ref().is_some_and(has_external) || s.indices.as_ref().is_some_and(has_external)
+}
+
+fn attributes_external(attrs: &[onnx_pb::AttributeProto]) -> bool {
+    for a in attrs {
+        if let Some(t) = &a.t {
+            if has_external(t) {
+                return true;
             }
-            for sub in &a.graphs {
-                collect_graph(sub, init);
+        }
+        for t in &a.tensors {
+            if has_external(t) {
+                return true;
+            }
+        }
+        if let Some(s) = &a.sparse_tensor {
+            if sparse_external(s) {
+                return true;
+            }
+        }
+        for s in &a.sparse_tensors {
+            if sparse_external(s) {
+                return true;
+            }
+        }
+        if let Some(sub) = &a.g {
+            if graph_external(sub) {
+                return true;
+            }
+        }
+        for sub in &a.graphs {
+            if graph_external(sub) {
+                return true;
             }
         }
     }
+    false
+}
+
+fn graph_external(g: &onnx_pb::GraphProto) -> bool {
+    if g.initializer.iter().any(has_external) {
+        return true;
+    }
+    if g.sparse_initializer.iter().any(sparse_external) {
+        return true;
+    }
+    g.node.iter().any(|n| attributes_external(&n.attribute))
+}
+
+/// Scan the whole model for tensors carrying `data_location = EXTERNAL`: main graph, nested
+/// subgraphs, sparse initializers, node attributes, local functions and training graphs.
+fn model_external(model: &onnx_pb::ModelProto) -> bool {
+    if let Some(g) = &model.graph {
+        if graph_external(g) {
+            return true;
+        }
+    }
+    for ti in &model.training_info {
+        if let Some(g) = &ti.initialization {
+            if graph_external(g) {
+                return true;
+            }
+        }
+        if let Some(g) = &ti.algorithm {
+            if graph_external(g) {
+                return true;
+            }
+        }
+    }
+    for f in &model.functions {
+        if attributes_external(&f.attribute_proto) {
+            return true;
+        }
+        if f.node.iter().any(|n| attributes_external(&n.attribute)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
@@ -114,43 +191,7 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
         return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {opset}")));
     }
 
-    // external data check: any tensor in initializers or attributes referencing external data
-    fn has_external(t: &onnx_pb::TensorProto) -> bool {
-        t.data_location == Some(1)
-    }
-    fn graph_external(g: &onnx_pb::GraphProto) -> bool {
-        for t in &g.initializer {
-            if has_external(t) {
-                return true;
-            }
-        }
-        for n in &g.node {
-            for a in &n.attribute {
-                if let Some(t) = &a.t {
-                    if has_external(t) {
-                        return true;
-                    }
-                }
-                for t in &a.tensors {
-                    if has_external(t) {
-                        return true;
-                    }
-                }
-                if let Some(sub) = &a.g {
-                    if graph_external(sub) {
-                        return true;
-                    }
-                }
-                for sub in &a.graphs {
-                    if graph_external(sub) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-    if graph_external(graph) {
+    if model_external(&model) {
         return Err(CErr::package(
             "model.onnx",
             "ONNX model references external data, which is not allowed",
@@ -399,29 +440,3 @@ fn validate_profile_tensors(
     Ok(())
 }
 
-/// Find the graph output name bound to the given role.
-pub fn bound_name<'a>(b: &'a [Binding], role: &str) -> &'a str {
-    b.iter().find(|x| x.role == role).map(|x| x.name.as_str()).unwrap_or("")
-}
-
-pub fn color_proto(c: ColorFormat) -> crate::pb::ColorFormat {
-    match c {
-        ColorFormat::Rgb => crate::pb::ColorFormat::Rgb,
-        ColorFormat::Bgr => crate::pb::ColorFormat::Bgr,
-        ColorFormat::Gray => crate::pb::ColorFormat::Gray,
-    }
-}
-
-/// Parse a manifest JSON string into a validated Manifest and raw JSON.
-pub fn parse_manifest_bytes(bytes: &[u8]) -> CResult<(serde_json::Value, Manifest)> {
-    let v: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
-    let m = crate::manifest::validate_manifest_value(&v)
-        .map_err(|e| if e.field_path.as_deref() == Some("manifest") { e } else { e })?;
-    Ok((v, m))
-}
-
-/// Helper: map param overrides from manifest for LoadModelResponse.
-pub fn effective_params_map(m: &Manifest) -> BTreeMap<String, crate::manifest::ParamValue> {
-    m.inference_params.clone()
-}

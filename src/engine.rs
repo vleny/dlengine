@@ -2,13 +2,14 @@
 
 use crate::decode::{self, Params as DecodeParams, RawOutputs};
 use crate::err::{CErr, CResult, Code};
-use crate::geom::{self, Image as PixImage};
+use crate::geom;
 use crate::imaging::{self, ImgFormat};
 use crate::manifest::{ColorFormat, Manifest, ParamValue, Task};
 use crate::pb;
 use crate::shm::ShmRegistry;
 use crate::vlenym;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -30,6 +31,33 @@ pub const ENGINE_VERSION: &str = concat!("dlengine-", env!("CARGO_PKG_VERSION"))
 pub const MAX_COLLECTION_RESULTS: usize = 4096;
 pub const MAX_GLOBAL_COLLECTION_PENDING: usize = 4096;
 pub const MAX_GLOBAL_COLLECTION_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound for one `.vlenym` package (path read or streamed chunks).
+pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Upper bound for in-memory payload bytes held by pending Submit snapshots.
+pub const MAX_GLOBAL_COLLECTION_PENDING_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound for the number of live result collections.
+pub const MAX_COLLECTIONS: usize = 4096;
+
+/// Lock a std mutex, recovering the guard if an earlier holder panicked so one panic cannot
+/// poison every later request.
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Atomically reserve `add` from `counter` while keeping the total at or below `max`.
+pub fn reserve_budget(counter: &AtomicUsize, add: usize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = cur.checked_add(add) else { return false };
+        if next > max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ModelState {
@@ -83,7 +111,7 @@ pub struct ModelSlot {
 
 impl ModelSlot {
     pub fn state(&self) -> ModelState {
-        self.inner.lock().unwrap().state.clone()
+        lock(&self.inner).state.clone()
     }
 }
 
@@ -131,6 +159,20 @@ pub struct Engine {
     /// Actual device of the most recently loaded backend (`None` until a session exists or
     /// the backend was explicitly pinned to CPU).
     pub active_device: Mutex<Option<crate::runtime::BackendDevice>>,
+    /// Serializes registration and unload so two concurrent LoadModel/UnloadModel calls for the
+    /// same model_id cannot interleave their persistence writes.
+    pub registry_lock: Mutex<()>,
+    /// Total result bytes stored across all collections.
+    pub collection_bytes: AtomicUsize,
+    /// Total payload bytes reserved by pending Submit snapshots.
+    pub collection_pending_bytes: AtomicUsize,
+    /// Number of pending (accepted, not yet completed) Submit requests across collections.
+    pub collection_pending: AtomicUsize,
+    /// Set once a graceful shutdown has started; streaming handlers poll this to stop accepting
+    /// new work and to end waits that would otherwise block server shutdown.
+    pub shutdown: std::sync::atomic::AtomicBool,
+    /// Wakes streaming readers waiting for new frames when shutdown starts.
+    pub shutdown_notify: tokio::sync::Notify,
 }
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -189,6 +231,30 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Read a local model package path, enforcing the 4 GiB package cap before allocating.
+pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(p)
+        .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
+    if !meta.is_file() {
+        return Err(CErr::package("package", format!("path `{p}` is not a regular file")));
+    }
+    if meta.len() > MAX_PACKAGE_BYTES {
+        return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX_PACKAGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
+    if buf.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+    }
+    Ok(buf)
 }
 
 pub fn json_values_equal(a: &Value, b: &Value) -> bool {
@@ -253,7 +319,8 @@ impl Engine {
         let _ = std::fs::create_dir_all(store_dir.join("models"));
         let max_resident = std::env::var("VLENY_MAX_RESIDENT_MODELS")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
             .unwrap_or(4);
         let initial_device = match device_request {
             DeviceRequest::Cpu => Some(crate::runtime::BackendDevice {
@@ -272,6 +339,12 @@ impl Engine {
             backend_name: "ONNX Runtime".to_string(),
             device_request,
             active_device: Mutex::new(initial_device),
+            registry_lock: Mutex::new(()),
+            collection_bytes: AtomicUsize::new(0),
+            collection_pending_bytes: AtomicUsize::new(0),
+            collection_pending: AtomicUsize::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            shutdown_notify: tokio::sync::Notify::new(),
         });
         engine.restore_persisted();
         engine
@@ -282,6 +355,13 @@ impl Engine {
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
         for e in rd.flatten() {
             let d = e.path();
+            let fname = e.file_name();
+            let fname = fname.to_string_lossy();
+            if fname.starts_with('.') {
+                // Leftover temp persistence dir or unload tombstone from an earlier run.
+                let _ = std::fs::remove_dir_all(&d);
+                continue;
+            }
             if !d.is_dir() {
                 continue;
             }
@@ -332,7 +412,7 @@ impl Engine {
                 let m = crate::manifest::validate_manifest_value(&manifest_v).ok();
                 let g = m.as_ref().and_then(|m| std::fs::read(&onnx_path).ok().and_then(|b| crate::onnx_check::parse_onnx(&b, m).ok()));
                 let slot = build_error(reason, message, m, g);
-                self.models.lock().unwrap().insert(model_id, slot);
+                lock(&self.models).insert(model_id, slot);
                 continue;
             }
             // Validate manifest snapshot (private copy: semantics were validated at registration).
@@ -340,7 +420,7 @@ impl Engine {
                 Ok(m) => m,
                 Err(e) => {
                     let slot = build_error(pb::ModelFailureReason::Package, format!("persisted manifest invalid: {}", e.message), None, None);
-                    self.models.lock().unwrap().insert(model_id, slot);
+                    lock(&self.models).insert(model_id, slot);
                     continue;
                 }
             };
@@ -354,21 +434,21 @@ impl Engine {
                     let digest = hex::encode(h.finalize());
                     if digest != sha || manifest.model_sha256 != sha {
                         let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
-                        self.models.lock().unwrap().insert(model_id, slot);
+                        lock(&self.models).insert(model_id, slot);
                         continue;
                     }
                     match crate::onnx_check::parse_onnx(&b, &manifest) {
                         Ok(g) => g,
                         Err(e) => {
                             let slot = build_error(pb::ModelFailureReason::Package, e.message, Some(manifest), None);
-                            self.models.lock().unwrap().insert(model_id, slot);
+                            lock(&self.models).insert(model_id, slot);
                             continue;
                         }
                     }
                 }
                 None => {
                     let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
-                    self.models.lock().unwrap().insert(model_id, slot);
+                    lock(&self.models).insert(model_id, slot);
                     continue;
                 }
             };
@@ -386,11 +466,20 @@ impl Engine {
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
             });
-            self.models.lock().unwrap().insert(model_id, slot);
+            lock(&self.models).insert(model_id, slot);
         }
     }
 
-    fn persist_error_state(slot: &ModelSlot, reason: pb::ModelFailureReason, message: &str) {
+    /// Persist a terminal load error only while `slot` is still the registered instance for its
+    /// model_id, so an unloaded (or replaced) slot cannot clobber a newer registration's state.
+    fn persist_error_state(engine: &Engine, slot: &ModelSlot, reason: pb::ModelFailureReason, message: &str) {
+        {
+            let models = lock(&engine.models);
+            match models.get(&slot.model_id) {
+                Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
+                _ => return,
+            }
+        }
         let mut meta = serde_json::json!({
             "model_id": slot.model_id,
             "sha256": slot.sha256,
@@ -408,6 +497,18 @@ impl Engine {
         let _ = write_atomic(&slot.persist_dir.join("meta.json"), meta.to_string().as_bytes());
     }
 
+    // ---------------- shutdown ----------------
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Begin graceful shutdown: flag streaming handlers to stop and wake any waiters.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+    }
+
     // ---------------- LoadModel / InspectModel / UnloadModel ----------------
 
     pub fn inspect_model(&self, data: Vec<u8>) -> CResult<vlenym::InspectedPackage> {
@@ -418,9 +519,27 @@ impl Engine {
         if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
         }
-        let removed = self.models.lock().unwrap().remove(model_id);
+        let _reg = lock(&self.registry_lock);
+        let removed = lock(&self.models).remove(model_id);
         if let Some(slot) = removed {
-            let _ = std::fs::remove_dir_all(&slot.persist_dir);
+            // Tombstone first: rename the persist dir to a `.trash-*` name (skipped by
+            // restore_persisted) so a failed delete can never resurrect the model on restart.
+            let trash = slot.persist_dir.parent().map(|parent| {
+                parent.join(format!(
+                    ".trash-{}-{}-{}",
+                    slot.persist_dir.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
+                    std::process::id(),
+                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ))
+            });
+            match trash {
+                Some(t) if std::fs::rename(&slot.persist_dir, &t).is_ok() => {
+                    let _ = std::fs::remove_dir_all(&t);
+                }
+                _ => {
+                    let _ = std::fs::remove_dir_all(&slot.persist_dir);
+                }
+            }
         }
         Ok(())
     }
@@ -431,7 +550,7 @@ impl Engine {
         }
         // Terminal error check precedes package content validation.
         {
-            let models = self.models.lock().unwrap();
+            let models = lock(&self.models);
             if let Some(slot) = models.get(model_id) {
                 if let ModelState::Error { .. } = slot.state() {
                     return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` is in terminal MODEL_STATE_ERROR")));
@@ -443,20 +562,26 @@ impl Engine {
                 if p.is_empty() {
                     return Err(CErr::bad("path must be non-empty"));
                 }
-                let b = std::fs::read(&p).map_err(|e| {
-                    CErr::package("package", format!("cannot read path `{p}`: {e}"))
-                })?;
+                let b = read_package_file(&p)?;
                 (b, Some(p))
             }
-            SourceInput::Bytes(b) => (b, None),
+            SourceInput::Bytes(b) => {
+                if b.len() as u64 > MAX_PACKAGE_BYTES {
+                    return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+                }
+                (b, None)
+            }
         };
-        let loaded = vlenym::load_package(bytes.clone())?;
+        let loaded = vlenym::load_package(bytes)?;
+        let bytes = loaded.package_bytes;
         let key_sem = crate::manifest::key_semantics(&loaded.manifest);
         let sha = loaded.model_sha256.clone();
 
-        // Idempotency / conflict against current registration (re-check after parse).
+        // Serialize the check-persist-register section so concurrent LoadModel/UnloadModel calls
+        // for the same model_id cannot interleave their persistence writes.
+        let _reg = lock(&self.registry_lock);
         {
-            let models = self.models.lock().unwrap();
+            let models = lock(&self.models);
             if let Some(existing) = models.get(model_id) {
                 if let ModelState::Error { .. } = existing.state() {
                     return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` is in terminal MODEL_STATE_ERROR")));
@@ -471,33 +596,54 @@ impl Engine {
             }
         }
 
-        // Persist private copy atomically.
-        let dir = self.store_dir.join("models").join(model_dir_name(model_id));
-        std::fs::create_dir_all(&dir).map_err(|e| {
+        // Persist private copy into a fresh temp directory, then rename it into place atomically.
+        let models_root = self.store_dir.join("models");
+        std::fs::create_dir_all(&models_root).map_err(|e| {
             CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
         })?;
-        let pkg_path = dir.join("package.vlenym");
-        let onnx_path = dir.join("model.onnx");
-        let meta_path = dir.join("meta.json");
-        if let Err(e) = write_atomic(&onnx_path, &loaded.model_onnx)
-            .and_then(|_| write_atomic(&pkg_path, &bytes))
-            .and_then(|_| {
-                let meta = serde_json::json!({
-                    "model_id": model_id,
-                    "sha256": sha,
-                    "family": loaded.manifest.family,
-                    "task_type": loaded.manifest.task_type,
-                    "profile_version": loaded.manifest.profile_version,
-                    "manifest": manifest_to_value(&loaded.manifest),
-                    "key_semantics": key_sem,
-                    "original_path": original_path,
-                });
-                write_atomic(&meta_path, meta.to_string().as_bytes())
-            })
-        {
-            let _ = std::fs::remove_dir_all(&dir);
+        let dir_name = model_dir_name(model_id);
+        let dir = models_root.join(&dir_name);
+        let tmp_dir = models_root.join(format!(
+            ".tmp-{}-{}-{}",
+            dir_name,
+            std::process::id(),
+            REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp_pkg = tmp_dir.join("package.vlenym");
+        let tmp_onnx = tmp_dir.join("model.onnx");
+        let tmp_meta = tmp_dir.join("meta.json");
+        let persist = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&tmp_dir)?;
+            write_atomic(&tmp_onnx, &loaded.model_onnx)?;
+            write_atomic(&tmp_pkg, &bytes)?;
+            let meta = serde_json::json!({
+                "model_id": model_id,
+                "sha256": sha,
+                "family": loaded.manifest.family,
+                "task_type": loaded.manifest.task_type,
+                "profile_version": loaded.manifest.profile_version,
+                "manifest": manifest_to_value(&loaded.manifest),
+                "key_semantics": key_sem,
+                "original_path": original_path,
+            });
+            // meta.json is written last: a dir without meta.json is an incomplete persist.
+            write_atomic(&tmp_meta, meta.to_string().as_bytes())
+        })();
+        if let Err(e) = persist {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
+        // A pre-existing final dir can only be an orphan from a crashed earlier run (registrations
+        // are serialized by registry_lock and the registry check above found no live slot).
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        if let Err(e) = std::fs::rename(&tmp_dir, &dir) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
+        }
+        let pkg_path = dir.join("package.vlenym");
+        let onnx_path = dir.join("model.onnx");
 
         let slot = Arc::new(ModelSlot {
             model_id: model_id.to_string(),
@@ -515,7 +661,7 @@ impl Engine {
         });
         let resp = make_model_response(&slot);
         {
-            let mut models = self.models.lock().unwrap();
+            let mut models = lock(&self.models);
             if let Some(existing) = models.get(model_id) {
                 if existing.sha256 != sha || !json_values_equal(&existing.key_semantics, &key_sem) {
                     return Err(CErr::new(Code::ModelIdConflict, "model_id conflict"));
@@ -527,6 +673,7 @@ impl Engine {
             }
             models.insert(model_id.to_string(), slot.clone());
         }
+        drop(_reg);
         // Kick off background automatic loading/warming; LoadModel returns before warmup completes.
         let engine = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -539,7 +686,7 @@ impl Engine {
     pub fn ensure_ready(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Arc<Mutex<Backend>>, CErr> {
         loop {
             {
-                let mut inner = slot.inner.lock().unwrap();
+                let mut inner = lock(&slot.inner);
                 match &inner.state {
                     ModelState::Ready => {
                         if let Some(s) = inner.session.clone() {
@@ -551,7 +698,7 @@ impl Engine {
                         return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
                     }
                     ModelState::Loading | ModelState::Warming => {
-                        let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(100)).unwrap();
+                        let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
                         drop(g);
                         continue;
                     }
@@ -561,8 +708,13 @@ impl Engine {
                 }
             }
             // Perform load outside the lock (single loader per slot; others wait on Condvar).
-            let result = self.do_load(slot);
-            let mut inner = slot.inner.lock().unwrap();
+            // A panic inside the backend (or ORT bindings, e.g. an ORT DLL older than API 24)
+            // must not leave the slot stuck in `Loading` forever.
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_load(slot))) {
+                Ok(r) => r,
+                Err(_) => Err(LoadFail::Transient("backend load panicked".to_string())),
+            };
+            let mut inner = lock(&slot.inner);
             match result {
                 Ok(backend) => {
                     let device = backend.device_info().clone();
@@ -571,7 +723,7 @@ impl Engine {
                     inner.vram_bytes = if device.is_cuda { estimate_vram(slot) } else { 0 };
                     inner.last_used = Instant::now();
                     {
-                        let mut active = self.active_device.lock().unwrap();
+                        let mut active = lock(&self.active_device);
                         // Auto/CUDA mode may pick CPU when CUDA is unavailable; a CPU-only
                         // request keeps CPU even if a stale CUDA record somehow exists.
                         if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
@@ -585,7 +737,7 @@ impl Engine {
                     inner.state = ModelState::Error { reason, message: msg.clone() };
                     inner.vram_bytes = 0;
                     drop(inner);
-                    Self::persist_error_state(slot, reason, &msg);
+                    Self::persist_error_state(self, slot, reason, &msg);
                     slot.cv.notify_all();
                     return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {msg}", slot.model_id)));
                 }
@@ -601,7 +753,7 @@ impl Engine {
 
     fn do_load(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Backend, LoadFail> {
         // Enforce LRU if at capacity.
-        self.evict_if_needed(slot).map_err(|msg| LoadFail::Transient(msg))?;
+        self.evict_if_needed(slot).map_err(LoadFail::Transient)?;
 
         // Re-verify stored private copy identity.
         let onnx_bytes = std::fs::read(&slot.onnx_path).map_err(|e| {
@@ -618,6 +770,7 @@ impl Engine {
         if let Err(e) = crate::onnx_check::parse_onnx(&onnx_bytes, &slot.manifest) {
             return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
         }
+        drop(onnx_bytes);
         let (h, w) = (slot.manifest.profile_data.input.height as usize, slot.manifest.profile_data.input.width as usize);
         Backend::load(&slot.onnx_path, h, w, 1, self.device_request).map_err(|(terminal, msg)| {
             if terminal {
@@ -630,27 +783,34 @@ impl Engine {
 
     fn evict_if_needed(&self, current: &Arc<ModelSlot>) -> Result<(), String> {
         loop {
-            let resident: Vec<Arc<ModelSlot>> = {
-                let models = self.models.lock().unwrap();
-                models
-                    .values()
-                    .filter(|s| matches!(s.state(), ModelState::Ready))
-                    .cloned()
-                    .collect()
+            // Count resident models plus slots currently loading (including `current` and any
+            // other loader racing with us): each Loading slot is about to add one resident.
+            let (resident, loading) = {
+                let models = lock(&self.models);
+                let mut resident = Vec::new();
+                let mut loading = 0usize;
+                for s in models.values() {
+                    if matches!(s.state(), ModelState::Ready) {
+                        resident.push(s.clone());
+                    } else if matches!(s.state(), ModelState::Loading) {
+                        loading += 1;
+                    }
+                }
+                (resident, loading)
             };
-            if resident.len() < self.max_resident {
+            if resident.len() + loading <= self.max_resident {
                 return Ok(());
             }
             // pick LRU with no in-flight requests, excluding current
             let mut candidates: Vec<(Instant, Arc<ModelSlot>)> = resident
                 .iter()
                 .filter(|s| s.in_flight.load(Ordering::SeqCst) == 0 && !Arc::ptr_eq(s, current))
-                .map(|s| (s.inner.lock().unwrap().last_used, s.clone()))
+                .map(|s| (lock(&s.inner).last_used, s.clone()))
                 .collect();
             candidates.sort_by_key(|(t, _)| *t);
             let mut evicted = false;
             for (_, cand) in candidates {
-                let mut inner = cand.inner.lock().unwrap();
+                let mut inner = lock(&cand.inner);
                 if matches!(inner.state, ModelState::Ready) && cand.in_flight.load(Ordering::SeqCst) == 0 {
                     inner.session = None;
                     inner.state = ModelState::Idle;
@@ -660,6 +820,11 @@ impl Engine {
                 }
             }
             if !evicted {
+                if resident.len() < self.max_resident {
+                    // Only loaders remain to count; wait for a Loading slot to settle and retry.
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 return Err("no evictable model: all resident models have in-flight requests".into());
             }
         }
@@ -669,25 +834,28 @@ impl Engine {
         let now = Instant::now();
         let mut to_remove = Vec::new();
         for (id, slot) in colls.iter() {
-            let c = slot.inner.lock().unwrap();
+            let c = lock(&slot.inner);
             let idle = c.collecting || c.pending > 0;
             if !idle && now.duration_since(c.last_active) > Duration::from_secs(600) {
                 to_remove.push(id.clone());
             }
         }
         for id in to_remove {
-            colls.remove(&id);
+            if let Some(slot) = colls.remove(&id) {
+                let c = lock(&slot.inner);
+                self.collection_bytes.fetch_sub(c.total_bytes, Ordering::SeqCst);
+            }
         }
     }
 
     // ---------------- GetSystemInfo ----------------
 
     pub fn system_info(&self) -> pb::GetSystemInfoResponse {
-        let models = self.models.lock().unwrap();
+        let models = lock(&self.models);
         let mut statuses = Vec::new();
         let mut vram_used = 0u64;
         for slot in models.values() {
-            let inner = slot.inner.lock().unwrap();
+            let inner = lock(&slot.inner);
             let state = inner.state.clone();
             let vram = if matches!(state, ModelState::Ready) { inner.vram_bytes } else { 0 };
             vram_used = vram_used.saturating_add(vram);
@@ -706,7 +874,7 @@ impl Engine {
                 last_error,
             });
         }
-        let active = self.active_device.lock().unwrap().clone();
+        let active = lock(&self.active_device).clone();
         let (device_name, vram_total_bytes) = match active {
             Some(d) => (d.name, d.vram_total_bytes),
             None => ("CPU".to_string(), 0),
@@ -763,7 +931,7 @@ fn empty_graph() -> crate::onnx_check::GraphInfo {
 fn placeholder_manifest(meta: &Value) -> Manifest {
     let family = meta["family"].as_str().unwrap_or("").to_string();
     let task_type = meta["task_type"].as_str().unwrap_or("").to_string();
-    let task = Task::from_str(&task_type).unwrap_or(Task::Detection);
+    let task = Task::parse(&task_type).unwrap_or(Task::Detection);
     Manifest {
         manifest_version: "1.0".into(),
         family,
@@ -826,7 +994,7 @@ pub fn validate_request_level(
         return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
     }
     let slot = {
-        let models = engine.models.lock().unwrap();
+        let models = lock(&engine.models);
         models.get(&req.model_id).cloned()
     };
     let slot = match slot {
@@ -851,8 +1019,7 @@ pub fn validate_request_level(
     if check_request_id_len && request_id.len() > MAX_REQUEST_ID_BYTES {
         return Err(CErr::bad_path("request_id", "request_id exceeds 256 bytes"));
     }
-    let effective = decode::effective_params_for(slot.manifest.task, &req_params);
-    let params = DecodeParams::from_effective(&slot.manifest.inference_params, &effective);
+    let params = DecodeParams::from_effective(&slot.manifest.inference_params, &req_params);
     Ok((slot, params))
 }
 
@@ -868,7 +1035,7 @@ impl Drop for ShmLease {
         if self.sessions.is_empty() {
             return;
         }
-        let mut reg = self.engine.shm.lock().unwrap();
+        let mut reg = lock(&self.engine.shm);
         for (session_id, slots) in &self.sessions {
             if let Some(sess) = reg.sessions.get_mut(session_id) {
                 for (pool, idx) in slots {
@@ -882,6 +1049,7 @@ impl Drop for ShmLease {
                 sess.in_use.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
+        reg.expire();
     }
 }
 
@@ -911,9 +1079,34 @@ struct ValidatedItem {
     orig_h: u32,
     color: ColorFormat,
     pixels: Vec<u8>,
-    payload_bytes: u64,
-    inline_bytes: u64,
-    decoded_bytes: u64,
+}
+
+/// Add one item's payload contributions to the running whole-request totals and reject as soon
+/// as any limit is crossed.
+fn add_running_totals(
+    total: &mut u64,
+    inline: &mut u64,
+    decoded_total: &mut u64,
+    payload: u64,
+    inline_add: u64,
+    decoded: u64,
+) -> CResult<()> {
+    *total = total
+        .checked_add(payload)
+        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "payload total overflow"))?;
+    *inline = inline
+        .checked_add(inline_add)
+        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "inline payload total overflow"))?;
+    *decoded_total = decoded_total
+        .checked_add(decoded)
+        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "decoded payload total overflow"))?;
+    if *total > MAX_TOTAL_PAYLOAD_BYTES
+        || *inline > MAX_INLINE_PAYLOAD_BYTES
+        || *decoded_total > MAX_TOTAL_PAYLOAD_BYTES
+    {
+        return Err(CErr::new(Code::PayloadTooLarge, "request total payload exceeds limits"));
+    }
+    Ok(())
 }
 
 /// Full validation + payload materialization (copies shm into memory and acquires lease).
@@ -929,6 +1122,11 @@ pub fn validate_and_prepare(
     let _task = slot.manifest.task;
 
     let mut validated: Vec<ValidatedItem> = Vec::with_capacity(req.items.len());
+    // Running whole-request totals, checked per item so oversized batches fail before later
+    // items are decoded/allocated.
+    let mut total: u64 = 0;
+    let mut inline: u64 = 0;
+    let mut decoded_total: u64 = 0;
     // shm references collected in item order: (item_index, slot_index, session_id, pool_name, data_size, seq)
     let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_slot_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
@@ -955,8 +1153,8 @@ pub fn validate_and_prepare(
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
                 }
-                let compact = validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
-                let _ = compact;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0)?;
+                validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
                 let pixels = compact_rows(pix, w, h, cf, frame.stride);
                 check_color_compat(cf, target_color, idx_u32)?;
                 validated.push(ValidatedItem {
@@ -964,9 +1162,6 @@ pub fn validate_and_prepare(
                     orig_h: h,
                     color: cf,
                     pixels,
-                    payload_bytes: bytes,
-                    inline_bytes: bytes,
-                    decoded_bytes: 0,
                 });
             }
             pb::pixel_payload::Storage::Shm(slot_ref) => {
@@ -986,7 +1181,8 @@ pub fn validate_and_prepare(
                 if slot_ref.session_id.is_empty() {
                     return Err(CErr::input_item(idx_u32, "unknown shm session"));
                 }
-                let _ = validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, 0, 0)?;
+                validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
                 check_color_compat(cf, target_color, idx_u32)?;
                 // duplicate checks (item order: first occurrence valid, later illegal)
                 let identity = (slot_ref.session_id.clone(), slot_ref.pool_name.clone(), slot_ref.slot_index);
@@ -1002,9 +1198,6 @@ pub fn validate_and_prepare(
                     orig_h: h,
                     color: cf,
                     pixels: Vec::new(),
-                    payload_bytes: bytes,
-                    inline_bytes: 0,
-                    decoded_bytes: 0,
                 });
             }
             pb::pixel_payload::Storage::Encoded(enc) => {
@@ -1025,8 +1218,13 @@ pub fn validate_and_prepare(
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
                 }
-                let decoded = imaging::decode_encoded(&enc.data, declared)
-                    .map_err(|e| CErr::input_item(idx_u32, format!("encoded image: {}", e.message())))?;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0)?;
+                let decoded = imaging::decode_encoded(&enc.data, declared).map_err(|e| match e {
+                    imaging::ImgError::TooLarge(m) => {
+                        CErr::new(Code::PayloadTooLarge, format!("encoded image: {m}")).with_item(idx_u32)
+                    }
+                    other => CErr::input_item(idx_u32, format!("encoded image: {}", other.message())),
+                })?;
                 if decoded.width == 0 || decoded.height == 0 || decoded.width > 65536 || decoded.height > 65536 {
                     return Err(CErr::input_item(idx_u32, "decoded image dimensions out of range"));
                 }
@@ -1034,38 +1232,22 @@ pub fn validate_and_prepare(
                 if decoded_bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "decoded image exceeds 128 MB").with_item(idx_u32));
                 }
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, 0, 0, decoded_bytes)?;
                 check_color_compat(decoded.color, target_color, idx_u32)?;
                 validated.push(ValidatedItem {
                     orig_w: decoded.width,
                     orig_h: decoded.height,
                     color: decoded.color,
                     pixels: decoded.pixels,
-                    payload_bytes: bytes,
-                    inline_bytes: bytes,
-                    decoded_bytes,
                 });
             }
         }
     }
 
-    // Whole-request totals.
-    let mut total: u64 = 0;
-    let mut inline: u64 = 0;
-    let mut decoded_total: u64 = 0;
-    for v in &validated {
-        total = total.checked_add(v.payload_bytes).ok_or_else(|| CErr::new(Code::PayloadTooLarge, "payload total overflow"))?;
-        inline = inline.checked_add(v.inline_bytes).ok_or_else(|| CErr::new(Code::PayloadTooLarge, "inline payload total overflow"))?;
-        decoded_total = decoded_total.checked_add(v.decoded_bytes).ok_or_else(|| CErr::new(Code::PayloadTooLarge, "decoded payload total overflow"))?;
-    }
-    if total > MAX_TOTAL_PAYLOAD_BYTES || inline > MAX_INLINE_PAYLOAD_BYTES || decoded_total > MAX_TOTAL_PAYLOAD_BYTES {
-        return Err(CErr::new(Code::PayloadTooLarge, "request total payload exceeds limits"));
-    }
-
     // shm static validation + atomic seq/occupy + read data (all under one lock).
     let mut lease_sessions: Vec<(String, Vec<(String, u32)>)> = Vec::new();
     if !shm_refs.is_empty() {
-        let engine_shm = &engine.shm;
-        let mut reg = engine_shm.lock().unwrap();
+        let mut reg = lock(&engine.shm);
         reg.expire();
         let mut per_session: BTreeMap<String, Vec<(usize, pb::ShmSlot)>> = BTreeMap::new();
         for (idx, s) in &shm_refs {
@@ -1114,10 +1296,30 @@ pub fn validate_and_prepare(
         for (idx, s) in &shm_refs {
             let sess = reg.sessions.get(&s.session_id).unwrap();
             let pool = sess.pools.get(&s.pool_name).unwrap();
-            let start = (s.slot_index as u64 * pool.slot_size) as usize;
-            let data = match pool.mapped.slice(start, s.data_size as usize) {
-                Some(d) => d.to_vec(),
+            let start = match (s.slot_index as u64).checked_mul(pool.slot_size).and_then(|v| usize::try_from(v).ok()) {
+                Some(v) => v,
                 None => {
+                    // Release occupancy acquired above.
+                    for (session_id, slots) in &lease_sessions {
+                        if let Some(sess) = reg.sessions.get_mut(session_id) {
+                            for (pn, i) in slots {
+                                if let Some(p) = sess.pools.get_mut(pn) {
+                                    if let Some(o) = p.occupied.get_mut(*i as usize) {
+                                        *o = false;
+                                    }
+                                }
+                            }
+                            sess.in_use.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    return Err(CErr::input_item(*idx as u32, "slot data out of mapped range"));
+                }
+            };
+            let mut data = Vec::new();
+            let read_ok = pool.mapped.read_into(start, s.data_size as usize, &mut data).is_some();
+            let data = match read_ok {
+                true => data,
+                false => {
                     // Release occupancy acquired above.
                     for (session_id, slots) in &lease_sessions {
                         if let Some(sess) = reg.sessions.get_mut(session_id) {
@@ -1261,84 +1463,70 @@ fn run_inference(
     let target_h = pd.input.height;
     let dst_color = pd.input.color_format;
 
-    // Preprocess each item -> NCHW tensor data.
-    let mut tensors: Vec<Vec<f32>> = Vec::with_capacity(prepared.items.len());
-    let t_pre_start = Instant::now();
-    for (i, item) in prepared.items.iter().enumerate() {
-        let img = PixImage { width: item.orig_w, height: item.orig_h, color: item.color, pix: item.pixels.clone() };
-        let p = geom::preprocess_for_profile(&img, target_w, target_h, dst_color, task, Some((request_id, i)))
-            .map_err(|mut e| {
-                e.item_index = Some(i as u32);
-                e
-            })?;
-        tensors.push(p.tensor);
-    }
-    let preprocess_ns = t_pre_start.elapsed().as_nanos() as u64;
+    let n_items = prepared.items.len();
+    let per_item_elems = 3usize
+        .checked_mul(target_h as usize)
+        .and_then(|v| v.checked_mul(target_w as usize));
+    // Batched execution needs one contiguous [N,3,H,W] buffer; cap its size the same way as a
+    // single item tensor and fall back to per-item runs when it would not fit.
+    let batch_fits = per_item_elems
+        .and_then(|p| p.checked_mul(n_items))
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|bytes| (bytes as u64) <= MAX_TOTAL_PAYLOAD_BYTES);
+    let batchable = slot.graph.batchable && n_items > 1 && batch_fits;
 
-    // Decide batching: model batchable and items>1 -> single batched run; else per-item.
-    let batchable = slot.graph.batchable && prepared.items.len() > 1;
-    let t_infer_start = Instant::now();
-    let mut raw_outputs: Vec<RawOutputs> = Vec::with_capacity(prepared.items.len());
+    let mut preprocess_ns: u64 = 0;
+    let mut infer_ns: u64 = 0;
+    let mut postprocess_ns: u64 = 0;
+    let mut results = Vec::with_capacity(n_items);
 
     if batchable {
-        let n = prepared.items.len();
-        let per = 3 * target_h as usize * target_w as usize;
-        let mut buf = vec![0f32; per * n];
-        for (i, t) in tensors.iter().enumerate() {
-            buf[i * per..(i + 1) * per].copy_from_slice(t);
+        let per = per_item_elems.unwrap();
+        let mut buf = vec![0f32; per * n_items];
+        for (i, item) in prepared.items.iter().enumerate() {
+            let t0 = Instant::now();
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
+                .map_err(|mut e| {
+                    e.item_index = Some(i as u32);
+                    e
+                })?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            buf[i * per..(i + 1) * per].copy_from_slice(&p.tensor);
         }
-        let outs = run_session(session, &buf, &[n, 3, target_h as usize, target_w as usize])?;
-        for _ in 0..n {
-            raw_outputs.push(map_outputs(slot, &outs, Some(n)));
+        let t0 = Instant::now();
+        let outs = run_session(session, &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+        infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        drop(buf);
+        // Outputs are borrowed for decoding and sliced per batch index, never cloned per item.
+        let mapped = map_outputs(slot, &outs);
+        for (i, item) in prepared.items.iter().enumerate() {
+            let t0 = Instant::now();
+            results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
     } else {
-        for t in &tensors {
-            let outs = run_session(session, t, &[1, 3, target_h as usize, target_w as usize])?;
-            raw_outputs.push(map_outputs(slot, &outs, Some(1)));
+        for (i, item) in prepared.items.iter().enumerate() {
+            let t0 = Instant::now();
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
+                .map_err(|mut e| {
+                    e.item_index = Some(i as u32);
+                    e
+                })?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let t0 = Instant::now();
+            let outs = run_session(session, &p.tensor, &[1, 3, target_h as usize, target_w as usize])?;
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            drop(p);
+            let mapped = map_outputs(slot, &outs);
+            let t0 = Instant::now();
+            results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
     }
-    let infer_ns = t_infer_start.elapsed().as_nanos() as u64;
-
-    // Decode per item.
-    let t_post_start = Instant::now();
-    let mut results = Vec::with_capacity(prepared.items.len());
-    for (i, item) in prepared.items.iter().enumerate() {
-        let out = decode::decode(
-            task,
-            pd,
-            &prepared.params,
-            &raw_outputs[i],
-            if batchable { i } else { 0 },
-            item.orig_w,
-            item.orig_h,
-        )?;
-        let mut detections = Vec::with_capacity(out.detections.len());
-        for d in out.detections {
-            detections.push(pb::Detection {
-                class_id: d.class_id,
-                label: d.label,
-                score: d.score,
-                bbox: d.bbox.map(|b| pb::BBox { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }),
-                mask_rle: d.mask_rle.unwrap_or_default(),
-                quad: d.quad.map(|q| pb::Quad { x1: q[0], y1: q[1], x2: q[2], y2: q[3], x3: q[4], y3: q[5], x4: q[6], y4: q[7] }),
-                keypoints: d
-                    .keypoints
-                    .into_iter()
-                    .map(|k| pb::Keypoint { name: k.name, x: k.x, y: k.y, visibility: k.visibility })
-                    .collect(),
-            });
-        }
-        results.push(pb::ItemResult {
-            detections,
-            scores: out
-                .scores
-                .into_iter()
-                .map(|s| pb::ClassScore { class_id: s.class_id, label: s.label, score: s.score })
-                .collect(),
-        });
-    }
-    let postprocess_ns = t_post_start.elapsed().as_nanos() as u64;
-    let total_ns = (start.elapsed().as_nanos() as u64).max(preprocess_ns + infer_ns + postprocess_ns);
+    let total_ns = (start.elapsed().as_nanos() as u64)
+        .max(preprocess_ns.saturating_add(infer_ns).saturating_add(postprocess_ns));
 
     let result = pb::InferResult {
         results,
@@ -1357,15 +1545,58 @@ fn run_inference(
     Ok(result)
 }
 
+fn decode_item(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    batch_index: usize,
+    item: &PreparedItem,
+) -> CResult<pb::ItemResult> {
+    let pd = &slot.manifest.profile_data;
+    let out = decode::decode(
+        slot.manifest.task,
+        pd,
+        params,
+        outs,
+        batch_index,
+        item.orig_w,
+        item.orig_h,
+    )?;
+    let mut detections = Vec::with_capacity(out.detections.len());
+    for d in out.detections {
+        detections.push(pb::Detection {
+            class_id: d.class_id,
+            label: d.label,
+            score: d.score,
+            bbox: d.bbox.map(|b| pb::BBox { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }),
+            mask_rle: d.mask_rle.unwrap_or_default(),
+            quad: d.quad.map(|q| pb::Quad { x1: q[0], y1: q[1], x2: q[2], y2: q[3], x3: q[4], y3: q[5], x4: q[6], y4: q[7] }),
+            keypoints: d
+                .keypoints
+                .into_iter()
+                .map(|k| pb::Keypoint { name: k.name, x: k.x, y: k.y, visibility: k.visibility })
+                .collect(),
+        });
+    }
+    Ok(pb::ItemResult {
+        detections,
+        scores: out
+            .scores
+            .into_iter()
+            .map(|s| pb::ClassScore { class_id: s.class_id, label: s.label, score: s.score })
+            .collect(),
+    })
+}
+
 fn run_session(
     session: &Arc<Mutex<Backend>>,
     input: &[f32],
     shape: &[usize],
-) -> CResult<Vec<(String, Vec<usize>, Vec<f32>)>> {
+) -> CResult<RawSessionOutputs> {
     let sess = session.clone();
     let shape = shape.to_vec();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let mut guard = sess.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&sess);
         guard.run(input, &shape)
     }));
     match res {
@@ -1374,15 +1605,14 @@ fn run_session(
     }
 }
 
-fn map_outputs(
-    slot: &ModelSlot,
-    outs: &[(String, Vec<usize>, Vec<f32>)],
-    _batch: Option<usize>,
-) -> RawOutputs {
+/// Bind graph output names to manifest roles, borrowing the session output tensors.
+type RawSessionOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
+
+fn map_outputs<'a>(slot: &ModelSlot, outs: &'a [(String, Vec<usize>, Vec<f32>)]) -> RawOutputs<'a> {
     let mut map = RawOutputs::new();
     for b in &slot.manifest.outputs {
         if let Some((_, shape, data)) = outs.iter().find(|(name, _, _)| *name == b.name) {
-            map.insert(b.role.clone(), (shape.clone(), data.clone()));
+            map.insert(b.role.clone(), (shape.clone(), Cow::Borrowed(data.as_slice())));
         }
     }
     map
@@ -1395,6 +1625,8 @@ fn map_outputs(
 pub enum SnapshotStorage {
     Pixels(Vec<u8>),
     Encoded { data: Vec<u8>, format: Option<i32> },
+    /// Valid shm reference whose slot bytes are read once validation passes.
+    PendingShm(pb::ShmSlot),
     /// Placeholder: the item must be rejected with this error (already determined at Submit time).
     Reject(CErr),
 }
@@ -1408,6 +1640,23 @@ pub struct PayloadSnapshot {
     pub items: Vec<SnapshotItem>,
 }
 
+impl PayloadSnapshot {
+    /// Total in-memory payload bytes held by this snapshot.
+    pub fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for it in &self.items {
+            let n = match &it.storage {
+                SnapshotStorage::Pixels(p) => p.len(),
+                SnapshotStorage::Encoded { data, .. } => data.len(),
+                SnapshotStorage::PendingShm(s) => s.data_size as usize,
+                SnapshotStorage::Reject(_) => 0,
+            };
+            total = total.saturating_add(n);
+        }
+        total
+    }
+}
+
 /// Copy payload bytes synchronously (SubmitResponse 前), validating shm static/seq/occupancy.
 /// Validation errors that belong to items are kept per item and reported later as terminal results.
 pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
@@ -1416,7 +1665,7 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
     for (idx, item) in req.items.iter().enumerate() {
-        let frame = item.frame.clone();
+        let frame = item.frame;
         let payload = match &item.payload {
             Some(p) => p,
             None => {
@@ -1444,13 +1693,13 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
                     items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(e) });
                 } else {
                     shm_pending.push((idx, s.clone()));
-                    items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "shm not read")) });
+                    items.push(SnapshotItem { frame, storage: SnapshotStorage::PendingShm(s.clone()) });
                 }
             }
         }
     }
     if !shm_pending.is_empty() {
-        let mut reg = engine.shm.lock().unwrap();
+        let mut reg = lock(&engine.shm);
         reg.expire();
         let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
         // Any previously rejected items mean the entire request fails; still we must only read if all ok.
@@ -1492,16 +1741,16 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
                     let si = s.slot_index as usize;
                     pool.committed[si] = s.seq;
                     pool.occupied[si] = true;
-                    let start = (s.slot_index as u64 * pool.slot_size) as usize;
-                    let data = pool.mapped.slice(start, s.data_size as usize).map(|d| d.to_vec());
+                    let mut data = Vec::new();
+                    let read_ok = usize::try_from(s.slot_index as u64 * pool.slot_size)
+                        .ok()
+                        .and_then(|start| pool.mapped.read_into(start, s.data_size as usize, &mut data))
+                        .is_some();
                     pool.occupied[si] = false;
-                    match data {
-                        Some(d) => {
-                            items[*idx].storage = SnapshotStorage::Pixels(d);
-                        }
-                        None => {
-                            item_err.insert(*idx, CErr::input_item(*idx as u32, "slot data out of mapped range"));
-                        }
+                    if read_ok {
+                        items[*idx].storage = SnapshotStorage::Pixels(data);
+                    } else {
+                        item_err.insert(*idx, CErr::input_item(*idx as u32, "slot data out of mapped range"));
                     }
                 }
             }
@@ -1522,25 +1771,26 @@ pub fn snapshot_to_request(
     params: Vec<pb::Param>,
     snap: PayloadSnapshot,
 ) -> (pb::InferRequest, BTreeMap<usize, CErr>) {
-    let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
-    let items = snap
-        .items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, it)| {
-            let payload = match it.storage {
-                SnapshotStorage::Pixels(p) => Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(p)) }),
-                SnapshotStorage::Encoded { data, format } => Some(pb::PixelPayload {
-                    storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format })),
-                }),
-                SnapshotStorage::Reject(e) => {
-                    rejections.insert(idx, e);
-                    None
-                }
-            };
-            pb::InferItem { frame: it.frame, payload }
-        })
-        .collect();
+            let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
+            let items = snap
+                .items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, it)| {
+                    let payload = match it.storage {
+                        SnapshotStorage::Pixels(p) => Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(p)) }),
+                        SnapshotStorage::Encoded { data, format } => Some(pb::PixelPayload {
+                            storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format })),
+                        }),
+                        SnapshotStorage::PendingShm(_) => None,
+                        SnapshotStorage::Reject(e) => {
+                            rejections.insert(idx, e);
+                            None
+                        }
+                    };
+                    pb::InferItem { frame: it.frame, payload }
+                })
+                .collect();
     (
         pb::InferRequest {
             model_id: model_id.to_string(),
