@@ -1,9 +1,7 @@
 //! Direct ONNX Runtime session layer for the inference engine.
 //!
 //! The engine performs its own preprocessing and decoding per the Vleny profiles, so it only
-//! needs session creation, one warmup forward pass and raw tensor output extraction. Session
-//! options follow `ultralytics-inference` 0.0.71 (`src/model.rs`: `load_session`, `warmup`,
-//! `run_input`, `ort_environment`).
+//! needs session creation, one warmup forward pass and raw tensor output extraction.
 
 use crate::err::{CErr, CResult, Code};
 use ort::session::builder::GraphOptimizationLevel;

@@ -34,7 +34,7 @@ cargo build --release
 
 - Rust 工具链（edition 2021）
 - protobuf 编译由 `protoc-bin-vendored` 提供，无需系统预装
-- ONNX Runtime 会话由 `ort` 管理，运行时库由 `ort` 的 `download-binaries` 特性在构建时获取；会话选项参照 `ultralytics-inference` 0.0.71
+- ONNX Runtime 会话由 `ort` 管理，运行时库由 `ort` 的 `download-binaries` 特性在构建时获取
 
 ## 规范与一致性
 
