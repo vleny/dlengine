@@ -13,11 +13,11 @@ Vleny 推理引擎（Rust crate `dlengine` 0.1.0）：以独立进程运行，�
 ## 30 秒跑通
 
 ```bash
-cargo build --release
+just build
 ./target/release/dlengine --listen 127.0.0.1:0 --endpoint /absolute/path/engine-endpoint.json
 ```
 
-- 构建：Rust edition 2021；`protoc` 由 `protoc-bin-vendored` 提供（设置了 `PROTOC` 时改用外部 `protoc`）；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
+- 构建：`just build` 编译 release 并把 ONNX Runtime DLL 放到 exe 同目录（没有 just 时直接 `cargo build --release`）。Rust edition 2021；`protoc` 由 `protoc-bin-vendored` 提供（设置了 `PROTOC` 时改用外部 `protoc`）；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
 - 启动：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
 ```json
@@ -178,18 +178,34 @@ cargo build --release
 
 ## 部署（Windows）
 
-发布目录放置 4 个文件，均取自同一 ONNX Runtime 官方 GPU 包的 `lib/` 目录 [需确认：官方包目录结构]：
+`just package [12|13]`（默认 CUDA 13，传 12 编 CUDA 12 变体）产出 `dist/dlengine-<版本>-windows-x64-cuda<N>.zip`，解压即用，无需手动下载或复制任何 DLL。包内含：
 
 1. `dlengine.exe`
-2. `onnxruntime.dll`
-3. `onnxruntime_providers_shared.dll`
-4. `onnxruntime_providers_cuda.dll`
+2. `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`（取自 ONNX Runtime 官方 GPU 包 `onnxruntime-win-x64-gpu_cuda<N>-<版本>.zip` 的 `lib/` 目录，下载后校验 SHA-256）
+3. `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（VC++ 143 运行库，取自本机 Visual Studio 的 `VC/Redist`）
+
+`just release` 打包 CUDA 13 与 CUDA 12 两个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 
 - `onnxruntime.dll` 与 `onnxruntime_providers_cuda.dll` 必须来自同一个官方包 [需确认：官方说明]。
 - GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9，并与 ORT GPU 包同大版本。`ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime API 24（对应 1.24+）[需确认：精确最低版本对照 ORT 发布说明]。官方 GPU 包默认 CUDA 13.0 + cuDNN 9（`onnxruntime-win-x64-gpu_cuda13-*`）；CUDA 12 环境用 `onnxruntime-win-x64-gpu_cuda12-*`（CUDA 12.8+）[需确认：包名与 CUDA/cuDNN 版本要求以 ONNX Runtime 官方发布页为准]。
 - 设置 `CUDA_PATH`（CUDA 安装器通常自动设置）与 `CUDNN_HOME`（指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；未设置时依赖系统 `PATH`。
 - 回退时用纯 CPU 执行提供程序重建会话，因为 ONNX Runtime 在 `CUDA_PATH` 已设置但 cuDNN/CUDA 初始化失败时不会自动回退（[onnxruntime#21424](https://github.com/microsoft/onnxruntime/issues/21424)）[需确认：issue 内容与行为描述]。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU。CPU 版运行时是否只需 `onnxruntime.dll` [需确认：以官方 CPU 包为准]。
+
+## 开发环境
+
+- Rust 工具链（edition 2021）与 [just](https://github.com/casey/just)
+- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `DLENGINE_ORT_CACHE` 覆盖）；之后的每次编译、调试、发布、`just clean` 与切换 worktree 都直接复用缓存，不会重复下载
+
+| 命令 | 作用 |
+|---|---|
+| `just check` | `cargo check --all-targets --locked` |
+| `just test` | `cargo test --locked` |
+| `just build [12\|13]` | 编译 release，并把对应 CUDA 变体的 ORT DLL 放到 exe 同目录 |
+| `just run [参数...]` | 编译并启动 debug 版，参数原样传给 `dlengine` |
+| `just package [12\|13]` | 打包自包含的 `dist/*.zip` |
+| `just release` | 打包两个变体并上传到 GitHub 草稿 Release |
+| `just clean` | 删除 `target/` 与 `dist/` |
 
 ## 许可
 

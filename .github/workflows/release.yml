@@ -1,0 +1,68 @@
+name: Release
+
+# 推 v* tag 发布：校验版本、打包两个 CUDA 变体（自带 ONNX Runtime 与 VC++ 运行库）
+# 并上传到该 tag 的 GitHub Release。本地打包用 `just package`。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # draft release and its assets
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # windows-latest 的 Git 默认 core.autocrlf=true，把源码按 LF 写出。
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: extractions/setup-just@v4
+
+      - name: Check
+        shell: bash
+        run: just check
+
+      - name: Version and tag agree
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          current="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
+          if [ "$current" != "$v" ]; then
+            echo "Cargo.toml version $current != tag $v"
+            exit 1
+          fi
+
+      # 先建草稿，保持发布标题和自动生成的说明一贯；just release 再把包传进去。
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "dlengine ${GITHUB_REF_NAME#v}" --generate-notes
+
+      - name: Package and upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: just release
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
