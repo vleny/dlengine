@@ -1,0 +1,357 @@
+syntax = "proto3";
+
+package dl.engine.v1;
+
+option go_package = "github.com/vleny/dl-specifications/proto/dl/engine/v1;dlenginev1";
+
+// 推理引擎服务契约（候选期，版本标识 v1）：仅定义线格式，语义以 specs/inference-protocol.md 为准。
+
+service InferenceService {
+  // 声明加载模型意图，语义见推理协议 §2.1。
+  rpc LoadModel (stream LoadModelRequest) returns (LoadModelResponse);
+  // 轻量预检模型包：只解析 manifest 与 Profile，不装载不登记，结果非权威，语义见推理协议 §2.8。
+  rpc InspectModel (stream InspectModelRequest) returns (InspectModelResponse);
+  // 撤销加载意图，语义见推理协议 §2.2。
+  rpc UnloadModel (UnloadModelRequest) returns (UnloadModelResponse);
+  // 同步推理，语义见推理协议 §2.3、§3。
+  rpc Infer (InferRequest) returns (InferResponse);
+  // 双向流式推理，语义见推理协议 §2.4、§3.6、§3.7。
+  rpc InferStream (stream InferRequest) returns (stream InferResponse);
+  // 异步提交推理请求到结果集合，语义见推理协议 §2.5、§3.8。
+  rpc Submit (SubmitRequest) returns (SubmitResponse);
+  // 按结果集合取回异步推理结果，语义见推理协议 §2.6、§3.8。
+  rpc Collect (CollectRequest) returns (stream InferResponse);
+  // 只读诊断与能力查询，语义见推理协议 §2.7。
+  rpc GetSystemInfo (GetSystemInfoRequest) returns (GetSystemInfoResponse);
+  // 同机共享内存池登记（运行时传输层调用，业务调用方不得直接调用），语义见推理协议 §3.5。
+  rpc RegisterShmPool (RegisterShmPoolRequest) returns (RegisterShmPoolResponse);
+}
+
+// ── 通用 ────────────────────────────────────────────────
+
+// 业务错误详情：Infer、LoadModel、InspectModel、UnloadModel、GetSystemInfo、RegisterShmPool、Submit、Collect 同步错误在 gRPC 非 OK 状态的
+// google.rpc.Status.details 中返回。InferStream 帧级错误与 Collect 流中的请求终态错误在 InferResponse.error 中返回，规则见推理协议 §5、§3.7、§3.8。
+message EngineError {
+  ErrorCode code = 1;
+  string message = 2;
+  string request_id = 3;      // 回显规则见推理协议 §5.1
+  optional uint32 item_index = 4; // 项下标（0 基），设置规则见推理协议 §5.1
+}
+
+// 取值域、触发条件与可重试性见推理协议 §5。行尾注释为对应 gRPC 状态码（适用于 Infer、LoadModel、InspectModel、UnloadModel、GetSystemInfo、RegisterShmPool、Submit、Collect 同步错误）。
+// InferStream 帧级错误与 Collect 流中的请求终态错误不映射状态码。
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §5
+  MODEL_NOT_LOADED = 1;       // FAILED_PRECONDITION
+  SHA256_MISMATCH = 2;        // FAILED_PRECONDITION
+  MODEL_ID_CONFLICT = 3;      // ALREADY_EXISTS
+  UNKNOWN_PROFILE = 4;        // NOT_FOUND
+  PACKAGE_INVALID = 5;        // INVALID_ARGUMENT
+  PAYLOAD_TOO_LARGE = 6;      // RESOURCE_EXHAUSTED
+  INPUT_MISMATCH = 7;         // INVALID_ARGUMENT
+  BAD_INPUT = 8;              // INVALID_ARGUMENT
+  ENGINE_UNAVAILABLE = 9;     // UNAVAILABLE
+  MODEL_FAILED = 10;          // FAILED_PRECONDITION
+  COLLECTION_NOT_FOUND = 11;  // NOT_FOUND
+  COLLECTION_CONFLICT = 12;   // ALREADY_EXISTS
+}
+
+enum ColorFormat {
+  COLOR_FORMAT_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §3.1、§5
+  COLOR_FORMAT_RGB = 1;         // 目标颜色格式 RGB，与 Profile 声明的 color_format 取值同名
+  COLOR_FORMAT_BGR = 2;         // 目标颜色格式 BGR，与 Profile 声明的 color_format 取值同名
+  COLOR_FORMAT_GRAY = 3;        // 目标颜色格式 GRAY，与 Profile 声明的 color_format 取值同名
+}
+
+// 编码图像格式枚举，用于 EncodedImage.format 与 GetSystemInfoResponse.supported_image_formats，语义见推理协议 §3.2、§2.7。
+// 取值域：IMAGE_FORMAT_UNSPECIFIED 为无效占位（推理协议 §5），其余为已定义编码格式。
+enum ImageFormat {
+  IMAGE_FORMAT_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §5
+  IMAGE_FORMAT_JPEG = 1;        // JPEG，语义见推理协议 §3.2
+  IMAGE_FORMAT_PNG = 2;         // PNG，语义见推理协议 §3.2
+  IMAGE_FORMAT_WEBP = 3;        // WebP（静态 8 位），语义见推理协议 §3.2
+  IMAGE_FORMAT_BMP = 4;         // BMP，语义见推理协议 §3.2
+  IMAGE_FORMAT_TIFF = 5;        // TIFF / BigTIFF（单页），语义见推理协议 §3.2
+  IMAGE_FORMAT_JPEG2000 = 6;    // JPEG 2000（.jp2 容器），语义见推理协议 §3.2
+}
+
+enum TaskType {
+  TASK_TYPE_UNSPECIFIED = 0;    // 无效占位，不得作为业务取值出现，见推理协议 §5
+  TASK_TYPE_CLASSIFICATION = 1; // 对应 manifest task_type "classification"
+  TASK_TYPE_DETECTION = 2;      // 对应 manifest task_type "detection"
+  TASK_TYPE_SEGMENTATION = 3;   // 对应 manifest task_type "segmentation"
+  TASK_TYPE_OBB = 4;            // 对应 manifest task_type "obb"
+  TASK_TYPE_POSE = 5;           // 对应 manifest task_type "pose"
+}
+
+// 模型状态取值域，仅用于 GetSystemInfo 的 ModelStatus.state，语义见推理协议 §6。
+enum ModelState {
+  MODEL_STATE_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §6
+  MODEL_STATE_LOADING = 1;     // 正在加载模型包
+  MODEL_STATE_WARMING = 2;     // 已加载，正在预热
+  MODEL_STATE_READY = 3;       // 就绪，可服务
+  MODEL_STATE_ERROR = 4;       // 装载复核失败或确定性后端初始化/预热失败的终态（见推理协议 §6）
+  MODEL_STATE_IDLE = 5;        // 已登记但未驻留显存，收到请求时按需自动加载（见推理协议 §6）
+}
+
+// 推理参数值：类型由目标模型所属 Profile 参数表声明，语义见 model-package.md §7 与推理协议 §3.1。
+message ParamValue {
+  oneof kind {
+    double number = 1;        // 对应 Profile 类型 number
+    int64 integer = 2;        // 对应 Profile 类型 integer
+    bool boolean = 3;         // 对应 Profile 类型 boolean
+    string string_value = 4;  // 对应 Profile 类型 string
+  }
+}
+
+// 参数名值对，语义见推理协议 §2.1、§3.1。
+message Param {
+  string name = 1;
+  ParamValue value = 2;
+}
+
+// ── LoadModel / InspectModel / UnloadModel ──────────────
+
+message ModelPackageChunk {
+  bytes data = 1;             // 跨机上传的 .vlenym 分块字节（拼接与上限见推理协议 §2.1）
+}
+
+message LoadModelRequest {
+  string model_id = 3;        // 实例寻址键，语义见推理协议 §2.1
+  oneof source {
+    string path = 1;                   // 同机本地 .vlenym 路径，语义见推理协议 §2.1
+    ModelPackageChunk package_chunk = 2; // 跨机推送整包分块，语义见推理协议 §2.1
+  }
+}
+
+message LoadModelResponse {
+  string model_id = 1;        // 回显请求中的 model_id
+  string sha256 = 2;          // 引擎确认的 model.sha256
+  string family = 3;
+  TaskType task_type = 4;
+  repeated Param params = 5;  // 有效默认参数回显，规则见推理协议 §2.1
+  string profile_version = 6; // manifest profile_version 回显，规则见推理协议 §2.1
+}
+
+// InspectModel 请求流消息，不含 model_id，流结构与 source 规则同 LoadModel，语义见推理协议 §2.8。
+message InspectModelRequest {
+  oneof source {
+    string path = 1;                    // 同机本地 .vlenym 路径，语义见推理协议 §2.8
+    ModelPackageChunk package_chunk = 2; // 流式推送整包分块，语义见推理协议 §2.8
+  }
+}
+
+// InspectModel 响应，仅包含 manifest 通用字段与 Profile 解析结论，语义见推理协议 §2.8。
+message InspectModelResponse {
+  string family = 1;
+  TaskType task_type = 2;     // manifest task_type 映射，规则见推理协议 §2.1、§2.8
+  string profile_version = 3; // manifest profile_version 回显，规则见推理协议 §2.8
+}
+
+message UnloadModelRequest {
+  string model_id = 1;
+}
+
+message UnloadModelResponse {
+}
+
+// ── Infer ───────────────────────────────────────────────
+
+// 单个输入项的原始像素帧描述（仅 pixels / shm 载荷设置），语义见推理协议 §3.1–§3.2。
+message Frame {
+  uint32 width = 1;
+  uint32 height = 2;
+  ColorFormat color_format = 3; // 颜色格式，语义见推理协议 §3.2
+  uint32 stride = 4;          // 每行首字节间隔（0 表示紧凑），规则见推理协议 §3.2
+}
+
+// 同机共享内存池登记请求（会话登记），语义、命名与校验见推理协议 §3.5。
+message RegisterShmPoolRequest {
+  string pool_name = 1;       // 平台共享内存对象名，原样用于平台映射，语义见推理协议 §3.5
+  uint32 slot_count = 2;      // 槽位数量，取值 >= 1，语义见推理协议 §3.5
+  uint64 slot_size = 3;       // 单槽位容量（字节），取值 >= 1，语义见推理协议 §3.5
+}
+
+// 同机共享内存池登记响应，语义见推理协议 §3.5。
+message RegisterShmPoolResponse {
+  string session_id = 1;      // 引擎为本次登记签发的会话标识，ShmSlot.session_id 原样回显
+}
+
+// 同机共享内存（mmap）零拷贝槽位载体，语义、填写权与回收规则见推理协议 §3.5。
+message ShmSlot {
+  string pool_name = 1;       // 共享内存池名，语义见推理协议 §3.5
+  uint32 slot_index = 2;      // 池内槽位索引
+  uint64 data_size = 3;       // 有效载荷字节长度，定义见推理协议 §3.2、§3.5
+  uint64 seq = 4;             // 槽位签发序号，语义见推理协议 §3.5
+  string session_id = 5;      // 池登记返回的会话标识，语义见推理协议 §3.5
+}
+
+// 编码图像载荷，支持格式、解码语义、尺寸与校验见推理协议 §3.2–§3.3。
+message EncodedImage {
+  bytes data = 1;                  // 编码图像完整字节
+  optional ImageFormat format = 2; // 格式声明，未设置时引擎按魔数自动识别，规则见推理协议 §3.2
+}
+
+// 输入载荷载体，分支语义与填写权见推理协议 §3.2、§3.4。
+message PixelPayload {
+  oneof storage {
+    bytes pixels = 1;         // 内联直传原始像素
+    ShmSlot shm = 2;          // 同机 mmap 零拷贝
+    EncodedImage encoded = 3; // 内联编码图像，支持格式见推理协议 §3.2，不得与 frame 同时设置
+  }
+}
+
+message BBox {
+  float x1 = 1;
+  float y1 = 2;
+  float x2 = 3;
+  float y2 = 4;               // 原图坐标像素
+}
+
+message Quad {
+  float x1 = 1;
+  float y1 = 2;
+  float x2 = 3;
+  float y2 = 4;
+  float x3 = 5;
+  float y3 = 6;
+  float x4 = 7;
+  float y4 = 8;               // 原图坐标像素，角序见 yolov8/obb.md、yolov11/obb.md 与 annotation-export.md §4.4
+}
+
+message Keypoint {
+  string name = 1;            // 回显所属 Profile 关键点名称列表对应项
+  float x = 2;
+  float y = 3;                // 原图坐标像素
+  float visibility = 4;       // 可见性置信度，取值 [0, 1]，语义见推理协议 §4.1
+}
+
+message Detection {
+  int32 class_id = 1;         // 0 基，映射见 model-package.md §7
+  string label = 2;
+  float score = 3;
+  BBox bbox = 4;              // 原图坐标轴对齐框，填充规则见推理协议 §4.1
+  bytes mask_rle = 5;         // 掩码 RLE，编码与解码边界见推理协议 §4.2
+  Quad quad = 6;              // 旋转四边形原图坐标像素，填充规则见推理协议 §4.1
+  repeated Keypoint keypoints = 7; // 关键点列表，填充规则见推理协议 §4.1
+}
+
+message ClassScore {
+  int32 class_id = 1;
+  string label = 2;
+  float score = 3;
+}
+
+// 单个输入项，语义见推理协议 §3.1、§3.6。
+message InferItem {
+  Frame frame = 1;            // 原始像素帧描述，encoded 载荷时不得设置
+  PixelPayload payload = 2;   // 输入载荷，语义见推理协议 §3.2
+}
+
+// 单个输入项的结构化结果，填充规则见推理协议 §4.1。
+message ItemResult {
+  repeated Detection detections = 1;
+  repeated ClassScore scores = 2;
+}
+
+// 请求级推理耗时，语义见推理协议 §4.3。
+message InferTiming {
+  uint64 total_ns = 1;        // 唯一权威总值，恒有效
+  uint64 wait_ns = 2;         // 阶段观测值，允许为 0
+  uint64 preprocess_ns = 3;   // 阶段观测值，允许为 0
+  uint64 infer_ns = 4;        // 阶段观测值，允许为 0
+  uint64 postprocess_ns = 5;  // 阶段观测值，允许为 0
+}
+
+// 成功结果，语义见推理协议 §4.1、§3.6、§4.3。
+message InferResult {
+  repeated ItemResult results = 1;
+  InferTiming timing = 2;     // 成功时恒有值
+}
+
+message InferRequest {
+  reserved 3, 4, 5, 6;               // 草案期历史字段号保留
+  string model_id = 1;
+  optional string sha256 = 2; // 可选内容身份核对，规则见推理协议 §3.1
+  optional string request_id = 7;    // 请求关联键，语义见推理协议 §5.1、§3.7、§3.8
+  repeated Param params = 8;         // 可选推理参数，语义见推理协议 §3.1
+  repeated InferItem items = 9;      // 输入项列表，语义见推理协议 §3.1、§3.6
+}
+
+message InferResponse {
+  oneof result {
+    InferResult success = 1;          // 成功结果，语义见推理协议 §4.1、§4.3
+    EngineError error = 2;            // 帧级业务错误，仅 InferStream 与 Collect 流使用，语义见推理协议 §3.7、§3.8
+  }
+  string request_id = 3;              // 请求关联键回显，规则见推理协议 §5.1
+}
+
+// ── Submit / Collect ────────────────────────────────────
+
+message SubmitRequest {
+  string collection_id = 1;           // 结果集合标识，语义见推理协议 §3.8
+  InferRequest request = 2;           // 推理请求，语义见推理协议 §3.1–§3.8
+}
+
+message SubmitResponse {
+  string collection_id = 1;           // 回显请求中的 collection_id
+  string request_id = 2;              // 回显或引擎生成的请求关联键，规则见推理协议 §3.8、§5.1
+}
+
+message CollectRequest {
+  string collection_id = 1;           // 结果集合标识，语义见推理协议 §3.8
+  uint32 expected_count = 2;          // 本次取回的终态结果数，语义见推理协议 §3.8
+}
+
+// ── GetSystemInfo ───────────────────────────────────────
+
+message GetSystemInfoRequest {
+}
+
+// 模型终态失败原因取值域，仅用于 GetSystemInfo 的 ModelStatus.last_error.reason，语义见推理协议 §2.7。
+enum ModelFailureReason {
+  MODEL_FAILURE_REASON_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §5
+  MODEL_FAILURE_REASON_PACKAGE = 1;     // 装载复核失败（包源、容器、哈希或 manifest 语义不符）
+  MODEL_FAILURE_REASON_BACKEND = 2;     // 确定性后端初始化或预热失败
+}
+
+// 模型终态失败原因，语义见推理协议 §2.7。
+message ModelFailure {
+  ModelFailureReason reason = 1;
+  string message = 2;
+}
+
+message ModelStatus {
+  string model_id = 1;
+  string sha256 = 2;
+  string family = 3;          // 模型家族，语义见推理协议 §2.7
+  TaskType task_type = 4;
+  uint64 vram_bytes = 5;      // 本模型占用显存（近似，字节）
+  ModelState state = 6;       // 当前模型状态，见推理协议 §6
+  string profile_version = 7; // 模型包 manifest profile_version，见推理协议 §2.7
+  ModelFailure last_error = 8; // 仅 MODEL_STATE_ERROR 时设置，语义见推理协议 §2.7
+}
+
+// 引擎上限，用于 GetSystemInfoResponse.limits，字段语义与取值约束见推理协议 §2.7。
+message EngineLimits {
+  uint32 max_items = 1;                // 单请求输入项上限，语义见推理协议 §3.1
+  uint32 max_model_id_bytes = 2;       // model_id 字节上限，语义见推理协议 §3.1
+  uint32 max_request_id_bytes = 3;     // request_id 字节上限，语义见推理协议 §5.1
+  uint32 max_package_chunk_bytes = 4;  // 单块 package_chunk 字节上限，语义见推理协议 §2.1
+  uint64 max_item_payload_bytes = 5;   // 单项载荷字节上限，语义见推理协议 §3.2
+  uint64 max_total_payload_bytes = 6;  // 整请求总载荷字节上限，语义见推理协议 §3.2
+  uint64 max_inline_payload_bytes = 7; // 整请求内联载荷字节上限，语义见推理协议 §3.2
+  uint32 max_message_bytes = 8;        // 引擎 gRPC 单条消息收发上限（序列化消息体字节数），语义见推理协议 §1.2、§2.7
+}
+
+message GetSystemInfoResponse {
+  string engine_version = 1;  // 引擎构建版本标识，语义见推理协议 §2.7
+  string backend = 2;         // 当前使用的推理后端标识，语义见推理协议 §2.7
+  string device = 3;          // 当前执行设备标识，语义见推理协议 §2.7
+  uint64 vram_total_bytes = 4; // 显存总量（字节）
+  uint64 vram_used_bytes = 5;  // 已用显存（字节）
+  repeated ModelStatus models = 6; // 全部已登记模型，语义见推理协议 §2.7
+  repeated ImageFormat supported_image_formats = 7; // 引擎支持的编码图像格式，语义见推理协议 §2.7
+  string protocol_version = 8; // 引擎协议版本 "<major>.<minor>"，当前 "1.0"，语义见推理协议 §2.7
+  EngineLimits limits = 9;     // 引擎上限，必带，语义见推理协议 §2.7
+}

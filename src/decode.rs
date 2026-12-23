@@ -1,0 +1,655 @@
+//! Profile decoding: yolov8/yolov11 × detection/classification/segmentation/obb/pose.
+
+use crate::err::{CErr, CResult, Code};
+use crate::geom::{self, quad_iou, LetterboxGeom, Quad};
+use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default)]
+pub struct Params {
+    pub conf_threshold: Option<f64>,
+    pub iou_threshold: f64,
+    pub max_det: usize,
+    pub agnostic_nms: bool,
+}
+
+impl Params {
+    pub fn from_effective(m: &BTreeMap<String, ParamValue>, request: &BTreeMap<String, ParamValue>) -> Self {
+        let mut p = Params { conf_threshold: None, iou_threshold: 0.5, max_det: 1000, agnostic_nms: false };
+        let get = |name: &str| request.get(name).or_else(|| m.get(name)).cloned();
+        if let Some(ParamValue::Number(n)) = get("conf_threshold") {
+            p.conf_threshold = Some(n);
+        }
+        if let Some(ParamValue::Number(n)) = get("iou_threshold") {
+            p.iou_threshold = n;
+        }
+        if let Some(ParamValue::Integer(i)) = get("max_det") {
+            p.max_det = i.max(0) as usize;
+        }
+        if let Some(ParamValue::Bool(b)) = get("agnostic_nms") {
+            p.agnostic_nms = b;
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Kpt {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub visibility: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Detection {
+    pub class_id: i32,
+    pub label: String,
+    pub score: f32,
+    pub bbox: Option<[f32; 4]>,
+    pub quad: Option<[f32; 8]>,
+    pub mask_rle: Option<Vec<u8>>,
+    pub keypoints: Vec<Kpt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassScore {
+    pub class_id: i32,
+    pub label: String,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ItemOutput {
+    pub detections: Vec<Detection>,
+    pub scores: Vec<ClassScore>,
+}
+
+pub type RawOutputs = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+
+struct Cand {
+    score: f32,
+    class_id: usize,
+    anchor: usize,
+    bbox: [f32; 4],
+    quad: Option<Quad>,
+}
+
+fn is_finite_f32(v: f32) -> bool {
+    v.is_finite()
+}
+
+fn scale_xy(x: f32, y: f32, orig_w: f32, orig_h: f32, g: &LetterboxGeom) -> (f32, f32) {
+    let xo = (x - g.left as f32) * orig_w / g.content_w as f32;
+    let yo = (y - g.top as f32) * orig_h / g.content_h as f32;
+    (xo.clamp(0.0, orig_w), yo.clamp(0.0, orig_h))
+}
+
+fn scale_box(b: &[f32; 4], ow: f32, oh: f32, g: &LetterboxGeom) -> [f32; 4] {
+    let (x1, y1) = scale_xy(b[0], b[1], ow, oh, g);
+    let (x2, y2) = scale_xy(b[2], b[3], ow, oh, g);
+    [x1, y1, x2, y2]
+}
+
+fn quad_area(q: &Quad) -> f64 {
+    let mut s = 0.0;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        s += a.0 * b.1 - b.0 * a.1;
+    }
+    s.abs() / 2.0
+}
+
+fn iou_xyxy(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    let iw = (ix2 - ix1).max(0.0);
+    let ih = (iy2 - iy1).max(0.0);
+    let inter = iw * ih;
+    let aa = ((a[2] - a[0]) * (a[3] - a[1])).max(0.0);
+    let ab = ((b[2] - b[0]) * (b[3] - b[1])).max(0.0);
+    let union = aa + ab - inter;
+    if union <= 0.0 || !union.is_finite() {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Greedy NMS over candidates sorted in final priority order (score desc, anchor asc).
+fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> Vec<usize> {
+    let n = cands.len();
+    let mut suppressed = vec![false; n];
+    let mut keep = Vec::new();
+    for i in 0..n {
+        if suppressed[i] {
+            continue;
+        }
+        keep.push(i);
+        if keep.len() >= max_det {
+            break;
+        }
+        for j in (i + 1)..n {
+            if suppressed[j] || (!agnostic && cands[j].class_id != cands[i].class_id) {
+                continue;
+            }
+            let iou = if is_obb {
+                match (&cands[i].quad, &cands[j].quad) {
+                    (Some(a), Some(b)) => quad_iou(a, b) as f32,
+                    _ => 0.0,
+                }
+            } else {
+                iou_xyxy(&cands[i].bbox, &cands[j].bbox)
+            };
+            if iou > iou_threshold {
+                suppressed[j] = true;
+            }
+        }
+    }
+    keep
+}
+
+
+struct DecodeCtx<'a> {
+    pd: &'a ProfileData,
+    ow: f32,
+    oh: f32,
+    geom: LetterboxGeom,
+    params: &'a Params,
+}
+
+fn decode_boxes(
+    ctx: &DecodeCtx<'_>,
+    out: &[f32],
+    shape: &[usize],
+    batch_index: usize,
+    nc: usize,
+    extra: usize,
+) -> CResult<Vec<Cand>> {
+    // Rank 3: [N, C, A]; C = 4 + nc + extra
+    if shape.len() != 3 {
+        return Err(CErr::package("outputs", "detections output must be rank 3"));
+    }
+    let c = 4 + nc + extra;
+    if shape[1] != c {
+        return Err(CErr::package("outputs", "detections output channels mismatch"));
+    }
+    let n = shape[0];
+    let a = shape[2];
+    if batch_index >= n {
+        return Err(CErr::bad("batch_index out of range"));
+    }
+    let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
+    let base = batch_index * c * a;
+    let at = |ch: usize, anchor: usize| out[base + ch * a + anchor];
+    let mut cands = Vec::new();
+    for anchor in 0..a {
+        let cx = at(0, anchor);
+        let cy = at(1, anchor);
+        let w = at(2, anchor);
+        let h = at(3, anchor);
+        if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(w) || !is_finite_f32(h) {
+            continue;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        // scores in output layout [C, A]
+        let mut best = f32::NEG_INFINITY;
+        let mut best_cls = 0usize;
+        let mut any = false;
+        for cl in 0..nc {
+            let s = at(4 + cl, anchor);
+            if s.is_nan() {
+                continue;
+            }
+            if !any || s > best {
+                best = s;
+                best_cls = cl;
+                any = true;
+            }
+        }
+        if !any || !best.is_finite() || !(best > conf) {
+            continue;
+        }
+        // xywh -> xyxy in canvas, then restore to original
+        let x1 = cx - w / 2.0;
+        let y1 = cy - h / 2.0;
+        let x2 = cx + w / 2.0;
+        let y2 = cy + h / 2.0;
+        if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) {
+            continue;
+        }
+        let restored = scale_box(&[x1, y1, x2, y2], ctx.ow, ctx.oh, &ctx.geom);
+        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox: restored, quad: None });
+    }
+    // sort: score desc, anchor asc
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
+    Ok(cands)
+}
+
+fn output<'a>(outs: &'a RawOutputs, role: &str) -> CResult<&'a (Vec<usize>, Vec<f32>)> {
+    outs.get(role)
+        .ok_or_else(|| CErr::package("bindings", format!("required output role `{role}` missing from graph outputs")))
+}
+
+pub fn decode(
+    task: Task,
+    pd: &ProfileData,
+    params: &Params,
+    outs: &RawOutputs,
+    batch_index: usize,
+    orig_w: u32,
+    orig_h: u32,
+) -> CResult<ItemOutput> {
+    let ow = orig_w as f32;
+    let oh = orig_h as f32;
+    let geom = if task == Task::Classification {
+        geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height)
+    } else {
+        geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height)
+    };
+    let ctx = DecodeCtx { pd, ow, oh, geom, params };
+
+    match task {
+        Task::Classification => decode_classification(&ctx, outs, batch_index),
+        Task::Detection => decode_detection(&ctx, outs, batch_index),
+        Task::Segmentation => decode_segmentation(&ctx, outs, batch_index),
+        Task::Obb => decode_obb(&ctx, outs, batch_index),
+        Task::Pose => decode_pose(&ctx, outs, batch_index),
+    }
+}
+
+fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+    let (shape, data) = output(outs, "scores")?;
+    if shape.len() != 2 {
+        return Err(CErr::package("outputs", "scores output must be rank 2"));
+    }
+    let nc = ctx.pd.labels.len();
+    let n = shape[0];
+    if shape[1] != nc {
+        return Err(CErr::package("outputs", "scores output channels mismatch"));
+    }
+    if batch_index >= n {
+        return Err(CErr::bad("batch_index out of range"));
+    }
+    let row = &data[batch_index * nc..(batch_index + 1) * nc];
+    let label = |i: usize| ctx.pd.labels.get(i).cloned().unwrap_or_default();
+    let mut scores: Vec<ClassScore> = Vec::new();
+    match ctx.params.conf_threshold {
+        None => {
+            // top-1, tie -> smaller class_id, NaN never wins
+            let mut best = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            let mut any = false;
+            for (i, &s) in row.iter().enumerate() {
+                if s.is_nan() {
+                    continue;
+                }
+                if !any || s > best {
+                    best = s;
+                    best_i = i;
+                    any = true;
+                }
+            }
+            if any {
+                scores.push(ClassScore { class_id: best_i as i32, label: label(best_i), score: best });
+            }
+        }
+        Some(t) => {
+            let t = t as f32;
+            let mut items: Vec<(usize, f32)> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, &s)| !s.is_nan() && s > t)
+                .map(|(i, &s)| (i, s))
+                .collect();
+            items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (i, s) in items {
+                scores.push(ClassScore { class_id: i as i32, label: label(i), score: s });
+            }
+        }
+    }
+    Ok(ItemOutput { detections: vec![], scores })
+}
+
+fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+    let (shape, data) = output(outs, "detections")?;
+    let nc = ctx.pd.labels.len();
+    let cands = decode_boxes(ctx, data, shape, batch_index, nc, 0)?;
+    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    let detections = keep
+        .iter()
+        .map(|&i| {
+            let c = &cands[i];
+            Detection {
+                class_id: c.class_id as i32,
+                label: ctx.pd.labels[c.class_id].clone(),
+                score: c.score,
+                bbox: Some(c.bbox),
+                ..Default::default()
+            }
+        })
+        .collect();
+    Ok(ItemOutput { detections, scores: vec![] })
+}
+
+fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+    let (shape, data) = output(outs, "detections")?;
+    let nc = ctx.pd.labels.len();
+    let c = 8 + nc;
+    if shape.len() != 3 || shape[1] != c {
+        return Err(CErr::package("outputs", "obb detections output shape mismatch"));
+    }
+    let n = shape[0];
+    let a = shape[2];
+    if batch_index >= n {
+        return Err(CErr::bad("batch_index out of range"));
+    }
+    let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
+    let base = batch_index * c * a;
+    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+    let mut cands = Vec::new();
+    for anchor in 0..a {
+        // corners in canvas
+        let mut q: Quad = [(0.0, 0.0); 4];
+        let mut ok = true;
+        for k in 0..4 {
+            let x = at(2 * k, anchor);
+            let y = at(2 * k + 1, anchor);
+            if !is_finite_f32(x) || !is_finite_f32(y) {
+                ok = false;
+                break;
+            }
+            q[k] = (x as f64, y as f64);
+        }
+        if !ok {
+            continue;
+        }
+        if quad_area(&q) <= 0.0 {
+            continue;
+        }
+        let mut best = f32::NEG_INFINITY;
+        let mut best_cls = 0usize;
+        let mut any = false;
+        for cl in 0..nc {
+            let s = at(8 + cl, anchor);
+            if s.is_nan() {
+                continue;
+            }
+            if !any || s > best {
+                best = s;
+                best_cls = cl;
+                any = true;
+            }
+        }
+        if !any || !best.is_finite() || !(best > conf) {
+            continue;
+        }
+        // restore each corner + clamp; fill bbox as enclosing box for NMS bookkeeping (unused for OBB)
+        let mut rq: Quad = [(0.0, 0.0); 4];
+        for k in 0..4 {
+            let (xo, yo) = scale_xy(q[k].0 as f32, q[k].1 as f32, ctx.ow, ctx.oh, &ctx.geom);
+            rq[k] = (xo as f64, yo as f64);
+        }
+        let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for p in rq {
+            bbox[0] = bbox[0].min(p.0 as f32);
+            bbox[1] = bbox[1].min(p.1 as f32);
+            bbox[2] = bbox[2].max(p.0 as f32);
+            bbox[3] = bbox[3].max(p.1 as f32);
+        }
+        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox, quad: Some(rq) });
+    }
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
+    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true);
+    let detections = keep
+        .iter()
+        .map(|&i| {
+            let c = &cands[i];
+            let q = c.quad.unwrap();
+            Detection {
+                class_id: c.class_id as i32,
+                label: ctx.pd.labels[c.class_id].clone(),
+                score: c.score,
+                quad: Some([
+                    q[0].0 as f32, q[0].1 as f32, q[1].0 as f32, q[1].1 as f32, q[2].0 as f32, q[2].1 as f32,
+                    q[3].0 as f32, q[3].1 as f32,
+                ]),
+                ..Default::default()
+            }
+        })
+        .collect();
+    Ok(ItemOutput { detections, scores: vec![] })
+}
+
+fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+    let (shape, data) = output(outs, "pose_detections")?;
+    let nc = ctx.pd.labels.len();
+    let nk = ctx.pd.keypoint_names.len();
+    let extra = 3 * nk;
+    let cands = decode_boxes(ctx, data, shape, batch_index, nc, extra)?;
+    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    // read keypoint channels for kept anchors
+    let c = 4 + nc + extra;
+    let a = shape[2];
+    let base = batch_index * c * a;
+    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+    let detections = keep
+        .iter()
+        .map(|&i| {
+            let c0 = &cands[i];
+            let mut kpts = Vec::with_capacity(nk);
+            for k in 0..nk {
+                let kx = at(4 + nc + 3 * k, c0.anchor);
+                let ky = at(4 + nc + 3 * k + 1, c0.anchor);
+                let kv = at(4 + nc + 3 * k + 2, c0.anchor);
+                let (x, y) = scale_xy(kx, ky, ctx.ow, ctx.oh, &ctx.geom);
+                kpts.push(Kpt { name: ctx.pd.keypoint_names[k].clone(), x, y, visibility: kv });
+            }
+            Detection {
+                class_id: c0.class_id as i32,
+                label: ctx.pd.labels[c0.class_id].clone(),
+                score: c0.score,
+                bbox: Some(c0.bbox),
+                keypoints: kpts,
+                ..Default::default()
+            }
+        })
+        .collect();
+    Ok(ItemOutput { detections, scores: vec![] })
+}
+
+/// Bilinear resize of a f32 grid (half-pixel center, clamp edges) — matches
+/// torch.nn.functional.interpolate(align_corners=False) / OpenCV-style center mapping.
+fn bilinear_f32(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> Vec<f32> {
+    // crop = (left, top, cw, ch) region of source to resample from into dw x dh
+    let (left, top, cw, ch) = crop.unwrap_or((0, 0, sw, sh));
+    let mut out = vec![0f32; dw * dh];
+    let xs: Vec<(usize, usize, f32, f32)> = (0..dw)
+        .map(|i| {
+            let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
+                .clamp(0.0, (cw as f64 - 1.0).max(0.0));
+            let x0 = u.floor() as usize;
+            let x1 = (x0 + 1).min(cw - 1);
+            let f = (u - x0 as f64) as f32;
+            (x0 + left, x1 + left, f, 1.0 - f)
+        })
+        .collect();
+    for j in 0..dh {
+        let v = ((j as f64 + 0.5) * ch as f64 / dh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
+        let y0 = v.floor() as usize;
+        let y1 = (y0 + 1).min(ch - 1);
+        let fy = (v - y0 as f64) as f32;
+        let omy = 1.0 - fy;
+        let row0 = (y0 + top) * sw;
+        let row1 = (y1 + top) * sw;
+        for (i, &(x0, x1, fx, omx)) in xs.iter().enumerate() {
+            let p00 = src[row0 + x0];
+            let p10 = src[row0 + x1];
+            let p01 = src[row1 + x0];
+            let p11 = src[row1 + x1];
+            let t = p00 * omx + p10 * fx;
+            let b = p01 * omx + p11 * fx;
+            out[j * dw + i] = t * omy + b * fy;
+        }
+    }
+    out
+}
+
+fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs, batch_index: usize) -> CResult<ItemOutput> {
+    let (shape, data) = output(outs, "detections")?;
+    let (pshape, pdata) = output(outs, "prototypes")?;
+    let nc = ctx.pd.labels.len();
+    let nm = 32usize;
+    let cands = decode_boxes(ctx, data, shape, batch_index, nc, nm)?;
+    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    if pshape.len() != 4 || pshape[1] != nm {
+        return Err(CErr::package("outputs", "prototypes output shape mismatch"));
+    }
+    let (hm, wm) = (pshape[2], pshape[3]);
+    let n = pshape[0];
+    if batch_index >= n {
+        return Err(CErr::bad("batch_index out of range"));
+    }
+    let proto_base = batch_index * nm * hm * wm;
+    let proto = &pdata[proto_base..proto_base + nm * hm * wm];
+    // detections layout [C, A]
+    let c = 4 + nc + nm;
+    let a = shape[2];
+    let base = batch_index * c * a;
+    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+
+    let canvas_w = ctx.pd.input.width as usize;
+    let canvas_h = ctx.pd.input.height as usize;
+    let g = &ctx.geom;
+    let ow = ctx.ow as usize;
+    let oh = ctx.oh as usize;
+
+    let mut detections = Vec::with_capacity(keep.len());
+    for &i in &keep {
+        let cd = &cands[i];
+        // combine coefficients with prototypes -> logits Hm x Wm
+        let mut logits = vec![0f32; hm * wm];
+        for j in 0..nm {
+            let coef = at(4 + nc + j, cd.anchor);
+            let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
+            for p in 0..hm * wm {
+                logits[p] += coef * plane[p];
+            }
+        }
+        // Step 3: upsample to canvas H x W
+        let canvas_logits = bilinear_f32(&logits, wm, hm, canvas_w, canvas_h, None);
+        // Step 4: crop letterbox content (w' x h') then resize to original
+        let cropped = bilinear_f32(
+            &canvas_logits,
+            canvas_w,
+            canvas_h,
+            ow,
+            oh,
+            Some((g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize)),
+        );
+        // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center
+        let b = cd.bbox;
+        let mut mask = vec![0u8; ow * oh];
+        for y in 0..oh {
+            let cy = y as f32 + 0.5;
+            for x in 0..ow {
+                let cx = x as f32 + 0.5;
+                let v = cropped[y * ow + x];
+                let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
+                    mask[y * ow + x] = 1;
+                }
+            }
+        }
+        let rle = geom::rle_encode(ow, oh, &mask);
+        detections.push(Detection {
+            class_id: cd.class_id as i32,
+            label: ctx.pd.labels[cd.class_id].clone(),
+            score: cd.score,
+            bbox: Some(b),
+            mask_rle: Some(rle),
+            ..Default::default()
+        });
+    }
+    Ok(ItemOutput { detections, scores: vec![] })
+}
+
+/// Validate infer params (name declared, passable, type/range, count<=64, name<=64B, string<=1024B).
+pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult<BTreeMap<String, ParamValue>> {
+    use crate::pb::param_value::Kind;
+    let mut out = BTreeMap::new();
+    if params.len() > 64 {
+        return Err(CErr::bad("too many params (max 64)"));
+    }
+    for p in params {
+        if p.name.len() > 64 {
+            return Err(CErr::bad("param name exceeds 64 bytes"));
+        }
+        let path = format!("params.{}", p.name);
+        let d = param_decl(task, &p.name)
+            .ok_or_else(|| CErr::bad_path(&path, format!("undeclared parameter `{}`", p.name)))?;
+        if !d.infer_passable {
+            return Err(CErr::bad_path(&path, format!("parameter `{}` cannot be passed in Infer", p.name)));
+        }
+        if out.contains_key(&p.name) {
+            return Err(CErr::bad_path(&path, format!("duplicate parameter `{}`", p.name)));
+        }
+        let Some(val) = &p.value else {
+            return Err(CErr::bad_path(&path, "param value is not set"));
+        };
+        let Some(kind) = &val.kind else {
+            return Err(CErr::bad_path(&path, "param value kind is not set"));
+        };
+        let pv = match kind {
+            Kind::Number(n) => ParamValue::Number(*n),
+            Kind::Integer(i) => ParamValue::Integer(*i),
+            Kind::Boolean(b) => ParamValue::Bool(*b),
+            Kind::StringValue(s) => {
+                if s.len() > 1024 {
+                    return Err(CErr::bad_path(&path, "string_value exceeds 1024 bytes"));
+                }
+                ParamValue::String(s.clone())
+            }
+        };
+        crate::manifest::check_param(&d, &pv).map_err(|e| CErr::bad_path(&path, e))?;
+        out.insert(p.name.clone(), pv);
+    }
+    Ok(out)
+}
+
+/// Validate params for conformance-style decode (params as JSON-ish map values).
+pub fn validate_json_params(task: Task, params: &serde_json::Map<String, serde_json::Value>) -> CResult<BTreeMap<String, ParamValue>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in params {
+        let path = format!("params.{k}");
+        let d = param_decl(task, k)
+            .ok_or_else(|| CErr::bad_path(&path, format!("undeclared parameter `{k}`")))?;
+        if !d.infer_passable {
+            return Err(CErr::bad_path(&path, format!("parameter `{k}` cannot be passed")));
+        }
+        let pv = crate::manifest::check_param_json(&d, v).map_err(|e| CErr::bad_path(&path, e))?;
+        out.insert(k.clone(), pv);
+    }
+    Ok(out)
+}
+
+/// Apply requested params to effective defaults for direct decode use.
+pub fn effective_params_for(task: Task, req: &BTreeMap<String, ParamValue>) -> BTreeMap<String, ParamValue> {
+    let mut m = BTreeMap::new();
+    for d in crate::manifest::param_decl_list(task) {
+        if let Some(def) = d.default {
+            m.insert(d.name.to_string(), def);
+        }
+    }
+    for (k, v) in req {
+        m.insert(k.clone(), v.clone());
+    }
+    m
+}
+
+fn _unused(_: Code) {}
