@@ -280,6 +280,12 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     let (host, listen_port) = cli.listen;
     let ip: std::net::IpAddr = host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let addr = SocketAddr::new(ip, cli.port.unwrap_or(listen_port));
+    // Same-machine only: refuse non-loopback before binding so no listening socket is ever
+    // opened on a non-loopback address, even briefly.
+    if !is_exact_loopback(ip) {
+        eprintln!("dlengine: refusing to listen on non-loopback address {addr}");
+        std::process::exit(1);
+    }
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -288,7 +294,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         }
     };
     let local_addr = listener.local_addr().unwrap_or(addr);
-    // Same-machine only by default: refuse non-loopback plaintext unless deployment config allows.
+    // Defensive re-check on the actual bound address.
     if !is_exact_loopback(local_addr.ip()) {
         eprintln!("dlengine: refusing to listen on non-loopback address {local_addr}");
         std::process::exit(1);
