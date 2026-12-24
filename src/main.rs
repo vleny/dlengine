@@ -6,7 +6,7 @@ use dlengine::engine::{self, Engine};
 use dlengine::runtime;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const ENDPOINT_VERSION: u32 = 1;
 const PROTO_PACKAGE: &str = "dl.engine.v1";
@@ -308,6 +308,19 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         std::process::exit(1);
     }
     let engine = Engine::new_with_device(cli.device.clone());
+    let reclaimer_engine = engine.clone();
+    tokio::spawn(async move {
+        let Some(ttl) = reclaimer_engine.policy.replica_idle_ttl else { return };
+        let period = (ttl / 2).clamp(Duration::from_millis(200), Duration::from_secs(10));
+        loop {
+            tokio::time::sleep(period).await;
+            if reclaimer_engine.is_shutting_down() {
+                return;
+            }
+            let engine = reclaimer_engine.clone();
+            let _ = tokio::task::spawn_blocking(move || engine.reclaim_all_idle_replicas()).await;
+        }
+    });
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
