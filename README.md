@@ -143,7 +143,7 @@ just build
 
 - **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换（stderr 记 `dlengine: color fallback ...`）。
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox。
-- **张量格式**：输出 NCHW float32，除以 255，无 mean/std。
+- **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
 - **合批**：仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 

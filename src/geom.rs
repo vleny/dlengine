@@ -1095,9 +1095,8 @@ pub fn preprocess_canvas(
     Ok(Canvas { image, geom, converted: changed })
 }
 
-/// Full profile preprocessing: returns NCHW f32 tensor data (1,3,H,W), plus geometry info.
+/// Geometry info produced by profile preprocessing.
 pub struct Prepared {
-    pub tensor: Vec<f32>,
     pub h: usize,
     pub w: usize,
     pub orig_w: u32,
@@ -1105,13 +1104,17 @@ pub struct Prepared {
     pub geom: LetterboxGeom,
 }
 
-pub fn preprocess_for_profile(
+/// Full profile preprocessing into a caller-provided NCHW f32 buffer (1,3,H,W), which must
+/// have exactly `3 * target_w * target_h` elements. Every element is overwritten, so the
+/// buffer needs no prior initialization.
+pub fn preprocess_for_profile_into(
     src: ImageRef<'_>,
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
     task: Task,
     log_path: Option<(&str, usize)>,
+    tensor: &mut [f32],
 ) -> CResult<Prepared> {
     let orig_w = src.width;
     let orig_h = src.height;
@@ -1138,18 +1141,24 @@ pub fn preprocess_for_profile(
     // Convert to NCHW f32 normalized /255. Canvas is always 3-channel at this point.
     let canvas_img = canvas.image;
     let hw = target_h as usize * target_w as usize;
-    let mut tensor = vec![0f32; 3 * hw];
+    if tensor.len() != 3 * hw {
+        return Err(CErr::new(
+            crate::err::Code::EngineUnavailable,
+            "profile input tensor buffer size mismatch",
+        ));
+    }
+    let (r_plane, rest) = tensor.split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
     debug_assert_eq!(canvas_img.pix.len(), hw * 3);
     for i in 0..hw {
         let r = canvas_img.pix[i * 3];
         let g = canvas_img.pix[i * 3 + 1];
         let b = canvas_img.pix[i * 3 + 2];
-        tensor[i] = r as f32 / 255.0;
-        tensor[hw + i] = g as f32 / 255.0;
-        tensor[2 * hw + i] = b as f32 / 255.0;
+        r_plane[i] = r as f32 / 255.0;
+        g_plane[i] = g as f32 / 255.0;
+        b_plane[i] = b as f32 / 255.0;
     }
     Ok(Prepared {
-        tensor,
         h: target_h as usize,
         w: target_w as usize,
         orig_w,
@@ -1189,6 +1198,55 @@ mod letterbox_tests {
             assert_eq!(ga.left, gb.left);
             assert_eq!(ga.top, gb.top);
             assert_eq!(a.pix, b.pix, "mismatch for {w}x{h} -> {tw}x{th}");
+        }
+    }
+}
+
+/// Full profile preprocessing: returns a freshly allocated NCHW f32 tensor (1,3,H,W).
+pub fn preprocess_for_profile(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    task: Task,
+    log_path: Option<(&str, usize)>,
+) -> CResult<PreparedTensor> {
+    let elems = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+    let mut tensor = vec![0f32; elems];
+    let prepared = preprocess_for_profile_into(src, target_w, target_h, dst_color, task, log_path, &mut tensor)?;
+    Ok(PreparedTensor { tensor, prepared })
+}
+
+/// Tensor plus geometry returned by [`preprocess_for_profile`].
+pub struct PreparedTensor {
+    pub tensor: Vec<f32>,
+    pub prepared: Prepared,
+}
+
+#[cfg(test)]
+mod preprocess_into_tests {
+    use super::*;
+
+    #[test]
+    fn into_buffer_matches_allocating_entry_bitwise() {
+        let w = 6u32;
+        let h = 4u32;
+        let pix: Vec<u8> = (0..(w * h * 3) as usize).map(|i| (i * 37 % 251) as u8).collect();
+        let img = ImageRef::new(w, h, ColorFormat::Rgb, &pix);
+        for (task, tw, th) in [(Task::Detection, 16u32, 16u32), (Task::Classification, 8, 8)] {
+            let alloc = preprocess_for_profile(img, tw, th, ColorFormat::Bgr, task, None).unwrap();
+            let mut buf = vec![f32::NAN; 3 * (tw * th) as usize];
+            let prep =
+                preprocess_for_profile_into(img, tw, th, ColorFormat::Bgr, task, None, &mut buf).unwrap();
+            assert_eq!(buf.len(), alloc.tensor.len());
+            assert_eq!(
+                buf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                alloc.tensor.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!((prep.w, prep.h, prep.orig_w, prep.orig_h), (tw as usize, th as usize, w, h));
         }
     }
 }
