@@ -986,12 +986,19 @@ impl InferenceService for DlService {
                         consumed_ok = false;
                         break;
                     }
+                    // Move the result out of the collection instead of cloning the whole
+                    // InferResponse; put it back if the receiver is gone so a later Collect can
+                    // still observe it.
                     let resp = {
-                        let c = engine::lock(&slot_clone.inner);
-                        c.results.get(&rid).cloned()
+                        let mut c = engine::lock(&slot_clone.inner);
+                        c.results.remove(&rid)
                     };
                     if let Some(resp) = resp {
-                        if tx.blocking_send(Ok(resp)).is_err() {
+                        if let Err(err) = tx.blocking_send(Ok(resp)) {
+                            if let Ok(resp) = err.0 {
+                                let mut c = engine::lock(&slot_clone.inner);
+                                c.results.insert(rid, resp);
+                            }
                             consumed_ok = false;
                             break;
                         }
@@ -1011,6 +1018,7 @@ impl InferenceService for DlService {
                     c.consumed = true;
                     let bytes = c.total_bytes;
                     c.total_bytes = 0;
+                    // All results were moved out while sending; nothing left to clear.
                     c.results.clear();
                     bytes
                 } else {
