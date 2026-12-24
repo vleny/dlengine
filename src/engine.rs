@@ -3158,19 +3158,20 @@ impl PayloadSnapshot {
     }
 }
 
-/// Copy payload bytes synchronously before `SubmitResponse` (§3.5 / §3.8): shm slots are
-/// validated, their seq committed and occupancy taken and released within this call after the
-/// bytes are read. Validation errors belonging to individual items are kept per item and
-/// reported later as terminal results.
-pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
+/// Snapshot payload bytes synchronously before `SubmitResponse` (§3.5 / §3.8): inline pixels
+/// and encoded payloads are moved out of the request without copying; shm slots are validated,
+/// their seq committed and occupancy taken and released within this call after the bytes are
+/// read. Validation errors belonging to individual items are kept per item and reported later
+/// as terminal results.
+pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
     let mut items: Vec<SnapshotItem> = Vec::with_capacity(req.items.len());
     let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
     let mut has_reject = false;
-    for (idx, item) in req.items.iter().enumerate() {
+    for (idx, item) in req.items.into_iter().enumerate() {
         let frame = item.frame;
-        let payload = match &item.payload {
+        let payload = match item.payload {
             Some(p) => p,
             None => {
                 has_reject = true;
@@ -3178,13 +3179,15 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
                 continue;
             }
         };
-        match &payload.storage {
+        match payload.storage {
             None => {
                 has_reject = true;
                 items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "payload.storage is not set")) });
             }
-            Some(pb::pixel_payload::Storage::Pixels(p)) => items.push(SnapshotItem { frame, storage: SnapshotStorage::Pixels(p.clone()) }),
-            Some(pb::pixel_payload::Storage::Encoded(e)) => items.push(SnapshotItem { frame, storage: SnapshotStorage::Encoded { data: e.data.clone(), format: e.format } }),
+            Some(pb::pixel_payload::Storage::Pixels(p)) => items.push(SnapshotItem { frame, storage: SnapshotStorage::Pixels(p) }),
+            Some(pb::pixel_payload::Storage::Encoded(e)) => {
+                items.push(SnapshotItem { frame, storage: SnapshotStorage::Encoded { data: e.data, format: e.format } })
+            }
             Some(pb::pixel_payload::Storage::Shm(s)) => {
                 let err = if !same_machine {
                     Some(CErr::input_item(idx as u32, "shm requires same-machine connection"))
@@ -3202,7 +3205,7 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
                     items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(e) });
                 } else {
                     shm_pending.push((idx, s.clone()));
-                    items.push(SnapshotItem { frame, storage: SnapshotStorage::PendingShm(s.clone()) });
+                    items.push(SnapshotItem { frame, storage: SnapshotStorage::PendingShm(s) });
                 }
             }
         }

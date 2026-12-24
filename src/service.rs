@@ -759,7 +759,7 @@ impl InferenceService for DlService {
         let snap_work = snap_engine.begin_work();
         let snapshot = tokio::task::spawn_blocking(move || {
             let _work = snap_work;
-            engine::snapshot_payloads(&snap_engine, &infer_req, sm)
+            engine::snapshot_payloads(&snap_engine, infer_req, sm)
         })
         .await
         .map_err(|e| Status::internal(format!("task join error: {e}")))?;
