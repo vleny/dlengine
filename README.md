@@ -1,6 +1,6 @@
 # dlengine
 
-Vleny 推理引擎（Rust crate `dlengine` 0.1.0）：以独立进程运行，通过 gRPC `dl.engine.v1.InferenceService` 仅向同机调用方提供模型登记/加载与推理。线格式定义见 [`proto/dl/engine/v1/inference.proto`](proto/dl/engine/v1/inference.proto)，字段语义以 proto 注释为准；完整协议见 `vleny/dl-specifications` 规范文档（本仓库未内置，路径 [需确认]）。
+Vleny 推理引擎（Rust crate `dlengine` 0.1.0）：以独立进程运行，通过 gRPC `dl.engine.v1.InferenceService` 仅向同机调用方提供模型登记/加载与推理。线格式定义见 [`proto/dl/engine/v1/inference.proto`](proto/dl/engine/v1/inference.proto)（取自规范仓 [vleny/dl-specifications](https://github.com/vleny/dl-specifications)）；服务契约与字段语义以规范仓 [`specs/inference-protocol.md`](https://github.com/vleny/dl-specifications/blob/main/specs/inference-protocol.md)（v1）为唯一权威源，模型包与 Profile 见同仓 `specs/model-package.md` 与 `profiles/`。
 
 ## 定位与边界
 
@@ -186,11 +186,11 @@ just build
 
 `just release [0|1]` 打包 CUDA 13 与 CUDA 12 两个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 
-- `onnxruntime.dll` 与 `onnxruntime_providers_cuda.dll` 必须来自同一个官方包 [需确认：官方说明]。
-- GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9，并与 ORT GPU 包同大版本。`ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime API 24（对应 1.24+）[需确认：精确最低版本对照 ORT 发布说明]。官方 GPU 包默认 CUDA 13.0 + cuDNN 9（`onnxruntime-win-x64-gpu_cuda13-*`）；CUDA 12 环境用 `onnxruntime-win-x64-gpu_cuda12-*`（CUDA 12.8+）[需确认：包名与 CUDA/cuDNN 版本要求以 ONNX Runtime 官方发布页为准]。
+- `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll` 必须来自同一个官方包：`onnxruntime.dll` 运行时加载 `onnxruntime_providers_shared.dll` 并通过它把主机接口表交给 CUDA provider，版本不一致会导致接口不匹配（`just` 从同一 zip 解出三者并校验 SHA-256）。
+- GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9，CUDA 大版本与 ORT GPU 包一致：`onnxruntime-win-x64-gpu_cuda13-*` 需 CUDA 13.0+，`onnxruntime-win-x64-gpu_cuda12-*` 需 CUDA 12.8+。`ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime 1.24+（API 24）。`just` 当前固定 ORT 1.32.0，GPU 包按上述命名发布。
 - 设置 `CUDA_PATH`（CUDA 安装器通常自动设置）与 `CUDNN_HOME`（指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；未设置时依赖系统 `PATH`。
-- 回退时用纯 CPU 执行提供程序重建会话，因为 ONNX Runtime 在 `CUDA_PATH` 已设置但 cuDNN/CUDA 初始化失败时不会自动回退（[onnxruntime#21424](https://github.com/microsoft/onnxruntime/issues/21424)）[需确认：issue 内容与行为描述]。
-- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU。CPU 版运行时是否只需 `onnxruntime.dll` [需确认：以官方 CPU 包为准]。
+- 回退由引擎自行完成：CUDA 会话创建、EP 图分配核对或预热任一失败即丢弃会话，用纯 CPU 会话重建（ONNX Runtime C API 不会在 CUDA 初始化失败后自动切到 CPU）。
+- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
 
 ## Agent 约定
 
