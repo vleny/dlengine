@@ -24,7 +24,7 @@ just build
 ```
 
 - **构建**：`just build` 编译 release，并把 ONNX Runtime DLL 放到 exe 同目录（没有 `just` 时直接 `cargo build --release`）。
-  - Rust edition 2021；`protoc` 由 `protoc-bin-vendored` 提供（设置了 `VLENY_PROTOC` 时改用外部 `protoc`）；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
+  - Rust edition 2021；`protoc` 优先取 `VLENY_PROTOC`，否则取常规的 `PROTOC`，均未设置时由 `protoc-bin-vendored` 提供；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
 - **启动**：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
 ```json
@@ -34,7 +34,7 @@ just build
 - **连接**：客户端读取端点文件后连接 `dl.engine.v1.InferenceService`，无需约定端口。
 - **退出**：收到 Ctrl-C 或 SIGTERM 时优雅退出，并删除端点文件（仅当文件仍指向本实例地址）；强杀或崩溃不删。
 - **单实例**：默认只允许一个实例使用同一状态目录与端点路径（OS 文件锁 `<state_dir>/.dlengine.lock`、`<endpoint>.lock`，进程退出或崩溃自动释放）。被占用时启动失败（exit 1）并打印现有实例的 pid、端点路径与监听地址；需要多开时显式指定不同的 `--endpoint` 与 `VLENY_ENGINE_STATE_DIR`。
-- **运行时依赖**：ONNX Runtime 动态库按 `VLENY_ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
+- **运行时依赖**：ONNX Runtime 动态库按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH`（均取非空值）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
 ## 模型
 
@@ -91,7 +91,7 @@ just build
 - CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 memory pattern 与 conv workspace；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider` 才判定 CUDA 不可用并回退；API 不可用或无子图信息时按 CUDA 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`。
-- 启动及 ORT 环境初始化时，把 `VLENY_CUDA_PATH/bin/x64`、`VLENY_CUDA_PATH/bin`（存在时）与 `VLENY_CUDNN_HOME`（含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
+- 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
 
@@ -223,8 +223,9 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
-| `VLENY_ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先 |
-| `VLENY_CUDA_PATH`、`VLENY_CUDNN_HOME` | – | 用于把 CUDA/cuDNN 运行时目录前置到 `PATH`；未设置时依赖系统 `PATH` |
+| `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
+| `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
+| `VLENY_CUDNN_HOME`、`CUDNN_HOME`、`CUDNN_PATH`、`CUDNN_ROOT` | – | cuDNN 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 
 ### 网络与访问边界
 
@@ -313,7 +314,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 - GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9：
   - CUDA 大版本须与 ORT GPU 包一致：`onnxruntime-win-x64-gpu_cuda13-*` 需 CUDA 13.0+，`onnxruntime-win-x64-gpu_cuda12-*` 需 CUDA 12.8+。
   - `ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime 1.24+（API 24）；`just` 当前固定 ORT 1.32.0，GPU 包按上述命名发布。
-  - 设置 `VLENY_CUDA_PATH`（指向 CUDA Toolkit 根目录，需手动设置）与 `VLENY_CUDNN_HOME`（指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；未设置时依赖系统 `PATH`。
+  - 设置 `VLENY_CUDA_HOME`（或常规的 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`，指向 CUDA Toolkit 根目录）与 `VLENY_CUDNN_HOME`（或 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`，指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；均未设置时依赖系统 `PATH`。
 - 回退由引擎自行完成：CUDA 会话创建、EP 图分配核对或预热任一失败即丢弃会话，用纯 CPU 会话重建（ONNX Runtime C API 不会在 CUDA 初始化失败后自动切到 CPU）。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
 

@@ -98,6 +98,16 @@ fn non_empty_env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Return the first non-empty path among `names`, in priority order.
+fn first_env_path(names: &[&str]) -> Option<PathBuf> {
+    names.iter().find_map(|name| non_empty_env_path(name))
+}
+
+/// `VLENY_` override first, then the conventional CUDA Toolkit environment variables.
+const CUDA_HOME_VARS: &[&str] = &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"];
+/// `VLENY_` override first, then the conventional cuDNN environment variables.
+const CUDNN_HOME_VARS: &[&str] = &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"];
+
 fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
     let s = s.trim_end_matches(['\\', '/']);
@@ -111,12 +121,13 @@ fn path_key(p: &Path) -> String {
 /// Prepend CUDA/cuDNN runtime directories to `PATH` so ONNX Runtime can resolve
 /// `cudart64_*`, `cublas64_*` and `cudnn64_9` without manual system PATH changes.
 ///
-/// CUDA 12 keeps runtime DLLs in `<VLENY_CUDA_PATH>\bin`; CUDA 13 moved them to
-/// `<VLENY_CUDA_PATH>\bin\x64`. Both layouts are added when present. cuDNN 9 keeps its DLLs in
-/// `<VLENY_CUDNN_HOME>\bin`.
+/// The CUDA Toolkit root comes from the first non-empty entry of `CUDA_HOME_VARS`; CUDA 12 keeps
+/// runtime DLLs in `<root>\bin`, CUDA 13 moved them to `<root>\bin\x64`. Both layouts are added
+/// when present. The cuDNN root comes from the first non-empty entry of `CUDNN_HOME_VARS`; cuDNN 9
+/// keeps its DLLs in `<root>\bin`.
 pub fn prepare_cuda_environment() {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(root) = non_empty_env_path("VLENY_CUDA_PATH") {
+    if let Some(root) = first_env_path(CUDA_HOME_VARS) {
         // CUDA 13 layout first, then the CUDA 12 layout.
         for rel in ["bin/x64", "bin"] {
             let dir = root.join(rel);
@@ -125,9 +136,8 @@ pub fn prepare_cuda_environment() {
             }
         }
     }
-    if let Some(root) = non_empty_env_path("VLENY_CUDNN_HOME") {
-        // VLENY_CUDNN_HOME normally points at the cuDNN root (bin/, include/, lib/), but accept a
-        // direct bin directory too.
+    if let Some(root) = first_env_path(CUDNN_HOME_VARS) {
+        // The cuDNN root normally has bin/, include/ and lib/, but accept a direct bin directory too.
         if root.join("cudnn64_9.dll").is_file() {
             dirs.push(root);
         } else {
@@ -172,7 +182,8 @@ fn ort_library_name() -> &'static str {
 }
 
 fn ort_library_path() -> PathBuf {
-    if let Some(p) = non_empty_env_path("VLENY_ORT_DYLIB_PATH") {
+    // `ORT_DYLIB_PATH` is the `ort` crate's conventional variable; the `VLENY_` override wins.
+    if let Some(p) = first_env_path(&["VLENY_ORT_DYLIB_PATH", "ORT_DYLIB_PATH"]) {
         return p;
     }
     let name = ort_library_name();

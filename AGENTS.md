@@ -1,7 +1,7 @@
 # AGENTS.md
 
 - git 提交信息、PR 标题与正文使用中文；代码标识符与既有英文技术术语保持原样。
-- 环境变量一律使用 `VLENY_` 前缀；不得保留或读取未加前缀的历史变量名，也不做向后兼容。
+- 项目自定义环境变量一律使用 `VLENY_` 前缀；约定俗成的第三方变量（如 `CUDA_HOME`、`CUDA_PATH`、`CUDNN_HOME`、`ORT_DYLIB_PATH`、`PROTOC`）使用其常规名称，并支持 `VLENY_` 同名覆盖在前、常规名称回退在后。
 - 离线约束：引擎运行在无外网的内部/供应商环境，`dlengine` 进程运行时不得发起任何外部网络请求，不得自动下载依赖、模型权重、ONNX Runtime 或其他运行时库，也不得做更新检查；不得实现类似 YOLO 官方工具的自动下载逻辑。
   - 禁止引入或启用自动下载能力：包括但不限于 `ort` 的 `download-binaries`、`fetch-models` 特性与 `commit_from_url`，HTTP 客户端依赖（如 `reqwest`、`ureq`、`curl` 等），以及调用外部命令下载。
   - 模型只允许来自本地路径或 gRPC 流上传的 `.vlenym` 包；ONNX Runtime 只允许从本机已有文件加载（`VLENY_ORT_DYLIB_PATH`、exe 同目录或系统搜索路径）；ONNX external data 一律拒绝。

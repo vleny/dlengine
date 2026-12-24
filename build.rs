@@ -1,7 +1,11 @@
 fn main() {
-    let protoc = std::env::var_os("VLENY_PROTOC")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
+    let protoc = ["VLENY_PROTOC", "PROTOC"]
+        .iter()
+        .find_map(|name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
         .or_else(|| protoc_bin_vendored::protoc_bin_path().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("protoc"));
     let protos = [
@@ -14,6 +18,7 @@ fn main() {
         println!("cargo:rerun-if-changed={p}");
     }
     println!("cargo:rerun-if-env-changed=VLENY_PROTOC");
+    println!("cargo:rerun-if-env-changed=PROTOC");
     let mut config = tonic_prost_build::Config::new();
     config.protoc_executable(protoc);
     tonic_prost_build::configure()
