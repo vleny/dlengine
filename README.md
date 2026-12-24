@@ -101,7 +101,7 @@ just build
   - 预算不足且无可淘汰模型时回退 CPU 加载（stderr 记 `no CUDA device can hold model ...; falling back to CPU`）。
   - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
 - **副本等待队列**：无空闲副本时请求按优先级排队——临近 gRPC deadline 的请求优先（EDF，按截止时间从早到晚），无 deadline 的请求按到达顺序（FIFO）排在后面；等待超过 1 秒的请求提升为最高优先级（同类 FIFO），避免被持续到来的紧急请求饿死。仅队列头部的请求可认领空闲副本或触发扩容；`InferTiming.wait_ns` 仍为从请求开始到取得副本的等待时间。
-- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。
+- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。推理阶段发生 panic 的副本会被标记为不可用并在请求结束后丢弃（扣减显存计数；若为最后一个副本则模型回到 `IDLE`，下次请求重建），后续请求不再复用该会话。
 - **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
 - `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 
@@ -368,6 +368,9 @@ dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/mo
 - `dlengine: CUDA device cuda:N failed (...); trying another device`：多卡列表中该卡创建会话失败，继续尝试其余候选卡。
 - `dlengine: no CUDA device can hold model ...; falling back to CPU`：候选卡显存预算或空闲显存不足，回退 CPU。
 - `dlengine: cannot add replica for model ...`：并发扩容副本失败（如 OOM），已有副本继续服务。
+- `dlengine: panic during <stage> for model ... (request ...): ...`：预处理/推理/后处理/请求阶段发生 panic；`stage` 为 `preprocess`、`infer`、`postprocess` 或 `request`。
+- `dlengine: discarded unhealthy replica for model ...`：推理 panic 后丢弃不可用副本并重建。
+- `dlengine: recovered poisoned mutex ...` / `dlengine: recovered poisoned rwlock ...` / `dlengine: recovered poisoned residency lock`：panic 导致锁中毒，已记录并恢复。
 - `dlengine: another dlengine instance is already using state directory ...` / `... already using endpoint ...`：单实例锁被占用（exit 1），消息含现有实例的 pid、端点路径与监听地址。
 - `Failed to load ONNX Runtime from \`{path}\`: ...`：ORT 动态库缺失或不可加载，出现在模型失败原因中（`MODEL_FAILED`）。
 - `model.sha256 mismatch on load`：持久化副本被改动，模型进入终态错误。

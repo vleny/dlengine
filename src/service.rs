@@ -137,7 +137,10 @@ fn execute_guarded_bound(
         )
     })) {
         Ok(r) => r,
-        Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
+        Err(payload) => {
+            engine::log_request_panic(&lease.slot().model_id, request_id, payload.as_ref());
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+        }
     }
 }
 
@@ -866,10 +869,13 @@ impl InferenceService for DlService {
                     result: Some(pb::infer_response::Result::Success(success)),
                 },
                 Ok(Err(e)) => stream_error_response(&e, &rid),
-                Err(_) => stream_error_response(
-                    &CErr::new(Code::EngineUnavailable, "inference panicked"),
-                    &rid,
-                ),
+                Err(payload) => {
+                    engine::log_request_panic(&model_id, &rid, payload.as_ref());
+                    stream_error_response(
+                        &CErr::new(Code::EngineUnavailable, "inference panicked"),
+                        &rid,
+                    )
+                }
             };
             finalize_collection_result(&engine, &coll_slot, rid, resp);
         });
