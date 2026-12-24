@@ -79,19 +79,99 @@ fn replica_idle_expired(idle_since: Option<Instant>, now: Instant, ttl: Duration
 }
 
 /// Lock a std mutex, recovering the guard if an earlier holder panicked so one panic cannot
-/// poison every later request.
+/// poison every later request. Recovery is logged so a poisoned lock is never silently ignored.
 pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned mutex `{}`", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
 }
 
 /// Lock a std RwLock for reading, recovering the guard if an earlier writer panicked.
 pub fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    match m.read() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned rwlock `{}` (read)", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
 }
 
 /// Lock a std RwLock for writing, recovering the guard if an earlier writer panicked.
 pub fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    match m.write() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned rwlock `{}` (write)", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
+}
+
+/// Render a panic payload as a short diagnostic string.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
+/// Log a panic with the model, request and pipeline stage so failures are searchable.
+pub(crate) fn log_panic(model_id: &str, request_id: &str, stage: &str, message: &str) {
+    eprintln!("dlengine: panic during {stage} for model `{model_id}` (request `{request_id}`): {message}");
+}
+
+const STAGE_PREPROCESS: u8 = 0;
+const STAGE_INFER: u8 = 1;
+const STAGE_POSTPROCESS: u8 = 2;
+const STAGE_REQUEST: u8 = 3;
+
+fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_PREPROCESS => "preprocess",
+        STAGE_INFER => "infer",
+        STAGE_POSTPROCESS => "postprocess",
+        STAGE_REQUEST => "request",
+        _ => "unknown",
+    }
+}
+
+thread_local! {
+    /// Set when the innermost stage guard already logged the escaping panic on this thread,
+    /// so the outer request-level handler does not log the same panic a second time.
+    static STAGE_PANIC_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clear the per-thread stage-panic marker at the start of a request.
+pub(crate) fn reset_panic_log_marker() {
+    STAGE_PANIC_LOGGED.with(|f| f.set(false));
+}
+
+/// Log a panic that escaped the request pipeline (outside a known inference stage).
+pub(crate) fn log_request_panic(model_id: &str, request_id: &str, payload: &(dyn std::any::Any + Send)) {
+    if STAGE_PANIC_LOGGED.with(|f| f.replace(false)) {
+        return;
+    }
+    log_panic(model_id, request_id, stage_name(STAGE_REQUEST), panic_payload_message(payload));
+}
+
+/// Run one inference stage, logging a panic with its stage before re-raising it.
+fn stage_guard<T>(model_id: &str, request_id: &str, stage: u8, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            log_panic(model_id, request_id, stage_name(stage), panic_payload_message(payload.as_ref()));
+            STAGE_PANIC_LOGGED.with(|f| f.set(true));
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 fn process_start() -> Instant {
@@ -1161,6 +1241,9 @@ impl Engine {
 pub struct Replica {
     pub backend: Mutex<Backend>,
     pub busy: std::sync::atomic::AtomicBool,
+    /// Set when a panic leaves the backend session in an unknown state; such a replica is
+    /// discarded and rebuilt instead of being handed to another request.
+    unhealthy: AtomicBool,
     /// When the replica last became idle (`None` while busy or never used). Non-primary replicas
     /// idle for longer than `VLENY_REPLICA_IDLE_TTL_MS` are released.
     pub idle_since: Mutex<Option<Instant>>,
@@ -1174,9 +1257,18 @@ impl Replica {
         Arc::new(Self {
             backend: Mutex::new(backend),
             busy: std::sync::atomic::AtomicBool::new(false),
+            unhealthy: AtomicBool::new(false),
             idle_since: Mutex::new(None),
             scratch: Mutex::new(Vec::new()),
         })
+    }
+
+    fn mark_unhealthy(&self) {
+        self.unhealthy.store(true, Ordering::SeqCst);
+    }
+
+    fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::SeqCst) || self.backend.is_poisoned()
     }
 }
 
@@ -1211,21 +1303,29 @@ fn with_scratch<R>(replica: &Replica, len: usize, f: impl FnOnce(&mut [f32]) -> 
 /// Holds a replica busy for the duration of one request and releases it on drop.
 pub struct ReplicaGuard {
     slot: Arc<ModelSlot>,
-    replica: Arc<Replica>,
+    replica: Option<Arc<Replica>>,
+    engine: Arc<Engine>,
 }
 impl ReplicaGuard {
     pub fn backend(&self) -> &Mutex<Backend> {
-        &self.replica.backend
+        &self.replica.as_deref().expect("replica guard holds a replica").backend
     }
     fn replica(&self) -> &Replica {
-        &self.replica
+        self.replica.as_deref().expect("replica guard holds a replica")
     }
 }
 
 impl Drop for ReplicaGuard {
     fn drop(&mut self) {
-        *lock(&self.replica.idle_since) = Some(Instant::now());
-        self.replica.busy.store(false, Ordering::SeqCst);
+        let Some(replica) = self.replica.take() else { return };
+        // Discard a replica whose backend panicked before releasing it back to the pool.
+        if replica.is_unhealthy() {
+            self.engine.discard_unhealthy_replica(&self.slot, replica);
+            return;
+        }
+        *lock(&replica.idle_since) = Some(Instant::now());
+        replica.busy.store(false, Ordering::SeqCst);
+        drop(replica);
         self.slot.cv.notify_all();
     }
 }
@@ -1476,7 +1576,10 @@ impl Engine {
                     inner
                         .replicas
                         .iter()
-                        .find(|r| r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+                        .find(|r| {
+                            !r.is_unhealthy()
+                                && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                        })
                         .cloned()
                 } else {
                     None
@@ -1485,7 +1588,7 @@ impl Engine {
             };
             if let Some(replica) = claimed {
                 *lock(&replica.idle_since) = None;
-                return Ok(ReplicaGuard { slot: slot.clone(), replica });
+                return Ok(ReplicaGuard { slot: slot.clone(), replica: Some(replica), engine: Arc::clone(self) });
             }
             // Every replica is busy: expand on demand if allowed. Idle non-primary replicas are
             // reclaimed by the background reclaimer (server loop), not on this request path.
@@ -1494,7 +1597,7 @@ impl Engine {
                     Ok(Some(replica)) => {
                         *lock(&replica.idle_since) = None;
                         replica.busy.store(true, Ordering::SeqCst);
-                        return Ok(ReplicaGuard { slot: slot.clone(), replica });
+                        return Ok(ReplicaGuard { slot: slot.clone(), replica: Some(replica), engine: Arc::clone(self) });
                     }
                     Ok(None) => {}
                     Err(e) => return Err(e),
@@ -1526,7 +1629,10 @@ impl Engine {
         // Never block a request on a residency change in progress; the next tick retries.
         let _residency = match self.residency_lock.try_lock() {
             Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                eprintln!("dlengine: recovered poisoned residency lock");
+                p.into_inner()
+            }
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let now = Instant::now();
@@ -1584,6 +1690,47 @@ impl Engine {
         for slot in slots {
             self.reclaim_idle_replicas(&slot);
         }
+    }
+
+    /// Remove a replica whose backend panicked from the pool and release its VRAM accounting.
+    /// When it was the last replica the slot returns to `IDLE`, so the next request loads a
+    /// fresh primary replica instead of waiting for a session that can never serve again.
+    fn discard_unhealthy_replica(&self, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
+        let (vram, ordinal, remaining) = {
+            let mut inner = lock(&slot.inner);
+            let Some(pos) = inner.replicas.iter().position(|r| Arc::ptr_eq(r, &replica)) else {
+                return;
+            };
+            let vram = inner.vram_bytes;
+            let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
+            inner.replicas.remove(pos);
+            if inner.replicas.is_empty() {
+                inner.state = ModelState::Idle;
+                inner.vram_bytes = 0;
+                inner.device = None;
+                inner.replica_failures = 0;
+                inner.replica_retry_at = None;
+            }
+            (vram, ordinal, inner.replicas.len())
+        };
+        // Dropping the last reference destroys the poisoned backend session; release VRAM
+        // accounting and synchronize the device only after that.
+        drop(replica);
+        if let Some(ord) = ordinal {
+            if vram > 0 {
+                let mut committed = lock(&self.device_committed);
+                let e = committed.entry(ord).or_insert(0);
+                *e = e.saturating_sub(vram);
+            }
+            if !self.is_shutting_down() {
+                crate::runtime::cuda_synchronize(ord);
+            }
+        }
+        eprintln!(
+            "dlengine: discarded unhealthy replica for model `{}` ({remaining} replica(s) remaining)",
+            slot.model_id
+        );
+        slot.cv.notify_all();
     }
 
     /// Whether another replica may be added for `slot` (count limit and VRAM budget).
@@ -1706,7 +1853,10 @@ impl Engine {
             check_wait_abort(self, cancel, deadline)?;
             match self.residency_lock.try_lock() {
                 Ok(g) => return Ok(g),
-                Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    eprintln!("dlengine: recovered poisoned residency lock");
+                    return Ok(p.into_inner());
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -2969,6 +3119,7 @@ pub fn execute_bound(
     deadline: Option<Instant>,
     start: Instant,
 ) -> CResult<(pb::InferResult, ShmLease)> {
+    reset_panic_log_marker();
     let slot = lease.slot().clone();
     check_wait_abort(engine, cancel, deadline)?;
     let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
@@ -3002,7 +3153,10 @@ pub fn execute_prepared(
                 execute_bound(engine, &lease, req, request_id, same_machine, check_request_id_len, None, None, start)
             })) {
                 Ok(r) => r,
-                Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
+                Err(payload) => {
+                    log_request_panic(&lease.slot().model_id, request_id, payload.as_ref());
+                    Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+                }
             }
         }
     }
@@ -3040,23 +3194,27 @@ fn run_inference(
         let per = per_item_elems.unwrap();
         with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
-            preprocess_batch(
-                &prepared.items,
-                buf,
-                per,
-                target_w,
-                target_h,
-                dst_color,
-                task,
-                request_id,
-            )?;
+            stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                preprocess_batch(
+                    &prepared.items,
+                    buf,
+                    per,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    request_id,
+                )
+            })?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let t0 = Instant::now();
-            let outs = run_session(guard.backend(), buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+            let outs = run_session(guard, slot, request_id, buf, &[n_items, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let mapped = map_outputs(slot, &outs)?;
             let t0 = Instant::now();
-            let decoded = decode_items(slot, &prepared.params, &mapped, &prepared.items, workers)?;
+            let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                decode_items(slot, &prepared.params, &mapped, &prepared.items, workers)
+            })?;
             postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             Ok::<Vec<pb::ItemResult>, CErr>(decoded)
         })?
@@ -3067,16 +3225,18 @@ fn run_inference(
         let per = per_item_elems.unwrap();
         with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
-            preprocess_batch(
-                &prepared.items,
-                buf,
-                per,
-                target_w,
-                target_h,
-                dst_color,
-                task,
-                request_id,
-            )?;
+            stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                preprocess_batch(
+                    &prepared.items,
+                    buf,
+                    per,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    request_id,
+                )
+            })?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let mut results = Vec::with_capacity(n_items);
             let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
@@ -3084,7 +3244,7 @@ fn run_inference(
             for i in 0..n_items {
                 let tensor = &buf[i * per..(i + 1) * per];
                 let t0 = Instant::now();
-                let outs = match run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize]) {
+                let outs = match run_session(guard, slot, request_id, tensor, &[1, 3, target_h as usize, target_w as usize]) {
                     Ok(outs) => outs,
                     Err(e) => {
                         err = Some(e);
@@ -3095,14 +3255,18 @@ fn run_inference(
                 pending.push((i, outs));
                 if pending.len() == workers {
                     let t0 = Instant::now();
-                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                    stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    })?;
                     postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     pending.clear();
                 }
             }
             if !pending.is_empty() {
                 let t0 = Instant::now();
-                decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                })?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
             if let Some(e) = err {
@@ -3143,7 +3307,7 @@ fn run_inference(
                     break;
                 }
                 let t0 = Instant::now();
-                let outs = match run_session(guard.backend(), scratch, &[1, 3, target_h as usize, target_w as usize]) {
+                let outs = match run_session(guard, slot, request_id, scratch, &[1, 3, target_h as usize, target_w as usize]) {
                     Ok(outs) => outs,
                     Err(e) => {
                         err = Some(e);
@@ -3154,14 +3318,18 @@ fn run_inference(
                 pending.push((i, outs));
                 if pending.len() == workers {
                     let t0 = Instant::now();
-                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                    stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    })?;
                     postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     pending.clear();
                 }
             }
             if !pending.is_empty() {
                 let t0 = Instant::now();
-                decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                })?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
             if let Some(e) = err {
@@ -3454,17 +3622,26 @@ fn decode_window_into(
 }
 
 fn run_session(
-    session: &Mutex<Backend>,
+    guard: &ReplicaGuard,
+    slot: &ModelSlot,
+    request_id: &str,
     input: &[f32],
     shape: &[usize],
 ) -> CResult<RawSessionOutputs> {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut guard = lock(session);
-        guard.run(input, shape)
+        let mut backend = lock(guard.backend());
+        backend.run(input, shape)
     }));
     match res {
         Ok(r) => r,
-        Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
+        Err(payload) => {
+            // The session state is unknown after a panic: mark the replica so the guard drops
+            // and discards it instead of reusing it for later requests.
+            guard.replica().mark_unhealthy();
+            log_panic(&slot.model_id, request_id, stage_name(STAGE_INFER), panic_payload_message(payload.as_ref()));
+            STAGE_PANIC_LOGGED.with(|f| f.set(true));
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+        }
     }
 }
 
