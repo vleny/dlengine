@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_ITEMS: usize = 64;
@@ -84,6 +84,26 @@ pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Lock a std RwLock for reading, recovering the guard if an earlier writer panicked.
+pub fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Lock a std RwLock for writing, recovering the guard if an earlier writer panicked.
+pub fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn process_start() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Monotonic seconds since process start used for LRU ordering.
+fn lru_now() -> u64 {
+    process_start().elapsed().as_secs()
+}
+
 /// Atomically reserve `add` from `counter` while keeping the total at or below `max`.
 pub fn reserve_budget(counter: &AtomicUsize, add: usize, max: usize) -> bool {
     let mut cur = counter.load(Ordering::SeqCst);
@@ -146,7 +166,6 @@ pub struct SlotInner {
     pub vram_bytes: u64,
     /// Device the replicas run on (`None` when idle or on CPU).
     pub device: Option<crate::runtime::BackendDevice>,
-    pub last_used: Instant,
     /// Number of replica expansions currently in progress.
     pub replicas_loading: usize,
     /// Last transient load failure; cleared when a load starts again.
@@ -251,11 +270,22 @@ pub struct ModelSlot {
     /// waiting for automatic readiness and accepted `Submit` requests). Only mutated while the
     /// engine registry lock is held for acquisition, or by lease drops.
     pub in_flight: AtomicUsize,
+    /// Last use time in monotonic seconds since process start (LRU ordering). Updated with
+    /// relaxed atomics and at most once per second, so the hot path does not write under a lock.
+    pub last_used: AtomicU64,
 }
 
 impl ModelSlot {
     pub fn state(&self) -> ModelState {
         lock(&self.inner).state.clone()
+    }
+
+    /// Record a use of this slot; a relaxed read/write that only stores when the second changed.
+    pub fn touch_last_used(&self) {
+        let now = lru_now();
+        if self.last_used.load(Ordering::Relaxed) < now {
+            self.last_used.store(now, Ordering::Relaxed);
+        }
     }
 }
 
@@ -347,7 +377,7 @@ impl ResidencyPolicy {
 }
 
 pub struct Engine {
-    pub models: Mutex<BTreeMap<String, Arc<ModelSlot>>>,
+    pub models: RwLock<BTreeMap<String, Arc<ModelSlot>>>,
     pub collections: Mutex<BTreeMap<String, Arc<CollectionSlot>>>,
     pub shm: Mutex<ShmRegistry>,
     pub store_dir: PathBuf,
@@ -607,7 +637,7 @@ impl Engine {
             _ => None,
         };
         let engine = Arc::new(Engine {
-            models: Mutex::new(BTreeMap::new()),
+            models: RwLock::new(BTreeMap::new()),
             collections: Mutex::new(BTreeMap::new()),
             shm: Mutex::new(ShmRegistry::new()),
             store_dir,
@@ -676,7 +706,6 @@ impl Engine {
                         replicas: Vec::new(),
                         vram_bytes: 0,
                         device: None,
-                        last_used: Instant::now(),
                         replicas_loading: 0,
                         load_error: None,
                         replica_failures: 0,
@@ -688,6 +717,7 @@ impl Engine {
                     }),
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
+                    last_used: AtomicU64::new(lru_now()),
                 })
             };
 
@@ -706,7 +736,7 @@ impl Engine {
                     crate::onnx_check::parse_onnx_file_with_sha256(&onnx_path, m).ok().and_then(|p| p.graph.ok())
                 });
                 let slot = build_error(reason, message, m, g);
-                lock(&self.models).insert(model_id, slot);
+                write_lock(&self.models).insert(model_id, slot);
                 continue;
             }
             // Validate manifest snapshot (private copy: semantics were validated at registration).
@@ -714,7 +744,7 @@ impl Engine {
                 Ok(m) => m,
                 Err(e) => {
                     let slot = build_error(pb::ModelFailureReason::Package, format!("persisted manifest invalid: {}", e.message), None, None);
-                    lock(&self.models).insert(model_id, slot);
+                    write_lock(&self.models).insert(model_id, slot);
                     continue;
                 }
             };
@@ -726,14 +756,14 @@ impl Engine {
                     Ok(digest) => {
                         if digest != sha || manifest.model_sha256 != sha {
                             let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
-                            lock(&self.models).insert(model_id, slot);
+                            write_lock(&self.models).insert(model_id, slot);
                             continue;
                         }
                         g
                     }
                     Err(_) => {
                         let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
-                        lock(&self.models).insert(model_id, slot);
+                        write_lock(&self.models).insert(model_id, slot);
                         continue;
                     }
                 }
@@ -742,21 +772,21 @@ impl Engine {
                     Ok(parsed) => {
                         if parsed.sha256 != sha || manifest.model_sha256 != sha {
                             let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
-                            lock(&self.models).insert(model_id, slot);
+                            write_lock(&self.models).insert(model_id, slot);
                             continue;
                         }
                         match parsed.graph {
                             Ok(g) => g,
                             Err(e) => {
                                 let slot = build_error(pb::ModelFailureReason::Package, e.message, Some(manifest), None);
-                                lock(&self.models).insert(model_id, slot);
+                                write_lock(&self.models).insert(model_id, slot);
                                 continue;
                             }
                         }
                     }
                     Err(_) => {
                         let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
-                        lock(&self.models).insert(model_id, slot);
+                        write_lock(&self.models).insert(model_id, slot);
                         continue;
                     }
                 }
@@ -775,7 +805,6 @@ impl Engine {
                     replicas: Vec::new(),
                     vram_bytes: 0,
                     device: None,
-                    last_used: Instant::now(),
                     replicas_loading: 0,
                     load_error: None,
                     replica_failures: 0,
@@ -787,8 +816,9 @@ impl Engine {
                 }),
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
+                last_used: AtomicU64::new(lru_now()),
             });
-            lock(&self.models).insert(model_id, slot);
+            write_lock(&self.models).insert(model_id, slot);
         }
     }
 
@@ -798,7 +828,7 @@ impl Engine {
         // Hold the registry lock across the check and the write so a concurrent `UnloadModel`
         // cannot remove the slot and its metadata while an error state is being written (which
         // would resurrect the unloaded model on the next restart).
-        let models = lock(&engine.models);
+        let models = read_lock(&engine.models);
         match models.get(&slot.model_id) {
             Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
             _ => return,
@@ -841,7 +871,7 @@ impl Engine {
         }
         self.shutdown.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
-        let slots: Vec<Arc<ModelSlot>> = lock(&self.models).values().cloned().collect();
+        let slots: Vec<Arc<ModelSlot>> = read_lock(&self.models).values().cloned().collect();
         for slot in slots {
             slot.cv.notify_all();
         }
@@ -911,7 +941,7 @@ impl Engine {
             // removed and marked `unloaded` under `slot.inner` before `models` is released.
             // A request either holds a lease (in-flight, keeps executing on the snapshot) or
             // observes MODEL_NOT_LOADED.
-            let mut models = lock(&self.models);
+            let mut models = write_lock(&self.models);
             let removed = models.remove(model_id);
             if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
@@ -974,7 +1004,7 @@ impl Engine {
         }
         // Terminal error check precedes package content validation.
         {
-            let models = lock(&self.models);
+            let models = read_lock(&self.models);
             if let Some(slot) = models.get(model_id) {
                 if let ModelState::Error { .. } = slot.state() {
                     return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` is in terminal MODEL_STATE_ERROR")));
@@ -1006,7 +1036,7 @@ impl Engine {
         // for the same model_id cannot interleave their persistence writes.
         let _reg = lock(&self.registry_lock);
         {
-            let models = lock(&self.models);
+            let models = read_lock(&self.models);
             if let Some(existing) = models.get(model_id) {
                 if let ModelState::Error { .. } = existing.state() {
                     return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` is in terminal MODEL_STATE_ERROR")));
@@ -1092,7 +1122,6 @@ impl Engine {
                 replicas: Vec::new(),
                 vram_bytes: 0,
                 device: None,
-                last_used: Instant::now(),
                 replicas_loading: 0,
                 load_error: None,
                 replica_failures: 0,
@@ -1104,10 +1133,11 @@ impl Engine {
             }),
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
+            last_used: AtomicU64::new(lru_now()),
         });
         let resp = make_model_response(&slot);
         {
-            let mut models = lock(&self.models);
+            let mut models = write_lock(&self.models);
             if let Some(existing) = models.get(model_id) {
                 if existing.sha256 != sha || !json_values_equal(&existing.key_semantics, &key_sem) {
                     return Err(CErr::new(Code::ModelIdConflict, "model_id conflict"));
@@ -1273,7 +1303,7 @@ impl Engine {
     /// against. Returns `MODEL_FAILED` for a terminal error state and `MODEL_NOT_LOADED` when the
     /// model is not registered. The lease must be released at terminal response.
     pub fn lease_model(self: &Arc<Self>, model_id: &str) -> CResult<SlotLease> {
-        let models = lock(&self.models);
+        let models = read_lock(&self.models);
         let Some(slot) = models.get(model_id).cloned() else {
             return Err(CErr::new(Code::ModelNotLoaded, format!("model `{model_id}` is not loaded")));
         };
@@ -1328,7 +1358,8 @@ impl Engine {
                 match &inner.state {
                     ModelState::Ready => {
                         if !inner.replicas.is_empty() {
-                            inner.last_used = Instant::now();
+                            drop(inner);
+                            slot.touch_last_used();
                             return Ok(());
                         }
                         // READY with no resident replica is a transient window while eviction or
@@ -1516,7 +1547,7 @@ impl Engine {
         if self.policy.replica_idle_ttl.is_none() {
             return;
         }
-        let slots: Vec<Arc<ModelSlot>> = lock(&self.models).values().cloned().collect();
+        let slots: Vec<Arc<ModelSlot>> = read_lock(&self.models).values().cloned().collect();
         for slot in slots {
             self.reclaim_idle_replicas(&slot);
         }
@@ -1728,7 +1759,7 @@ impl Engine {
                 inner.vram_bytes = vram;
                 inner.device = Some(device.clone());
                 inner.state = ModelState::Ready;
-                inner.last_used = Instant::now();
+                slot.touch_last_used();
                 inner.load_error = None;
                 inner.replica_failures = 0;
                 inner.replica_retry_at = None;
@@ -1954,7 +1985,7 @@ impl Engine {
         let limit = self.policy.max_resident_models;
         loop {
             let resident = {
-                let models = lock(&self.models);
+                let models = read_lock(&self.models);
                 let mut resident = 0usize;
                 for s in models.values() {
                     let inner = lock(&s.inner);
@@ -1981,7 +2012,7 @@ impl Engine {
     fn evict_for_vram(&self, devices: &[usize], need: u64) -> bool {
         let mut freed_any = false;
         loop {
-            let mut best: Option<(usize, Instant, Arc<ModelSlot>)> = None;
+            let mut best: Option<(usize, u64, Arc<ModelSlot>)> = None;
             for ordinal in devices {
                 let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
                 let info = crate::runtime::cuda_device_info(*ordinal);
@@ -1989,7 +2020,7 @@ impl Engine {
                 if budget.saturating_sub(committed) >= need {
                     return true;
                 }
-                let models = lock(&self.models);
+                let models = read_lock(&self.models);
                 for s in models.values() {
                     let inner = lock(&s.inner);
                     if !inner.state.is_ready() || inner.unloaded {
@@ -2001,8 +2032,9 @@ impl Engine {
                     if !Self::slot_evictable(s, &inner) {
                         continue;
                     }
-                    if best.as_ref().is_none_or(|(_, t, _)| inner.last_used < *t) {
-                        best = Some((*ordinal, inner.last_used, s.clone()));
+                    let last_used = s.last_used.load(Ordering::Relaxed);
+                    if best.as_ref().is_none_or(|(_, t, _)| last_used < *t) {
+                        best = Some((*ordinal, last_used, s.clone()));
                     }
                 }
             }
@@ -2017,19 +2049,20 @@ impl Engine {
 
     /// Evict the LRU idle model other than `current`.
     fn evict_one(&self, current: &Arc<ModelSlot>) -> bool {
-        let mut best: Option<(Instant, Arc<ModelSlot>)> = None;
+        let mut best: Option<(u64, Arc<ModelSlot>)> = None;
         {
-            let models = lock(&self.models);
+            let models = read_lock(&self.models);
             for s in models.values() {
                 if Arc::ptr_eq(s, current) {
                     continue;
                 }
                 let inner = lock(&s.inner);
+                let last_used = s.last_used.load(Ordering::Relaxed);
                 if inner.state.is_ready()
                     && Self::slot_evictable(s, &inner)
-                    && best.as_ref().is_none_or(|(t, _)| inner.last_used < *t)
+                    && best.as_ref().is_none_or(|(t, _)| last_used < *t)
                 {
-                    best = Some((inner.last_used, s.clone()));
+                    best = Some((last_used, s.clone()));
                 }
             }
         }
@@ -2095,7 +2128,7 @@ impl Engine {
     // ---------------- GetSystemInfo ----------------
 
     pub fn system_info(&self) -> pb::GetSystemInfoResponse {
-        let models = lock(&self.models);
+        let models = read_lock(&self.models);
         let mut statuses = Vec::new();
         let mut vram_used = 0u64;
         for slot in models.values() {
@@ -2292,7 +2325,7 @@ pub fn validate_request_level(
         return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
     }
     let slot = {
-        let models = lock(&engine.models);
+        let models = read_lock(&engine.models);
         models.get(&req.model_id).cloned()
     };
     let slot = match slot {

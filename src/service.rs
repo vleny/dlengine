@@ -227,7 +227,7 @@ enum StreamSource {
 }
 
 fn terminal_model_error(engine: &Engine, model_id: &str) -> Option<CErr> {
-    let models = engine::lock(&engine.models);
+    let models = engine::read_lock(&engine.models);
     let slot = models.get(model_id)?;
     match slot.state() {
         engine::ModelState::Error { .. } => Some(CErr::new(
