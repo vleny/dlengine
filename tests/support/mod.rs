@@ -179,7 +179,7 @@ impl TestServer {
     }
 
     pub fn in_flight(&self, model_id: &str) -> usize {
-        let models = self.engine.models.lock().unwrap();
+        let models = self.engine.models.read().unwrap();
         models
             .get(model_id)
             .map(|m| m.in_flight.load(Ordering::SeqCst))

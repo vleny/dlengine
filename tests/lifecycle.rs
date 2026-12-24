@@ -9,9 +9,9 @@ use dlengine::manifest::{ColorFormat, InputSpec, Manifest, ProfileData, Task};
 use dlengine::onnx_check::GraphInfo;
 use dlengine::{pb, service};
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn dummy_slot() -> Arc<ModelSlot> {
     dummy_slot_color(ColorFormat::Rgb)
@@ -60,7 +60,6 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
             replicas: Vec::new(),
             vram_bytes: 0,
             device: None,
-            last_used: Instant::now(),
             replicas_loading: 0,
             load_error: None,
             replica_failures: 0,
@@ -72,6 +71,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         }),
         cv: Condvar::new(),
         in_flight: AtomicUsize::new(0),
+        last_used: AtomicU64::new(0),
     })
 }
 
@@ -192,7 +192,7 @@ fn prepare_bound_item_order_stride_color_and_totals() {
 fn bind_model_snapshot_and_unload_semantics() {
     let (_dir, engine) = tmp_engine();
     let slot = dummy_slot();
-    engine.models.lock().unwrap().insert("m".to_string(), slot.clone());
+    engine.models.write().unwrap().insert("m".to_string(), slot.clone());
 
     let lease = match engine::bind_model(&engine, "m") {
         ModelBinding::Lease(l) => l,
