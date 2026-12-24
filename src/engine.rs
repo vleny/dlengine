@@ -3191,15 +3191,30 @@ fn run_inference(
     Ok(result)
 }
 
+/// Cached worker configuration resolved once per process: `VLENY_PREPROCESS_THREADS`
+/// (parsed, non-zero) and the available CPU parallelism.
+struct WorkerConfig {
+    configured: Option<usize>,
+    parallelism: usize,
+}
+
+fn worker_config() -> &'static WorkerConfig {
+    static CONFIG: std::sync::OnceLock<WorkerConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| WorkerConfig {
+        configured: std::env::var("VLENY_PREPROCESS_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0),
+        parallelism: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    })
+}
+
 /// Worker count for request-local preprocessing (`VLENY_PREPROCESS_THREADS`, default
-/// `min(available_parallelism, 4)`), clamped to `[1, n_items]`.
+/// `min(available_parallelism, 4)`), clamped to `[1, n_items]`. The configuration is
+/// resolved once and cached for the lifetime of the process.
 fn preprocess_workers(n_items: usize) -> usize {
-    let configured = std::env::var("VLENY_PREPROCESS_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|v| *v > 0);
-    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    preprocess_worker_count(n_items, configured, parallelism)
+    let cfg = worker_config();
+    preprocess_worker_count(n_items, cfg.configured, cfg.parallelism)
 }
 
 fn preprocess_worker_count(n_items: usize, configured: Option<usize>, parallelism: usize) -> usize {
