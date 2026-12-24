@@ -1196,9 +1196,193 @@ pub struct Prepared {
     pub geom: LetterboxGeom,
 }
 
+/// 256-entry lookup table for `v as f32 / 255.0`; bit-identical to the division.
+fn norm_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0f32; 256];
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = i as f32 / 255.0;
+        }
+        lut
+    })
+}
+
+/// OpenCV resize of `src` directly into the NCHW f32 planes at row-major offset `dst_off`,
+/// normalizing each u8 sample through `norm_lut()`. Produces the same values as resizing to a
+/// u8 canvas and then dividing every channel by 255.0.
+fn resize_opencv_into_planes(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    planes: &mut [f32],
+    dst_row_stride: usize,
+    dst_off: usize,
+) {
+    let lut = norm_lut();
+    let ch = src.color.channels();
+    debug_assert_eq!(ch, 3);
+    let hw = planes.len() / 3;
+    let (r_plane, rest) = planes.split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
+    if dst_w == src.width && dst_h == src.height {
+        for j in 0..dst_h as usize {
+            let d = dst_off + j * dst_row_stride;
+            let s = j * src.width as usize * ch;
+            for i in 0..dst_w as usize {
+                let si = s + i * ch;
+                let di = d + i;
+                r_plane[di] = lut[src.pix[si] as usize];
+                g_plane[di] = lut[src.pix[si + 1] as usize];
+                b_plane[di] = lut[src.pix[si + 2] as usize];
+            }
+        }
+        return;
+    }
+    let xs = opencv_samples(src.width as usize, dst_w as usize, ch);
+    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch);
+    for (j, yj) in ys.iter().enumerate() {
+        let row = dst_off + j * dst_row_stride;
+        for (i, s) in xs.iter().enumerate() {
+            let d = row + i;
+            let mut out = [0f32; 3];
+            for (c, o) in out.iter_mut().enumerate() {
+                let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
+                let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
+                let p01 = src.pix[yj.i1 + s.i0 + c] as f64;
+                let p11 = src.pix[yj.i1 + s.i1 + c] as f64;
+                let top = p00 * s.omf + p10 * s.f;
+                let bot = p01 * s.omf + p11 * s.f;
+                let v = top * yj.omf + bot * yj.f;
+                *o = lut[clamp_u8(v) as usize];
+            }
+            r_plane[d] = out[0];
+            g_plane[d] = out[1];
+            b_plane[d] = out[2];
+        }
+    }
+}
+
+/// Letterbox directly into the NCHW f32 planes: resized content centered, fill 114 on the
+/// padding border only. Same pixels as [`letterbox`] followed by `/255.0`.
+fn letterbox_to_planes(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    planes: &mut [f32],
+) -> LetterboxGeom {
+    let geom = letterbox_geom(src.width, src.height, target_w, target_h);
+    let tw = target_w as usize;
+    let th = target_h as usize;
+    let hw = tw * th;
+    let (r_plane, rest) = planes.split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
+    let top = geom.top as usize;
+    let left = geom.left as usize;
+    let cw = geom.content_w as usize;
+    let chh = geom.content_h as usize;
+    let fill = norm_lut()[114];
+    // Fill only the padding border; the content region is written directly by the resize.
+    let top_end = top * tw;
+    r_plane[..top_end].fill(fill);
+    g_plane[..top_end].fill(fill);
+    b_plane[..top_end].fill(fill);
+    let bottom_start = (top + chh) * tw;
+    r_plane[bottom_start..th * tw].fill(fill);
+    g_plane[bottom_start..th * tw].fill(fill);
+    b_plane[bottom_start..th * tw].fill(fill);
+    let right_start = left + cw;
+    for y in top..top + chh {
+        let row = y * tw;
+        r_plane[row..row + left].fill(fill);
+        g_plane[row..row + left].fill(fill);
+        b_plane[row..row + left].fill(fill);
+        r_plane[row + right_start..row + tw].fill(fill);
+        g_plane[row + right_start..row + tw].fill(fill);
+        b_plane[row + right_start..row + tw].fill(fill);
+    }
+    resize_opencv_into_planes(
+        src,
+        geom.content_w,
+        geom.content_h,
+        planes,
+        tw,
+        top * tw + left,
+    );
+    geom
+}
+
+/// Classification Resize + CenterCrop directly into the NCHW f32 planes (u8 canvas avoided).
+fn resize_center_crop_to_planes(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    planes: &mut [f32],
+) -> LetterboxGeom {
+    let lut = norm_lut();
+    let tw = target_w as usize;
+    let th = target_h as usize;
+    let ch = src.color.channels();
+    debug_assert_eq!(ch, 3);
+    let hw = tw * th;
+    let (r_plane, rest) = planes.split_at_mut(hw);
+    let (g_plane, b_plane) = rest.split_at_mut(hw);
+    if target_w != target_h {
+        let resized = resize_pil(src, target_w, target_h);
+        for y in 0..th {
+            let row = y * tw;
+            for x in 0..tw {
+                let si = (row + x) * ch;
+                let di = row + x;
+                r_plane[di] = lut[resized.pix[si] as usize];
+                g_plane[di] = lut[resized.pix[si + 1] as usize];
+                b_plane[di] = lut[resized.pix[si + 2] as usize];
+            }
+        }
+        return LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 };
+    }
+    let s = target_w;
+    let (mut rw, mut rh);
+    if src.width <= src.height {
+        rw = s;
+        rh = ((s as u64 * src.height as u64) / src.width as u64) as u32;
+    } else {
+        rh = s;
+        rw = ((s as u64 * src.width as u64) / src.height as u64) as u32;
+    }
+    rw = rw.max(s);
+    rh = rh.max(s);
+    let resized = resize_pil(src, rw, rh);
+    let left = round_half_even((rw - s) as f64 / 2.0) as u32;
+    let top = round_half_even((rh - s) as f64 / 2.0) as u32;
+    // Out-of-range crop pixels stay 0 (as in the zero-initialized u8 canvas).
+    r_plane.fill(0.0);
+    g_plane.fill(0.0);
+    b_plane.fill(0.0);
+    for y in 0..target_h {
+        let sy = top + y;
+        if sy >= resized.height {
+            continue;
+        }
+        for x in 0..target_w {
+            let sx = left + x;
+            if sx >= resized.width {
+                continue;
+            }
+            let di = (y * target_w + x) as usize;
+            let si = ((sy * resized.width + sx) as usize) * ch;
+            r_plane[di] = lut[resized.pix[si] as usize];
+            g_plane[di] = lut[resized.pix[si + 1] as usize];
+            b_plane[di] = lut[resized.pix[si + 2] as usize];
+        }
+    }
+    LetterboxGeom { content_w: target_w, content_h: target_h, left, top }
+}
+
 /// Full profile preprocessing into a caller-provided NCHW f32 buffer (1,3,H,W), which must
 /// have exactly `3 * target_w * target_h` elements. Every element is overwritten, so the
-/// buffer needs no prior initialization.
+/// buffer needs no prior initialization. Normalization and canvas writing are fused, avoiding
+/// an intermediate u8 canvas and a separate division pass.
 pub fn preprocess_for_profile_into(
     src: ImageRef<'_>,
     target_w: u32,
@@ -1210,16 +1394,16 @@ pub fn preprocess_for_profile_into(
 ) -> CResult<Prepared> {
     let orig_w = src.width;
     let orig_h = src.height;
-    let canvas = preprocess_canvas(src, target_w, target_h, dst_color, task).map_err(|e| match e {
-        PreprocessError::ColorReduction => CErr::input_item(
-            log_path.map(|x| x.1 as u32).unwrap_or(0),
-            "color reduction not allowed",
-        ),
-        PreprocessError::CanvasTooLarge => {
-            CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB")
-        }
+    let (converted, changed) = convert_color(src, dst_color).map_err(|_| {
+        CErr::input_item(log_path.map(|x| x.1 as u32).unwrap_or(0), "color reduction not allowed")
     })?;
-    if canvas.converted {
+    let canvas_bytes = (target_w as u64)
+        .checked_mul(target_h as u64)
+        .and_then(|v| v.checked_mul(12));
+    if canvas_bytes.is_none_or(|b| b > 512 * 1024 * 1024) {
+        return Err(CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"));
+    }
+    if changed {
         if let Some((rid, idx)) = log_path {
             eprintln!(
                 "dlengine: color fallback {} -> {} request_id={:?} item_index={}",
@@ -1230,8 +1414,7 @@ pub fn preprocess_for_profile_into(
             );
         }
     }
-    // Convert to NCHW f32 normalized /255. Canvas is always 3-channel at this point.
-    let canvas_img = canvas.image;
+    let converted_ref = ImageRef::new(src.width, src.height, dst_color, &converted);
     let hw = target_h as usize * target_w as usize;
     if tensor.len() != 3 * hw {
         return Err(CErr::new(
@@ -1239,23 +1422,17 @@ pub fn preprocess_for_profile_into(
             "profile input tensor buffer size mismatch",
         ));
     }
-    let (r_plane, rest) = tensor.split_at_mut(hw);
-    let (g_plane, b_plane) = rest.split_at_mut(hw);
-    debug_assert_eq!(canvas_img.pix.len(), hw * 3);
-    for i in 0..hw {
-        let r = canvas_img.pix[i * 3];
-        let g = canvas_img.pix[i * 3 + 1];
-        let b = canvas_img.pix[i * 3 + 2];
-        r_plane[i] = r as f32 / 255.0;
-        g_plane[i] = g as f32 / 255.0;
-        b_plane[i] = b as f32 / 255.0;
-    }
+    let geom = if task == Task::Classification {
+        resize_center_crop_to_planes(converted_ref, target_w, target_h, tensor)
+    } else {
+        letterbox_to_planes(converted_ref, target_w, target_h, tensor)
+    };
     Ok(Prepared {
         h: target_h as usize,
         w: target_w as usize,
         orig_w,
         orig_h,
-        geom: canvas.geom,
+        geom,
     })
 }
 
