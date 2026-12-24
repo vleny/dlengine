@@ -82,18 +82,34 @@ fn read_limited(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
 
 /// Validate inputs and produce the package bytes without touching the filesystem for output.
 pub fn pack_bytes(onnx: &[u8], manifest_json: &[u8]) -> Result<Vec<u8>, String> {
+    let actual = sha256_hex(onnx);
+    pack_bytes_with_sha(onnx, manifest_json, &actual)
+}
+
+/// Like [`pack_bytes`] but reuses the caller-computed `model.onnx` SHA-256 instead of hashing the
+/// model again.
+pub fn pack_bytes_with_sha(
+    onnx: &[u8],
+    manifest_json: &[u8],
+    actual_sha256: &str,
+) -> Result<Vec<u8>, String> {
     let manifest: Value = serde_json::from_slice(manifest_json)
         .map_err(|e| format!("manifest is not valid JSON: {e}"))?;
     if !manifest.is_object() {
         return Err("manifest must be a JSON object".to_string());
     }
-    let actual = sha256_hex(onnx);
-    validate_manifest_sha256(&manifest, &actual)?;
+    validate_manifest_sha256(&manifest, actual_sha256)?;
     let bytes = build_package(onnx, manifest_json)?;
     // Re-validate the produced archive with the same checks as LoadModel so a successful pack
-    // is guaranteed loadable.
-    vlenym::load_package(bytes.clone())
-        .map_err(|e| format!("generated package failed validation: {}: {}", e.code.proto().as_str_name(), e.message))?;
+    // is guaranteed loadable. The SHA-256 was computed from the same `onnx` bytes just packed,
+    // so validation reuses it and borrows the archive buffer without cloning.
+    vlenym::validate_package_with_sha(&bytes, actual_sha256).map_err(|e| {
+        format!(
+            "generated package failed validation: {}: {}",
+            e.code.proto().as_str_name(),
+            e.message
+        )
+    })?;
     Ok(bytes)
 }
 
@@ -132,7 +148,7 @@ fn run_inner(args: &PackArgs) -> Result<(Vec<u8>, String), String> {
     let onnx = read_limited(&args.onnx, vlenym::MAX_ONNX_BYTES, "ONNX model")?;
     let manifest = read_limited(&args.manifest, vlenym::MAX_MANIFEST_BYTES, "manifest")?;
     let sha = sha256_hex(&onnx);
-    let bytes = pack_bytes(&onnx, &manifest)?;
+    let bytes = pack_bytes_with_sha(&onnx, &manifest, &sha)?;
     if bytes.len() as u64 > engine::MAX_PACKAGE_BYTES {
         return Err("generated package exceeds the 4 GiB package limit".to_string());
     }
