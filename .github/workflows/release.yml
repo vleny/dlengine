@@ -69,16 +69,6 @@ jobs:
             exit 1
           fi
 
-      # 先建草稿，保持发布标题和自动生成的说明一贯；just release 再把包传进去。
-      - name: Create draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-              --title "dlengine ${GITHUB_REF_NAME#v}" --generate-notes
-
       - name: Package and upload
         shell: bash
         env:

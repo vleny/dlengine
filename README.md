@@ -8,6 +8,14 @@ Vleny 推理引擎，Rust crate `dlengine` 0.1.0。以独立进程运行，通�
 - 服务契约与字段语义：[`specs/inference-protocol.md`](https://github.com/vleny/dl-specifications/blob/main/specs/inference-protocol.md) 是该协议的唯一定义
 - 模型包与 Profile：[`specs/model-package.md`](https://github.com/vleny/dl-specifications/blob/main/specs/model-package.md)、`profiles/`
 
+## 版本
+
+软件版本独立编号，不与协议或 Profile 版本对应；每次发版登记所支持的协议与 Profile 版本。
+
+| 版本 | 支持的协议版本 | 支持的 Profile 版本 |
+|---|---|---|
+| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容） |
+
 ## 快速开始
 
 ```bash
@@ -36,8 +44,8 @@ just build
 
 ### 支持的 Profile
 
-- `yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`。
-- `profile_version` 主版本必须为 1，否则返回 `UNKNOWN_PROFILE`。
+- 支持 Profile 版本 `v1.0`：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`。
+- `profile_version` 主版本必须为 1（次版本兼容，不因 minor 差异拒载），否则返回 `UNKNOWN_PROFILE`。
 
 ### ONNX 图约束
 
