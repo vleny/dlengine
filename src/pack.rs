@@ -68,14 +68,29 @@ fn read_limited(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
     if meta.len() > max {
         return Err(format!("{what} `{}` exceeds the {max} byte limit", path.display()));
     }
-    let f = std::fs::File::open(path)
+    let mut f = std::fs::File::open(path)
         .map_err(|e| format!("cannot read {what} `{}`: {e}", path.display()))?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.take(max + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read {what} `{}`: {e}", path.display()))?;
-    if buf.len() as u64 > max {
-        return Err(format!("{what} `{}` exceeds the {max} byte limit", path.display()));
+    let declared = usize::try_from(meta.len()).map_err(|_| {
+        format!("out of memory reading {what} `{}`", path.display())
+    })?;
+    let mut buf: Vec<u8> = crate::alloc::with_capacity(declared).map_err(|_| {
+        format!("out of memory reading {what} `{}`", path.display())
+    })?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut chunk)
+            .map_err(|e| format!("cannot read {what} `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() as u64).saturating_add(n as u64) > max {
+            return Err(format!("{what} `{}` exceeds the {max} byte limit", path.display()));
+        }
+        buf.try_reserve(n).map_err(|_| {
+            format!("out of memory reading {what} `{}`", path.display())
+        })?;
+        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
 }

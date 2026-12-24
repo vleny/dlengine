@@ -1,0 +1,146 @@
+//! Fallible large-allocation helpers and process-wide memory budgets for inference tensors and
+//! image decode buffers. Allocation sizes driven by external input fail with an error instead of
+//! aborting the process.
+
+use crate::err::{CErr, Code, CResult};
+use std::collections::TryReserveError;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Allocate a zero-filled vector of `len` elements, returning the reservation error instead of
+/// aborting when the allocation fails.
+pub fn zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)?;
+    v.resize(len, T::default());
+    Ok(v)
+}
+
+/// Allocate an empty vector with capacity for `len` elements without aborting on failure.
+pub fn with_capacity<T>(len: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)?;
+    Ok(v)
+}
+
+/// Grow `v` by `additional` elements without aborting on failure.
+pub fn reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), TryReserveError> {
+    v.try_reserve(additional)
+}
+
+/// Grow `v` by exactly `additional` elements without aborting on failure.
+pub fn reserve_exact<T>(v: &mut Vec<T>, additional: usize) -> Result<(), TryReserveError> {
+    v.try_reserve_exact(additional)
+}
+
+/// A counting byte semaphore. A limit of `0` means unlimited (permits carry no reservation).
+#[derive(Debug)]
+pub struct ByteBudget {
+    max: usize,
+    used: Mutex<usize>,
+    cv: Condvar,
+}
+
+/// Held byte reservation; releasing it wakes waiters.
+#[derive(Debug)]
+pub struct BudgetPermit {
+    budget: &'static ByteBudget,
+    bytes: usize,
+}
+
+impl Drop for BudgetPermit {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut used = lock(&self.budget.used);
+        *used = used.saturating_sub(self.bytes);
+        drop(used);
+        self.budget.cv.notify_all();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned mutex `{}`", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
+}
+
+impl ByteBudget {
+    pub fn new(max: usize) -> Self {
+        Self { max, used: Mutex::new(0), cv: Condvar::new() }
+    }
+
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// Reserve `bytes` immediately; `None` when the budget is currently exhausted.
+    pub fn try_acquire(&'static self, bytes: usize) -> Option<BudgetPermit> {
+        if self.max == 0 {
+            return Some(BudgetPermit { budget: self, bytes: 0 });
+        }
+        if bytes > self.max {
+            return None;
+        }
+        let mut used = lock(&self.used);
+        if used.saturating_add(bytes) > self.max {
+            return None;
+        }
+        *used += bytes;
+        Some(BudgetPermit { budget: self, bytes })
+    }
+
+    /// Reserve `bytes`, waiting while the budget is exhausted. `wait` returns how long to wait
+    /// before re-checking and fails when the caller must abort (cancelled, deadline, shutdown).
+    pub fn acquire_wait<F>(&'static self, bytes: usize, mut wait: F) -> CResult<BudgetPermit>
+    where
+        F: FnMut() -> CResult<Duration>,
+    {
+        if self.max == 0 {
+            return Ok(BudgetPermit { budget: self, bytes: 0 });
+        }
+        if bytes > self.max {
+            return Err(CErr::new(
+                Code::EngineUnavailable,
+                format!("memory request of {bytes} bytes exceeds the configured budget of {} bytes", self.max),
+            ));
+        }
+        let mut used = lock(&self.used);
+        loop {
+            if used.saturating_add(bytes) <= self.max {
+                *used += bytes;
+                return Ok(BudgetPermit { budget: self, bytes });
+            }
+            let dur = wait()?;
+            let (guard, _) = self
+                .cv
+                .wait_timeout(used, dur)
+                .unwrap_or_else(|p| p.into_inner());
+            used = guard;
+        }
+    }
+}
+
+/// Process-wide budget for concurrent inference input tensors (`VLENY_INFERENCE_BUDGET_BYTES`).
+pub fn inference_budget() -> &'static ByteBudget {
+    static BUDGET: OnceLock<ByteBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| ByteBudget::new(env_bytes("VLENY_INFERENCE_BUDGET_BYTES", 1024 * 1024 * 1024)))
+}
+
+/// Process-wide budget for concurrent image decode buffers (`VLENY_DECODE_BUDGET_BYTES`).
+pub fn decode_budget() -> &'static ByteBudget {
+    static BUDGET: OnceLock<ByteBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| ByteBudget::new(env_bytes("VLENY_DECODE_BUDGET_BYTES", 512 * 1024 * 1024)))
+}
+
+fn env_bytes(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}

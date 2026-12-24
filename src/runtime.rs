@@ -821,7 +821,8 @@ impl Backend {
         if (n as u64) * 4 > 512 * 1024 * 1024 {
             return Err("profile input tensor exceeds 512 MiB".to_string());
         }
-        let dummy = vec![0f32; n];
+        let dummy: Vec<f32> = crate::alloc::zeroed(n)
+            .map_err(|_| "out of memory allocating warmup tensor".to_string())?;
         self.run(&dummy, &[batch, 3, height, width]).map_err(|e| e.message)?;
         Ok(())
     }

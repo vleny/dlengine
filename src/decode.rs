@@ -123,10 +123,19 @@ fn iou_xyxy(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     }
 }
 
+fn oom() -> CErr {
+    CErr::new(crate::err::Code::EngineUnavailable, "out of memory decoding model output")
+}
+
 /// Greedy NMS over candidates sorted in final priority order (score desc, anchor asc).
+#[cfg(test)]
 fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> Vec<usize> {
+    try_nms(cands, iou_threshold, max_det, agnostic, is_obb).expect("nms allocation failed")
+}
+
+fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
     let n = cands.len();
-    let mut suppressed = vec![false; n];
+    let mut suppressed = crate::alloc::zeroed::<bool>(n).map_err(|_| oom())?;
     let mut keep = Vec::new();
     for i in 0..n {
         if suppressed[i] {
@@ -153,7 +162,7 @@ fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_ob
             }
         }
     }
-    keep
+    Ok(keep)
 }
 
 
@@ -192,8 +201,9 @@ fn decode_boxes(
     // Output is channel-major [C, A]: scan each class row sequentially to find the
     // per-anchor best score, then scan the four box rows sequentially to emit candidates.
     // The per-anchor class visit order is unchanged, so results are bit-identical.
-    let mut best_score = vec![f32::NEG_INFINITY; a];
-    let mut best_cls = vec![0u32; a];
+    let mut best_score: Vec<f32> = crate::alloc::with_capacity(a).map_err(|_| oom())?;
+    best_score.resize(a, f32::NEG_INFINITY);
+    let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
     for cl in 0..nc {
         let scores = row(4 + cl);
         for (anchor, &s) in scores.iter().enumerate() {
@@ -325,7 +335,7 @@ fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usi
     let (shape, data) = output(outs, "detections")?;
     let nc = ctx.pd.labels.len();
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, 0)?;
-    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false)?;
     let detections = keep
         .iter()
         .map(|&i| {
@@ -359,8 +369,9 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
     let row = |ch: usize| &data[base + ch * a..base + (ch + 1) * a];
     // Scan class rows sequentially to get each anchor's best score, matching the original
     // per-anchor class visit order.
-    let mut best_score = vec![f32::NEG_INFINITY; a];
-    let mut best_cls = vec![0u32; a];
+    let mut best_score: Vec<f32> = crate::alloc::with_capacity(a).map_err(|_| oom())?;
+    best_score.resize(a, f32::NEG_INFINITY);
+    let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
     for cl in 0..nc {
         let scores = row(8 + cl);
         for (anchor, &s) in scores.iter().enumerate() {
@@ -424,7 +435,7 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
         cands.push(Cand { score: best, class_id: best_cls, anchor, bbox, quad: Some(rq), quad_metrics: Some(quad_metrics(&rq)) });
     }
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
-    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true);
+    let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true)?;
     let detections = keep
         .iter()
         .map(|&i| {
@@ -451,7 +462,7 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
     let nk = ctx.pd.keypoint_names.len();
     let extra = 3 * nk;
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, extra)?;
-    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false)?;
     // read keypoint channels for kept anchors
     let c = 4 + nc + extra;
     let a = shape[2];
@@ -498,28 +509,26 @@ struct BilinearTable {
 
 impl BilinearTable {
     /// `crop = (left, top, cw, ch)` region of the source resampled into `dw x dh`.
-    fn new(sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> Self {
+    fn new(sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> CResult<Self> {
         let (left, top, cw, ch) = crop.unwrap_or((0, 0, sw, sh));
-        let xs = (0..dw)
-            .map(|i| {
-                let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
-                    .clamp(0.0, (cw as f64 - 1.0).max(0.0));
-                let x0 = u.floor() as usize;
-                let x1 = (x0 + 1).min(cw - 1);
-                let f = (u - x0 as f64) as f32;
-                (x0 + left, x1 + left, f, 1.0 - f)
-            })
-            .collect();
-        let ys = (0..dh)
-            .map(|j| {
-                let v = ((j as f64 + 0.5) * ch as f64 / dh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
-                let y0 = v.floor() as usize;
-                let y1 = (y0 + 1).min(ch - 1);
-                let fy = (v - y0 as f64) as f32;
-                (y0 + top, y1 + top, fy, 1.0 - fy)
-            })
-            .collect();
-        Self { xs, ys }
+        let mut xs = crate::alloc::with_capacity(dw).map_err(|_| oom())?;
+        for i in 0..dw {
+            let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
+                .clamp(0.0, (cw as f64 - 1.0).max(0.0));
+            let x0 = u.floor() as usize;
+            let x1 = (x0 + 1).min(cw - 1);
+            let f = (u - x0 as f64) as f32;
+            xs.push((x0 + left, x1 + left, f, 1.0 - f));
+        }
+        let mut ys = crate::alloc::with_capacity(dh).map_err(|_| oom())?;
+        for j in 0..dh {
+            let v = ((j as f64 + 0.5) * ch as f64 / dh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
+            let y0 = v.floor() as usize;
+            let y1 = (y0 + 1).min(ch - 1);
+            let fy = (v - y0 as f64) as f32;
+            ys.push((y0 + top, y1 + top, fy, 1.0 - fy));
+        }
+        Ok(Self { xs, ys })
     }
 
     /// Write output row `j` into `dst` (length >= xs.len()). Same arithmetic as the original
@@ -547,7 +556,7 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let nc = ctx.pd.labels.len();
     let nm = 32usize;
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, nm)?;
-    let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false);
+    let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false)?;
     if pshape.len() != 4 || pshape[1] != nm {
         return Err(CErr::package("outputs", "prototypes output shape mismatch"));
     }
@@ -572,14 +581,16 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let crop = Some((g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize));
 
     // Sampling tables depend only on geometry, not on the detection: compute once and reuse.
-    let to_canvas = BilinearTable::new(wm, hm, canvas_w, canvas_h, None);
-    let to_orig = BilinearTable::new(canvas_w, canvas_h, ow, oh, crop);
+    let to_canvas = BilinearTable::new(wm, hm, canvas_w, canvas_h, None)?;
+    let to_orig = BilinearTable::new(canvas_w, canvas_h, ow, oh, crop)?;
     // Reused per-detection buffers; only the proto logits and the bbox window mask are sized to
     // the detection rather than the full image.
-    let mut logits = vec![0f32; hm * wm];
-    let mut canvas_rows = vec![0f32; canvas_h * canvas_w];
-    let mut canvas_row_ready = vec![false; canvas_h];
-    let mut window = Vec::new();
+    let proto_cells = hm.checked_mul(wm).ok_or_else(oom)?;
+    let canvas_cells = canvas_h.checked_mul(canvas_w).ok_or_else(oom)?;
+    let mut logits: Vec<f32> = crate::alloc::zeroed(proto_cells).map_err(|_| oom())?;
+    let mut canvas_rows: Vec<f32> = crate::alloc::zeroed(canvas_cells).map_err(|_| oom())?;
+    let mut canvas_row_ready: Vec<bool> = crate::alloc::zeroed(canvas_h).map_err(|_| oom())?;
+    let mut window: Vec<u8> = Vec::new();
 
     let mut detections = Vec::with_capacity(keep.len());
     for &i in &keep {
@@ -642,7 +653,9 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         let win_w = x_hi - x_lo;
         let win_h = y_hi - y_lo;
         window.clear();
-        window.resize(win_w * win_h, 0);
+        let win_len = win_w.checked_mul(win_h).ok_or_else(oom)?;
+        window.try_reserve(win_len).map_err(|_| oom())?;
+        window.resize(win_len, 0);
         // Upsample only the canvas rows the window needs, once per detection.
         // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
         canvas_row_ready.fill(false);

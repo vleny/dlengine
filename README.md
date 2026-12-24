@@ -296,6 +296,9 @@ dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/mo
 | `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理/后处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认；进程启动后首次使用时解析并缓存 |
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS` | `30000` | `LoadModel`/`InspectModel` 分块上传相邻分块间的空闲超时（毫秒），超时返回 `ENGINE_UNAVAILABLE` 并释放已缓冲载荷；`0` 禁用空闲超时（仍遵守 `grpc-timeout`），解析失败按 30000 |
+| `VLENY_TENSOR_SCRATCH_MAX_BYTES` | `67108864`（64 MiB） | 每个副本复用的推理输入张量缓冲上限（字节），超过上限的请求改为一次性分配；`0` 禁用复用，解析失败按 64 MiB |
+| `VLENY_INFERENCE_BUDGET_BYTES` | `1073741824`（1 GiB） | 并发推理输入张量缓冲的进程级预算（字节）；超限时请求排队等待，等待受取消、`grpc-timeout` 与关停宽限约束；单个请求超过预算返回 `ENGINE_UNAVAILABLE`；`0` 表示不限，解析失败按 1 GiB；进程启动后首次使用时解析并缓存 |
+| `VLENY_DECODE_BUDGET_BYTES` | `536870912`（512 MiB） | 并发图像解码缓冲的进程级预算（字节）；超限时解码立即返回 `PAYLOAD_TOO_LARGE`；`0` 表示不限，解析失败按 512 MiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
