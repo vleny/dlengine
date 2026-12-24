@@ -1,7 +1,7 @@
 //! Profile decoding: yolov8/yolov11 × detection/classification/segmentation/obb/pose.
 
 use crate::err::{CErr, CResult};
-use crate::geom::{self, quad_iou, LetterboxGeom, Quad};
+use crate::geom::{self, quad_iou_metrics, quad_metrics, LetterboxGeom, Quad, QuadMetrics};
 use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -76,6 +76,7 @@ struct Cand {
     anchor: usize,
     bbox: [f32; 4],
     quad: Option<Quad>,
+    quad_metrics: Option<QuadMetrics>,
 }
 
 fn is_finite_f32(v: f32) -> bool {
@@ -140,8 +141,8 @@ fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_ob
                 continue;
             }
             let iou = if is_obb {
-                match (&cands[i].quad, &cands[j].quad) {
-                    (Some(a), Some(b)) => quad_iou(a, b) as f32,
+                match (&cands[i].quad, &cands[i].quad_metrics, &cands[j].quad, &cands[j].quad_metrics) {
+                    (Some(a), Some(ma), Some(b), Some(mb)) => quad_iou_metrics(a, ma, b, mb) as f32,
                     _ => 0.0,
                 }
             } else {
@@ -232,7 +233,7 @@ fn decode_boxes(
             continue;
         }
         let restored = scale_box(&[x1, y1, x2, y2], ctx.ow, ctx.oh, &ctx.geom);
-        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox: restored, quad: None });
+        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox: restored, quad: None, quad_metrics: None });
     }
     // sort: score desc, anchor asc
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
@@ -420,7 +421,7 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
             bbox[2] = bbox[2].max(p.0 as f32);
             bbox[3] = bbox[3].max(p.1 as f32);
         }
-        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox, quad: Some(rq) });
+        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox, quad: Some(rq), quad_metrics: Some(quad_metrics(&rq)) });
     }
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
     let keep = nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true);
