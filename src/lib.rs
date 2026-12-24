@@ -3,6 +3,7 @@ pub mod decode;
 pub mod endpoint;
 pub mod engine;
 pub mod err;
+pub mod export;
 pub mod geom;
 pub mod imaging;
 pub mod instance;

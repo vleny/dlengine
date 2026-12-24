@@ -1,6 +1,7 @@
 //! One-shot inference CLI (`dlengine predict`) backed by the in-process engine.
 
 use crate::engine::{self, DeviceRequest, Engine, SourceInput};
+use crate::export::{self, ExportFormat};
 use crate::err::CErr;
 use crate::manifest::Task;
 use crate::pb;
@@ -123,6 +124,16 @@ pub struct PredictArgs {
     /// Output structured JSON (aligned with the protocol InferResult) instead of text.
     #[arg(long)]
     pub json: bool,
+
+    /// Export results as annotation files to stdout instead of text/JSON: jsonl (one line per
+    /// image), coco (one COCO detection document), or yolo (one label file per image).
+    #[arg(long, value_enum, value_name = "FORMAT", conflicts_with = "json")]
+    pub format: Option<ExportFormat>,
+
+    /// Render detections onto the source images and write PNG overlays next to each image
+    /// (`<stem>.render.png`); stdout then lists the written paths.
+    #[arg(long, conflicts_with = "json")]
+    pub render: bool,
 }
 
 fn parse_unit_interval(s: &str) -> Result<f64, String> {
@@ -212,6 +223,7 @@ fn has_image_extension(p: &Path) -> bool {
 
 struct InferOutcome {
     model: engine::ModelResponse,
+    model_path: PathBuf,
     task: Task,
     files: Vec<PathBuf>,
     result: pb::InferResult,
@@ -301,7 +313,7 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         .map_err(|e| format!("task join error: {e}"))?
         .map_err(|e| describe_error(&e))?
     };
-    Ok(InferOutcome { model, task, files, result })
+    Ok(InferOutcome { model, model_path: args.model.clone(), task, files, result })
 }
 
 fn describe_error(e: &CErr) -> String {
@@ -502,16 +514,81 @@ fn print_text(outcome: &InferOutcome) -> Result<(), String> {
     write_stdout(&out)
 }
 
+/// Export results in the selected `--format`, if any.
+fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), String> {
+    let dims: Vec<export::ImageDims> = outcome
+        .files
+        .iter()
+        .map(|f| export::image_dims(f))
+        .collect::<Result<_, _>>()?;
+    match format {
+        ExportFormat::Jsonl => {
+            let mut out = String::new();
+            for ((file, dim), item) in outcome.files.iter().zip(&dims).zip(&outcome.result.results) {
+                out.push_str(&export::jsonl_line(file, *dim, item)?);
+                out.push('\n');
+            }
+            write_stdout(&out)
+        }
+        ExportFormat::Coco => {
+            let labels = export::read_labels(&outcome.model_path);
+            let doc = export::coco_document(&outcome.files, &dims, &outcome.result.results, &labels);
+            let s = serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("cannot serialize COCO output: {e}"))?;
+            write_stdout(&format!("{s}\n"))
+        }
+        ExportFormat::Yolo => {
+            let mut out = String::new();
+            for ((file, dim), item) in outcome.files.iter().zip(&dims).zip(&outcome.result.results) {
+                let lines = export::yolo_lines(outcome.task, *dim, item);
+                out.push_str(&format!("# {}\n", file.display()));
+                for line in lines {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+            write_stdout(&out)
+        }
+    }
+}
+
+/// Render overlays for every input image, writing `<stem>.render.png` next to each source.
+fn print_render(outcome: &InferOutcome) -> Result<(), String> {
+    let mut out = String::new();
+    for (file, item) in outcome.files.iter().zip(&outcome.result.results) {
+        let data = std::fs::read(file)
+            .map_err(|e| format!("cannot read image `{}`: {e}", file.display()))?;
+        let png = export::render_png(&data, item)
+            .map_err(|e| format!("cannot render `{}`: {e}", file.display()))?;
+        let path = export::render_output_path(file);
+        std::fs::write(&path, &png)
+            .map_err(|e| format!("cannot write rendered image `{}`: {e}", path.display()))?;
+        out.push_str(&format!("{}\n", path.display()));
+    }
+    write_stdout(&out)
+}
+
 /// Run the `predict` subcommand and return the process exit code.
 pub fn run_predict(args: &PredictArgs) -> i32 {
     match run_predict_inner(args) {
-        Ok(outcome) => match if args.json { print_json(&outcome) } else { print_text(&outcome) } {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("dlengine: {e}");
-                1
+        Ok(outcome) => {
+            let res = if let Some(format) = args.format {
+                print_export(&outcome, format)
+            } else if args.render {
+                print_render(&outcome)
+            } else if args.json {
+                print_json(&outcome)
+            } else {
+                print_text(&outcome)
+            };
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("dlengine: {e}");
+                    1
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln!("dlengine: {e}");
             1

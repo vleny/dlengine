@@ -208,10 +208,13 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `--max-det N` | manifest 或 `1000` | 正整数，每图最大结果数 |
 | `--agnostic-nms [BOOL]` | manifest 或 `false` | 类无关 NMS；裸写视为 `true`，也可写 `--agnostic-nms false` |
 | `--json` | 关 | 输出 JSON：`model`（family/task/sha256/profile_version）、`results`（每图 `source`、`detections`/`scores`，`mask_rle` 为十六进制字符串）、`timing`（纳秒） |
+| `--format jsonl\|coco\|yolo` | – | 将结果导出为标注到 stdout，与 `--json` 互斥：`jsonl` 每行一图（含 `source`/`width`/`height`/`detections`/`scores`）；`coco` 输出单个 COCO detection JSON（`images`/`annotations`/`categories`，`bbox` 为 `[x, y, w, h]`，`segmentation` 为十六进制 RLE，`quad`/`keypoints` 附加字段）；`yolo` 按任务逐图输出归一化标注行（classification `<cls> <score>`；detection/segmentation `<cls> cx cy w h`；obb `<cls> x1 y1 x2 y2 x3 y3 x4 y4`；pose `<cls> cx cy w h kx ky kv ...`），每图前以 `# 路径` 注释行标出 |
+| `--render` | 关 | 在源图上叠加掩码、bbox、旋转框与关键点（17 点姿态按 COCO 骨架连线）并编码为 PNG，写到源图同目录 `<stem>.render.png`；stdout 逐行输出生成的 PNG 路径。与 `--json` 互斥；同时指定 `--format` 时优先导出 |
 
 - 未显式传入的推理参数按引擎优先级生效：请求参数 > manifest `inference.params` > 引擎默认；classification 传入 `conf` 以外的参数由引擎报 `BAD_INPUT`。
 - 默认文本输出：模型信息、逐图结果（`bbox`/`quad`/`keypoints`，`mask_rle` 只显示字节数）与总耗时（ms）。
 - 退出码：0 成功；1 模型/图像/推理错误（stderr `dlengine: ...`）；2 参数错误。
+- 导出与渲染均为离线本地操作：坐标沿用原图坐标系，类别名来自 manifest `labels`；`--render` 会重新读取并解码源图，输出路径基于源文件名生成，不会覆盖原图。
 
 ### 环境变量
 
