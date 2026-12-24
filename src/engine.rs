@@ -622,7 +622,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// Read a local model package path, enforcing the 4 GiB package cap before allocating.
 pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
     use std::io::Read;
-    let f = std::fs::File::open(p)
+    let oom = || CErr::new(Code::EngineUnavailable, format!("out of memory reading package `{p}`"));
+    let mut f = std::fs::File::open(p)
         .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
     let meta = f
         .metadata()
@@ -633,12 +634,21 @@ pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
     if meta.len() > MAX_PACKAGE_BYTES {
         return Err(CErr::package("package", "package exceeds 4 GiB limit"));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.take(MAX_PACKAGE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
-    if buf.len() as u64 > MAX_PACKAGE_BYTES {
-        return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+    let declared = usize::try_from(meta.len()).map_err(|_| oom())?;
+    let mut buf: Vec<u8> = crate::alloc::with_capacity(declared).map_err(|_| oom())?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut chunk)
+            .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() as u64).saturating_add(n as u64) > MAX_PACKAGE_BYTES {
+            return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+        }
+        buf.try_reserve(n).map_err(|_| oom())?;
+        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
 }
@@ -1106,9 +1116,9 @@ impl Engine {
                 b
             }
         };
-        let loaded = vlenym::load_package(bytes)?;
-        let key_sem = crate::manifest::key_semantics(&loaded.manifest);
-        let sha = loaded.model_sha256.clone();
+        let vlenym::LoadedPackage { manifest, graph, model_onnx, model_sha256: sha } =
+            vlenym::load_package(bytes)?;
+        let key_sem = crate::manifest::key_semantics(&manifest);
 
         // Serialize the check-persist-register section so concurrent LoadModel/UnloadModel calls
         // for the same model_id cannot interleave their persistence writes.
@@ -1146,16 +1156,16 @@ impl Engine {
         let tmp_meta = tmp_dir.join("meta.json");
         let persist = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(&tmp_dir)?;
-            write_atomic(&tmp_onnx, &loaded.model_onnx)?;
+            write_atomic(&tmp_onnx, &model_onnx)?;
             let meta = serde_json::json!({
                 "model_id": model_id,
                 "sha256": sha,
-                "family": loaded.manifest.family,
-                "task_type": loaded.manifest.task_type,
-                "profile_version": loaded.manifest.profile_version,
-                "manifest": manifest_to_value(&loaded.manifest),
+                "family": manifest.family,
+                "task_type": manifest.task_type,
+                "profile_version": manifest.profile_version,
+                "manifest": manifest_to_value(&manifest),
                 "key_semantics": key_sem,
-                "graph": loaded.graph,
+                "graph": &graph,
             });
             // meta.json is written last: a dir without meta.json is an incomplete persist.
             write_atomic(&tmp_meta, meta.to_string().as_bytes())
@@ -1164,6 +1174,8 @@ impl Engine {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
+        // The decoded model bytes are persisted to disk; release them before slot setup.
+        drop(model_onnx);
         // A pre-existing final dir can be an orphan from a crashed earlier run, or the still-
         // referenced copy of an unloaded slot with in-flight requests. Never delete it here;
         // publish under a fresh sibling directory name instead.
@@ -1187,8 +1199,8 @@ impl Engine {
             model_id: model_id.to_string(),
             sha256: sha.clone(),
             key_semantics: key_sem.clone(),
-            manifest: loaded.manifest,
-            graph: loaded.graph,
+            manifest,
+            graph,
             onnx_path,
             persist_dir: dir,
             inner: Mutex::new(SlotInner {
@@ -1287,14 +1299,33 @@ fn tensor_scratch_max_bytes() -> usize {
 /// fits the configured cap. Every element of the slice is written by the caller before it is
 /// read (preprocessing fills the whole tensor). When the scratch buffer grows, old elements are
 /// zeroed once so the retained capacity is bounded by the largest tensor actually used.
-fn with_scratch<R>(replica: &Replica, len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+/// Tensor bytes are reserved from the process-wide inference budget
+/// (`VLENY_INFERENCE_BUDGET_BYTES`) before allocation, waiting while the budget is exhausted.
+fn with_scratch<R>(
+    engine: &Engine,
+    replica: &Replica,
+    len: usize,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+    f: impl FnOnce(&mut [f32]) -> CResult<R>,
+) -> CResult<R> {
+    let bytes = len
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| CErr::new(Code::EngineUnavailable, "inference tensor size overflow"))?;
+    let _permit = crate::alloc::inference_budget().acquire_wait(bytes, || {
+        check_wait_abort(engine, cancel, deadline)?;
+        Ok(wait_budget(engine, deadline, Duration::from_millis(20)))
+    })?;
+    let oom = || CErr::new(Code::EngineUnavailable, "out of memory allocating inference tensor");
     let max_bytes = tensor_scratch_max_bytes();
-    if max_bytes == 0 || len > max_bytes / std::mem::size_of::<f32>() {
-        let mut one_off = vec![0f32; len];
+    if max_bytes == 0 || bytes > max_bytes {
+        let mut one_off: Vec<f32> = crate::alloc::zeroed(len).map_err(|_| oom())?;
         return f(&mut one_off);
     }
     let mut guard = lock(&replica.scratch);
     if guard.len() < len {
+        let additional = len - guard.len();
+        guard.try_reserve_exact(additional).map_err(|_| oom())?;
         guard.resize(len, 0.0);
     }
     f(&mut guard[..len])
@@ -2589,7 +2620,9 @@ pub fn color_from_proto(v: i32) -> Option<ColorFormat> {
 enum ItemData<'a> {
     Pixels { frame: pb::Frame, pixels: &'a [u8] },
     Shm { s: pb::ShmSlot, frame: pb::Frame },
-    Other { color: ColorFormat, pixels: Vec<u8> },
+    /// Encoded item whose decoded pixels stay in `encoded_decoded` until the request passes
+    /// whole-request validation, so encoded and decoded copies are not held at the same time.
+    Encoded { idx: usize },
 }
 
 struct CheckedItem<'a> {
@@ -2664,7 +2697,8 @@ pub fn prepare_bound(
     // Cheap structural pre-scan of encoded payloads. Pixel decoding happens in parallel
     // windows during the ordered validation pass below, so the first failing item index and
     // check precedence match serial order and at most `workers` images are decoded ahead.
-    let mut encoded_jobs: Vec<EncodedJob<'_>> = Vec::new();
+    let mut encoded_jobs: Vec<EncodedJob<'_>> = crate::alloc::with_capacity(req.items.len().min(MAX_ITEMS))
+        .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory preparing request payload"))?;
     let mut encoded_errors: BTreeMap<usize, CErr> = BTreeMap::new();
     for (idx, item) in req.items.iter().enumerate() {
         let Some(payload) = item.payload.as_ref() else { continue };
@@ -2698,6 +2732,7 @@ pub fn prepare_bound(
         encoded_jobs.push(EncodedJob { idx, data: enc.data.as_slice(), declared });
     }
     let mut encoded_decoded: BTreeMap<usize, CResult<imaging::DecodedImage>> = BTreeMap::new();
+    let mut decoded_ok: BTreeMap<usize, imaging::DecodedImage> = BTreeMap::new();
     let mut next_encoded_job = 0usize;
 
     let mut checked: Vec<CheckedItem<'_>> = Vec::with_capacity(req.items.len());
@@ -2800,11 +2835,13 @@ pub fn prepare_bound(
                     .ok_or_else(|| CErr::input_item(idx_u32, "arithmetic overflow"))?;
                 check_color_compat(decoded.color, target_color, idx_u32)?;
                 let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, decoded_bytes);
+                let (orig_w, orig_h, color) = (decoded.width, decoded.height, decoded.color);
+                decoded_ok.insert(idx, decoded);
                 checked.push(CheckedItem {
-                    orig_w: decoded.width,
-                    orig_h: decoded.height,
-                    color: decoded.color,
-                    data: ItemData::Other { color: decoded.color, pixels: decoded.pixels },
+                    orig_w,
+                    orig_h,
+                    color,
+                    data: ItemData::Encoded { idx },
                 });
             }
         }
@@ -2814,18 +2851,17 @@ pub fn prepare_bound(
     let mut total: u64 = 0;
     let mut inline: u64 = 0;
     let mut decoded_total: u64 = 0;
-    for (idx, c) in checked.iter().enumerate() {
-        let _ = idx;
+    for c in checked.iter() {
         match &c.data {
             ItemData::Pixels { pixels, .. } => {
                 let n = pixels.len() as u64;
                 add_running_totals(&mut total, &mut inline, &mut decoded_total, n, n, 0)?;
             }
-            ItemData::Other { color, pixels } => {
-                let n = pixels.len() as u64;
-                let color = *color;
+            ItemData::Encoded { idx } => {
                 // `pixels` is the decoded buffer; encoded length was tracked separately below.
-                let _ = color;
+                let n = decoded_ok
+                    .get(idx)
+                    .map_or(0, |d| d.pixels.len() as u64);
                 add_running_totals(&mut total, &mut inline, &mut decoded_total, 0, 0, n)?;
             }
             ItemData::Shm { s, .. } => {
@@ -2903,31 +2939,36 @@ pub fn prepare_bound(
         }
         drop(reg);
         let mut shm_iter = data_by_idx.into_iter();
-        for c in checked {
+        for (idx, c) in checked.into_iter().enumerate() {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = compact_rows_into_owned(pixels.to_owned(), c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = try_compact_rows_from_slice(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
+                        .map_err(|_| payload_oom(idx))?;
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
-                ItemData::Other { color: _, pixels } => {
-                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels });
+                ItemData::Encoded { idx } => {
+                    let d = decoded_ok.remove(&idx).expect("decoded item in item order");
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: d.pixels });
                 }
                 ItemData::Shm { s: _, frame } => {
                     let (_, raw) = shm_iter.next().expect("shm data in item order");
-                    let compact = compact_rows_into_owned(raw, c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = try_compact_rows_into_owned(raw, c.orig_w, c.orig_h, c.color, frame.stride)
+                        .map_err(|_| payload_oom(idx))?;
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
             }
         }
     } else {
-        for c in checked {
+        for (idx, c) in checked.into_iter().enumerate() {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = compact_rows_into_owned(pixels.to_owned(), c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = try_compact_rows_from_slice(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
+                        .map_err(|_| payload_oom(idx))?;
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
-                ItemData::Other { color: _, pixels } => {
-                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels });
+                ItemData::Encoded { idx } => {
+                    let d = decoded_ok.remove(&idx).expect("decoded item in item order");
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: d.pixels });
                 }
                 ItemData::Shm { .. } => unreachable!("shm refs collected"),
             }
@@ -3068,16 +3109,27 @@ fn validate_raw_pixels(w: u32, h: u32, cf: ColorFormat, stride: u32, bytes: u64,
 /// Trim or compact a validated pixel buffer. When the row stride already equals the compact
 /// width (no padding) the owned buffer is truncated in place and returned without copying;
 /// padded rows are copied once into a new compact buffer.
-fn compact_rows_into_owned(mut data: Vec<u8>, w: u32, h: u32, cf: ColorFormat, stride: u32) -> Vec<u8> {
+#[cfg(test)]
+fn compact_rows_into_owned(data: Vec<u8>, w: u32, h: u32, cf: ColorFormat, stride: u32) -> Vec<u8> {
+    try_compact_rows_into_owned(data, w, h, cf, stride).expect("pixel buffer allocation failed")
+}
+
+fn try_compact_rows_into_owned(
+    mut data: Vec<u8>,
+    w: u32,
+    h: u32,
+    cf: ColorFormat,
+    stride: u32,
+) -> Result<Vec<u8>, ()> {
     let c = cf.channels();
     let row_bytes = w as usize * c;
     let s = if stride == 0 { row_bytes } else { stride as usize };
-    let needed = row_bytes * h as usize;
+    let needed = row_bytes.checked_mul(h as usize).ok_or(())?;
     if s == row_bytes {
         data.truncate(needed);
-        return data;
+        return Ok(data);
     }
-    let mut out = Vec::with_capacity(needed);
+    let mut out = crate::alloc::with_capacity::<u8>(needed).map_err(|_| ())?;
     for y in 0..h as usize {
         let start = y * s;
         let end = start + row_bytes;
@@ -3090,7 +3142,44 @@ fn compact_rows_into_owned(mut data: Vec<u8>, w: u32, h: u32, cf: ColorFormat, s
             out.resize(out.len() + (row_bytes - avail), 0);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Copy a validated borrowed pixel buffer into a compact owned buffer (no intermediate clone).
+fn try_compact_rows_from_slice(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    cf: ColorFormat,
+    stride: u32,
+) -> Result<Vec<u8>, ()> {
+    let c = cf.channels();
+    let row_bytes = w as usize * c;
+    let s = if stride == 0 { row_bytes } else { stride as usize };
+    let needed = row_bytes.checked_mul(h as usize).ok_or(())?;
+    if s == row_bytes {
+        let n = needed.min(data.len());
+        let mut out = crate::alloc::with_capacity::<u8>(n).map_err(|_| ())?;
+        out.extend_from_slice(&data[..n]);
+        return Ok(out);
+    }
+    let mut out = crate::alloc::with_capacity::<u8>(needed).map_err(|_| ())?;
+    for y in 0..h as usize {
+        let start = y * s;
+        let end = start + row_bytes;
+        if end <= data.len() {
+            out.extend_from_slice(&data[start..end]);
+        } else {
+            let avail = data.len().saturating_sub(start).min(row_bytes);
+            out.extend_from_slice(&data[start..start + avail]);
+            out.resize(out.len() + (row_bytes - avail), 0);
+        }
+    }
+    Ok(out)
+}
+
+fn payload_oom(idx: usize) -> CErr {
+    CErr::new(Code::EngineUnavailable, "out of memory preparing request payload").with_item(idx as u32)
 }
 
 fn check_color_compat(src: ColorFormat, dst: ColorFormat, idx: u32) -> CResult<()> {
@@ -3128,7 +3217,7 @@ pub fn execute_bound(
     let guard = engine.acquire_replica_with(&slot, cancel, deadline)?;
     check_wait_abort(engine, cancel, deadline)?;
     let wait_ns = start.elapsed().as_nanos() as u64;
-    let mut result = run_inference(&slot, &guard, &prepared, request_id)?;
+    let mut result = run_inference(&slot, &guard, engine, &prepared, request_id, cancel, deadline)?;
     if let Some(t) = result.timing.as_mut() {
         t.wait_ns = wait_ns;
     }
@@ -3162,11 +3251,15 @@ pub fn execute_prepared(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inference(
     slot: &Arc<ModelSlot>,
     guard: &ReplicaGuard,
+    engine: &Engine,
     prepared: &PreparedRequest,
     request_id: &str,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
 ) -> CResult<pb::InferResult> {
     let start = Instant::now();
     let manifest = &slot.manifest;
@@ -3192,7 +3285,7 @@ fn run_inference(
     let workers = preprocess_workers(n_items);
     let results: Vec<pb::ItemResult> = if batchable {
         let per = per_item_elems.unwrap();
-        with_scratch(guard.replica(), per * n_items, |buf| {
+        with_scratch(engine, guard.replica(), per * n_items, cancel, deadline, |buf| {
             let t0 = Instant::now();
             stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
                 preprocess_batch(
@@ -3223,7 +3316,7 @@ fn run_inference(
         // every item in parallel up front, then run single-item inference sequentially and
         // decode each window of outputs in parallel.
         let per = per_item_elems.unwrap();
-        with_scratch(guard.replica(), per * n_items, |buf| {
+        with_scratch(engine, guard.replica(), per * n_items, cancel, deadline, |buf| {
             let t0 = Instant::now();
             stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
                 preprocess_batch(
@@ -3280,7 +3373,7 @@ fn run_inference(
         let per = per_item_elems
             .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
             .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
-        with_scratch(guard.replica(), per, |scratch| {
+        with_scratch(engine, guard.replica(), per, cancel, deadline, |scratch| {
             let mut results = Vec::with_capacity(n_items);
             let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
             let mut err: Option<CErr> = None;

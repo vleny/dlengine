@@ -79,12 +79,14 @@ pub fn detect_format(data: &[u8]) -> Option<ImgFormat> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     pub color: ColorFormat,
     pub pixels: Vec<u8>,
+    /// Decode-budget reservation held for as long as the pixel buffer lives.
+    _permit: Option<crate::alloc::BudgetPermit>,
 }
 
 /// Metadata-only image description returned by `decode_info` and `validate_export_image`.
@@ -197,6 +199,38 @@ fn check_declared(actual: ImgFormat, declared: Option<ImgFormat>) -> Result<(), 
     Ok(())
 }
 
+/// Reserve `bytes` from the process-wide decode budget, rejecting when it is exhausted.
+fn decode_permit(bytes: usize) -> Result<crate::alloc::BudgetPermit, ImgError> {
+    crate::alloc::decode_budget()
+        .try_acquire(bytes)
+        .ok_or_else(|| ImgError::TooLarge("decode memory budget exhausted".into()))
+}
+
+fn alloc_zeroed(bytes: usize) -> Result<Vec<u8>, ImgError> {
+    crate::alloc::zeroed(bytes).map_err(|_| ImgError::TooLarge("out of memory allocating image buffer".into()))
+}
+
+fn alloc_capacity(bytes: usize) -> Result<Vec<u8>, ImgError> {
+    crate::alloc::with_capacity(bytes).map_err(|_| ImgError::TooLarge("out of memory allocating image buffer".into()))
+}
+
+/// Allocate a zero-filled image buffer while holding a decode-budget reservation for it.
+fn budgeted_zeroed(bytes: usize) -> Result<(Vec<u8>, crate::alloc::BudgetPermit), ImgError> {
+    let permit = decode_permit(bytes)?;
+    let buf = alloc_zeroed(bytes)?;
+    Ok((buf, permit))
+}
+
+fn budgeted_image(
+    width: u32,
+    height: u32,
+    color: ColorFormat,
+    pixels: Vec<u8>,
+    permit: crate::alloc::BudgetPermit,
+) -> DecodedImage {
+    DecodedImage { width, height, color, pixels, _permit: Some(permit) }
+}
+
 /// Decode an encoded image for inference: 8-bit per channel, no orientation applied, alpha dropped.
 /// `declared`: optional format name ("jpeg", "png", ...). If present it must match the actual format.
 pub fn decode_encoded(data: &[u8], declared: Option<ImgFormat>) -> Result<DecodedImage, ImgError> {
@@ -293,7 +327,7 @@ pub fn apply_orientation(
     let (dst_w, dst_h) = if swap { (height, width) } else { (width, height) };
     check_alloc(dst_w, dst_h, channels, channels)?;
     let out_len = expected_len(dst_w, dst_h, channels)?;
-    let mut out = vec![0u8; out_len];
+    let (mut out, permit) = budgeted_zeroed(out_len)?;
     let w = width as usize;
     let h = height as usize;
     let dw = dst_w as usize;
@@ -316,12 +350,7 @@ pub fn apply_orientation(
             out[dst..dst + channels].copy_from_slice(&pixels[src..src + channels]);
         }
     }
-    Ok(DecodedImage {
-        width: dst_w,
-        height: dst_h,
-        color,
-        pixels: out,
-    })
+    Ok(budgeted_image(dst_w, dst_h, color, out, permit))
 }
 
 // ---------- Shared pixel helpers ----------
@@ -332,7 +361,8 @@ fn strip_alpha(data: &[u8], channels_in: usize, channels_out: usize, width: u32,
         return Err(decode_failed("decoder pixel buffer size mismatch"));
     }
     let expected_out = expected_len(width, height, channels_out)?;
-    let mut out = Vec::with_capacity(expected_out);
+    let _permit = decode_permit(expected_out)?;
+    let mut out = alloc_capacity(expected_out)?;
     for px in data.chunks_exact(channels_in) {
         out.extend_from_slice(&px[..channels_out]);
     }
@@ -660,20 +690,17 @@ fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if w as u32 != header.width || h as u32 != header.height {
         return Err(decode_failed("jpeg dimensions mismatch"));
     }
-    let pixels = dec.decode().map_err(|e| ImgError::DecodeFailed(format!("jpeg decode: {e}")))?;
     let expected = expected_len(w as u32, h as u32, channels)?;
+    let (mut pixels, permit) = budgeted_zeroed(expected)?;
+    dec.decode_into(&mut pixels)
+        .map_err(|e| ImgError::DecodeFailed(format!("jpeg decode: {e}")))?;
     if pixels.len() < expected {
         return Err(decode_failed("jpeg pixel buffer too short"));
     }
     if pixels.len() > expected {
         return Err(decode_failed("jpeg pixel buffer size mismatch"));
     }
-    Ok(DecodedImage {
-        width: w as u32,
-        height: h as u32,
-        color,
-        pixels,
-    })
+    Ok(budgeted_image(w as u32, h as u32, color, pixels, permit))
 }
 
 fn validate_jpeg_export(data: &[u8]) -> Result<ImageInfo, ImgError> {
@@ -749,7 +776,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if buf_size as u64 > MAX_DECODER_BUFFER_BYTES {
         return Err(ImgError::TooLarge("decoded image exceeds decoder memory limit".into()));
     }
-    let mut buf = vec![0u8; buf_size];
+    let (mut buf, permit) = budgeted_zeroed(buf_size)?;
     let out = reader
         .next_frame(&mut buf)
         .map_err(|e| map_png_error(e, "png decode"))?;
@@ -760,25 +787,27 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if len > buf.len() {
         return Err(decode_failed("png pixel buffer overflow"));
     }
-    let pixels = match out.color_type {
+    match out.color_type {
         png::ColorType::Rgb | png::ColorType::Grayscale => {
             let channels = if out.color_type == png::ColorType::Rgb { 3 } else { 1 };
             if len != expected_len(w, h, channels)? {
                 return Err(decode_failed("png pixel buffer size mismatch"));
             }
             buf.truncate(len);
-            buf
+            Ok(budgeted_image(w, h, logical, buf, permit))
         }
-        png::ColorType::Rgba => strip_alpha(&buf[..len], 4, 3, w, h)?,
-        png::ColorType::GrayscaleAlpha => strip_alpha(&buf[..len], 2, 1, w, h)?,
-        png::ColorType::Indexed => return Err(decode_failed("indexed png not expanded")),
-    };
-    Ok(DecodedImage {
-        width: w,
-        height: h,
-        color: logical,
-        pixels,
-    })
+        png::ColorType::Rgba => {
+            let pixels = strip_alpha(&buf[..len], 4, 3, w, h)?;
+            drop(buf);
+            Ok(budgeted_image(w, h, logical, pixels, permit))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let pixels = strip_alpha(&buf[..len], 2, 1, w, h)?;
+            drop(buf);
+            Ok(budgeted_image(w, h, logical, pixels, permit))
+        }
+        png::ColorType::Indexed => Err(decode_failed("indexed png not expanded")),
+    }
 }
 
 fn png_info(data: &[u8]) -> Result<ImageInfo, ImgError> {
@@ -975,23 +1004,14 @@ fn decode_webp_with(data: &[u8], reject_alpha: bool) -> Result<DecodedImage, Img
     if total != expected as u64 {
         return Err(decode_failed("webp buffer size mismatch"));
     }
-    let mut buf = vec![0u8; expected];
+    let (mut buf, permit) = budgeted_zeroed(expected)?;
     image::ImageDecoder::read_image(dec, &mut buf).map_err(|e| ImgError::DecodeFailed(format!("webp decode: {e}")))?;
     if alpha {
         let rgb = strip_alpha(&buf, 4, 3, w, h)?;
-        Ok(DecodedImage {
-            width: w,
-            height: h,
-            color: ColorFormat::Rgb,
-            pixels: rgb,
-        })
+        drop(buf);
+        Ok(budgeted_image(w, h, ColorFormat::Rgb, rgb, permit))
     } else {
-        Ok(DecodedImage {
-            width: w,
-            height: h,
-            color: ColorFormat::Rgb,
-            pixels: buf,
-        })
+        Ok(budgeted_image(w, h, ColorFormat::Rgb, buf, permit))
     }
 }
 
@@ -1192,7 +1212,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, ImgError> {
     let w = hdr.width as usize;
     let h = hdr.height as usize;
     let out_len = expected_len(hdr.width, hdr.height, color.channels())?;
-    let mut out = vec![0u8; out_len];
+    let (mut out, permit) = budgeted_zeroed(out_len)?;
     for y in 0..h {
         let src_y = if hdr.top_down { y } else { h - 1 - y };
         let row_start = hdr.pixel_offset + src_y * hdr.stride;
@@ -1236,12 +1256,7 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, ImgError> {
             _ => unreachable!(),
         }
     }
-    Ok(DecodedImage {
-        width: hdr.width,
-        height: hdr.height,
-        color,
-        pixels: out,
-    })
+    Ok(budgeted_image(hdr.width, hdr.height, color, out, permit))
 }
 
 fn bmp_info(data: &[u8]) -> Result<ImageInfo, ImgError> {
@@ -1343,11 +1358,14 @@ fn tiff_inference_prepare(dec: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Re
 fn decode_tiff(data: &[u8]) -> Result<DecodedImage, ImgError> {
     let mut dec = tiff_decoder(data)?;
     let (w, h, color) = tiff_inference_prepare(&mut dec)?;
-    let res = dec.read_image().map_err(|e| map_tiff_error(e, "tiff decode"))?;
-    let mut pixels = match res {
-        tiff::decoder::DecodingResult::U8(v) => v,
-        _ => return Err(unsupported("unsupported TIFF sample type")),
-    };
+    let layout = dec.image_buffer_layout().map_err(|e| map_tiff_error(e, "tiff decode"))?;
+    if layout.sample_format != tiff::tags::SampleFormat::Uint
+        || layout.sample_type != Some(tiff::decoder::DecodingSampleType::U8)
+    {
+        return Err(unsupported("unsupported TIFF sample type"));
+    }
+    let (mut pixels, permit) = budgeted_zeroed(layout.complete_len)?;
+    dec.read_image_bytes(&mut pixels).map_err(|e| map_tiff_error(e, "tiff decode"))?;
     let need = expected_len(w, h, color.channels())?;
     if pixels.len() < need {
         return Err(decode_failed("TIFF pixel buffer too short"));
@@ -1356,12 +1374,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedImage, ImgError> {
         return Err(decode_failed("TIFF pixel buffer size mismatch"));
     }
     pixels.truncate(need);
-    Ok(DecodedImage {
-        width: w,
-        height: h,
-        color,
-        pixels,
-    })
+    Ok(budgeted_image(w, h, color, pixels, permit))
 }
 
 fn tiff_info(data: &[u8]) -> Result<ImageInfo, ImgError> {
@@ -1434,14 +1447,22 @@ fn validate_tiff_export(data: &[u8]) -> Result<ImageInfo, ImgError> {
         _ => return Err(unsupported("unsupported TIFF color type")),
     };
     check_alloc(w, h, buffer_channels, color.channels())?;
-    let res = dec.read_image().map_err(|e| map_tiff_error(e, "tiff decode"))?;
-    let samples = expected_len(w, h, color.channels())?;
-    let ok = match (res, bit_depth) {
-        (tiff::decoder::DecodingResult::U8(v), 8) => v.len() == samples,
-        (tiff::decoder::DecodingResult::U16(v), 16) => v.len() == samples,
-        _ => return Err(decode_failed("TIFF sample type mismatch")),
+    let layout = dec.image_buffer_layout().map_err(|e| map_tiff_error(e, "tiff decode"))?;
+    let expected_type = if bit_depth == 8 {
+        tiff::decoder::DecodingSampleType::U8
+    } else {
+        tiff::decoder::DecodingSampleType::U16
     };
-    if !ok {
+    if layout.sample_format != tiff::tags::SampleFormat::Uint || layout.sample_type != Some(expected_type) {
+        return Err(decode_failed("TIFF sample type mismatch"));
+    }
+    let samples = expected_len(w, h, color.channels())?;
+    let needed_bytes = samples
+        .checked_mul(bit_depth as usize / 8)
+        .ok_or_else(|| ImgError::TooLarge("decoded image size overflow".into()))?;
+    let mut buf = alloc_zeroed(layout.complete_len)?;
+    dec.read_image_bytes(&mut buf).map_err(|e| map_tiff_error(e, "tiff decode"))?;
+    if buf.len() != needed_bytes {
         return Err(decode_failed("TIFF pixel buffer size mismatch"));
     }
     Ok(ImageInfo {
@@ -1723,21 +1744,19 @@ fn decode_jp2(data: &[u8]) -> Result<DecodedImage, ImgError> {
     let mut ctx = hayro_jpeg2000::DecoderContext::default();
     let decoded = img.decode(&mut ctx).map_err(map_jp2_error)?;
     let expected = expected_len(meta.width, meta.height, channels)?;
-    let pixels = decoded
-        .data_u8()
-        .map_err(|_| decode_failed("jp2 decode cancelled"))?;
-    if pixels.len() < expected {
-        return Err(decode_failed("jp2 pixel buffer too short"));
+    let components = decoded.components();
+    if components.is_empty() || components.len() != channels {
+        return Err(decode_failed("jp2 component count mismatch"));
     }
-    if pixels.len() > expected {
-        return Err(decode_failed("jp2 pixel buffer size mismatch"));
+    let sample_count = (meta.width as u64)
+        .checked_mul(meta.height as u64)
+        .ok_or_else(|| ImgError::TooLarge("decoded image size overflow".into()))?;
+    if components.iter().any(|c| c.samples().len() as u64 != sample_count) {
+        return Err(decode_failed("jp2 component size mismatch"));
     }
-    Ok(DecodedImage {
-        width: meta.width,
-        height: meta.height,
-        color: meta.color_format,
-        pixels,
-    })
+    let (mut pixels, permit) = budgeted_zeroed(expected)?;
+    decoded.store_u8_into(&mut pixels).map_err(|_| decode_failed("jp2 decode cancelled"))?;
+    Ok(budgeted_image(meta.width, meta.height, meta.color_format, pixels, permit))
 }
 
 fn validate_jp2_export(data: &[u8]) -> Result<ImageInfo, ImgError> {

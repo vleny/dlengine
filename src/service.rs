@@ -296,6 +296,8 @@ fn extend_package(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Status> {
     if (buf.len() as u64).saturating_add(chunk.len() as u64) > engine::MAX_PACKAGE_BYTES {
         return Err(CErr::package("package", "package exceeds 4 GiB limit").to_status(""));
     }
+    buf.try_reserve(chunk.len())
+        .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory buffering package").to_status(""))?;
     buf.extend_from_slice(chunk);
     Ok(())
 }
@@ -334,7 +336,7 @@ async fn read_source_load(
         }
         Source::PackageChunk(c) => {
             check_package_chunk(&c.data)?;
-            let mut buf = Vec::with_capacity(c.data.len().min(engine::MAX_PACKAGE_CHUNK_BYTES));
+            let mut buf = Vec::new();
             extend_package(&mut buf, &c.data)?;
             loop {
                 match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
@@ -383,7 +385,7 @@ async fn read_source_inspect(
         }
         Source::PackageChunk(c) => {
             check_package_chunk(&c.data)?;
-            let mut buf = Vec::with_capacity(c.data.len().min(engine::MAX_PACKAGE_CHUNK_BYTES));
+            let mut buf = Vec::new();
             extend_package(&mut buf, &c.data)?;
             loop {
                 match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {

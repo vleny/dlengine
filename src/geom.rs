@@ -226,7 +226,7 @@ pub fn rle_decode(width: usize, height: usize, data: &[u8]) -> Result<Vec<u8>, R
     if total > MAX_RLE_PIXELS {
         return Err(RleError::TooLarge);
     }
-    let mut mask = vec![0u8; total as usize];
+    let mut mask = crate::alloc::zeroed::<u8>(total as usize).map_err(|_| RleError::TooLarge)?;
     pos = 0;
     let mut idx = 0usize;
     let mut bit: u8 = 0;
@@ -783,8 +783,16 @@ pub struct Image {
 
 impl Image {
     pub fn new(width: u32, height: u32, color: ColorFormat) -> Self {
-        let n = width as usize * height as usize * color.channels();
-        Self { width, height, color, pix: vec![0u8; n] }
+        Self::try_new(width, height, color).expect("image buffer allocation failed")
+    }
+
+    fn try_new(width: u32, height: u32, color: ColorFormat) -> Result<Self, ()> {
+        let n = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(color.channels()))
+            .ok_or(())?;
+        let pix = crate::alloc::zeroed::<u8>(n).map_err(|_| ())?;
+        Ok(Self { width, height, color, pix })
     }
 }
 
@@ -815,10 +823,14 @@ pub fn letterbox_geom(w: u32, h: u32, target_w: u32, target_h: u32) -> Letterbox
 
 /// OpenCV INTER_LINEAR resize (half-pixel center, clamped edges).
 pub fn resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
-    let mut out = Image::new(dst_w, dst_h, src.color);
+    try_resize_opencv(src, dst_w, dst_h).expect("image resize failed")
+}
+
+fn try_resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
+    let mut out = Image::try_new(dst_w, dst_h, src.color)?;
     let stride = dst_w as usize * src.color.channels();
-    resize_opencv_into(src, dst_w, dst_h, &mut out.pix, stride, 0);
-    out
+    try_resize_opencv_into(src, dst_w, dst_h, &mut out.pix, stride, 0)?;
+    Ok(out)
 }
 
 /// Resize `src` into a `dst_w`×`dst_h` region of `dst` starting at byte offset `dst_off`, using
@@ -832,6 +844,17 @@ pub fn resize_opencv_into(
     dst_stride: usize,
     dst_off: usize,
 ) {
+    let _ = try_resize_opencv_into(src, dst_w, dst_h, dst, dst_stride, dst_off);
+}
+
+fn try_resize_opencv_into(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_off: usize,
+) -> Result<(), ()> {
     let ch = src.color.channels();
     let row_bytes = dst_w as usize * ch;
     if dst_w == src.width && dst_h == src.height {
@@ -840,10 +863,10 @@ pub fn resize_opencv_into(
             let s = j * src.width as usize * ch;
             dst[d..d + row_bytes].copy_from_slice(&src.pix[s..s + row_bytes]);
         }
-        return;
+        return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, ch);
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch);
+    let xs = opencv_samples(src.width as usize, dst_w as usize, ch)?;
+    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch)?;
     for (j, yj) in ys.iter().enumerate() {
         let row = dst_off + j * dst_stride;
         for (i, s) in xs.iter().enumerate() {
@@ -860,6 +883,7 @@ pub fn resize_opencv_into(
             }
         }
     }
+    Ok(())
 }
 
 struct AxisSample {
@@ -869,18 +893,18 @@ struct AxisSample {
     omf: f64,
 }
 
-fn opencv_samples(src_len: usize, dst_len: usize, stride: usize) -> Vec<AxisSample> {
+fn opencv_samples(src_len: usize, dst_len: usize, stride: usize) -> Result<Vec<AxisSample>, ()> {
     let sl = src_len as f64;
     let dl = dst_len as f64;
-    (0..dst_len)
-        .map(|i| {
-            let u = ((i as f64 + 0.5) * sl / dl - 0.5).clamp(0.0, sl - 1.0);
-            let i0 = u.floor() as usize;
-            let i1 = (i0 + 1).min(src_len - 1);
-            let f = u - i0 as f64;
-            AxisSample { i0: i0 * stride, i1: i1 * stride, f, omf: 1.0 - f }
-        })
-        .collect()
+    let mut out = crate::alloc::with_capacity::<AxisSample>(dst_len).map_err(|_| ())?;
+    for i in 0..dst_len {
+        let u = ((i as f64 + 0.5) * sl / dl - 0.5).clamp(0.0, sl - 1.0);
+        let i0 = u.floor() as usize;
+        let i1 = (i0 + 1).min(src_len - 1);
+        let f = u - i0 as f64;
+        out.push(AxisSample { i0: i0 * stride, i1: i1 * stride, f, omf: 1.0 - f });
+    }
+    Ok(out)
 }
 
 fn clamp_u8(v: f64) -> u8 {
@@ -914,7 +938,7 @@ fn map_src_channel(src: ColorFormat, dst: ColorFormat, dst_c: usize) -> usize {
 /// `src.color` to `dst_color` on read (no intermediate converted image). The arithmetic is the
 /// same as converting first and then calling [`resize_opencv_into`], so results are
 /// bit-identical.
-fn resize_mapped_into(
+fn try_resize_mapped_into(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,
@@ -922,10 +946,9 @@ fn resize_mapped_into(
     dst: &mut [u8],
     dst_stride: usize,
     dst_off: usize,
-) {
+) -> Result<(), ()> {
     if src.color == dst_color {
-        resize_opencv_into(src, dst_w, dst_h, dst, dst_stride, dst_off);
-        return;
+        return try_resize_opencv_into(src, dst_w, dst_h, dst, dst_stride, dst_off);
     }
     let sch = src.color.channels();
     let dch = dst_color.channels();
@@ -939,10 +962,10 @@ fn resize_mapped_into(
                 }
             }
         }
-        return;
+        return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, sch);
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * sch);
+    let xs = opencv_samples(src.width as usize, dst_w as usize, sch)?;
+    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * sch)?;
     for (j, yj) in ys.iter().enumerate() {
         let row = dst_off + j * dst_stride;
         for (i, s) in xs.iter().enumerate() {
@@ -960,6 +983,7 @@ fn resize_mapped_into(
             }
         }
     }
+    Ok(())
 }
 
 /// Letterbox to `dst_color` with the color fallback fused into the resize sampling, so no
@@ -971,14 +995,31 @@ fn letterbox_with_color(
     target_h: u32,
     dst_color: ColorFormat,
 ) -> Result<(Image, LetterboxGeom), PreprocessError> {
+    try_letterbox_with_color(src, target_w, target_h, dst_color).map_err(|e| match e {
+        LetterboxError::ColorReduction => PreprocessError::ColorReduction,
+        LetterboxError::Alloc => PreprocessError::CanvasTooLarge,
+    })
+}
+
+enum LetterboxError {
+    ColorReduction,
+    Alloc,
+}
+
+fn try_letterbox_with_color(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+) -> Result<(Image, LetterboxGeom), LetterboxError> {
     if !color_fallback_allowed(src.color, dst_color) {
-        return Err(PreprocessError::ColorReduction);
+        return Err(LetterboxError::ColorReduction);
     }
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
     let dch = dst_color.channels();
     let tw = target_w as usize;
     let stride = tw * dch;
-    let mut out = Image::new(target_w, target_h, dst_color);
+    let mut out = Image::try_new(target_w, target_h, dst_color).map_err(|_| LetterboxError::Alloc)?;
     let top = geom.top as usize;
     let left = geom.left as usize;
     let cw = geom.content_w as usize;
@@ -994,7 +1035,7 @@ fn letterbox_with_color(
         out.pix[row..row + left_bytes].fill(114);
         out.pix[row + right_start..row + stride].fill(114);
     }
-    resize_mapped_into(
+    try_resize_mapped_into(
         src,
         geom.content_w,
         geom.content_h,
@@ -1002,7 +1043,8 @@ fn letterbox_with_color(
         &mut out.pix,
         stride,
         top * stride + left_bytes,
-    );
+    )
+    .map_err(|_| LetterboxError::Alloc)?;
     Ok((out, geom))
 }
 
@@ -1023,12 +1065,12 @@ struct PilPlan {
     offsets: Vec<usize>,
 }
 
-fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> PilPlan {
+fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<PilPlan, ()> {
     let scale = in_size as f64 / out_size as f64;
     let filter_scale = scale.max(1.0);
     let support = filter_scale;
-    let mut offsets = vec![0usize; out_size + 1];
-    let mut taps = Vec::with_capacity(out_size * 2 + 16);
+    let mut offsets = crate::alloc::zeroed::<usize>(out_size + 1).map_err(|_| ())?;
+    let mut taps = crate::alloc::with_capacity::<PilTap>(out_size.saturating_mul(2).saturating_add(16)).map_err(|_| ())?;
     for (xx, offset) in offsets.iter_mut().enumerate().take(out_size) {
         *offset = taps.len();
         let center = (xx as f64 + 0.5) * scale;
@@ -1054,15 +1096,17 @@ fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> PilPlan {
                 (0.5 + w * ((1u64 << 22) as f64)) as i64
             };
             if q != 0 {
+                taps.try_reserve(1).map_err(|_| ())?;
                 taps.push(PilTap { off: x * stride, w: q as i32 });
             }
         }
         if taps.len() == start {
+            taps.try_reserve(1).map_err(|_| ())?;
             taps.push(PilTap { off: xmin * stride, w: 1 << 22 });
         }
     }
     offsets[out_size] = taps.len();
-    PilPlan { taps, offsets }
+    Ok(PilPlan { taps, offsets })
 }
 
 fn clip8_fixed(v: i64) -> u8 {
@@ -1078,13 +1122,19 @@ fn clip8_fixed(v: i64) -> u8 {
 
 /// PIL bilinear resize (two-pass, 8-bit intermediate).
 pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
+    try_resize_pil(src, dst_w, dst_h).expect("image resize failed")
+}
+
+fn try_resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
     if dst_w == src.width && dst_h == src.height {
-        return Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
+        let mut pix = crate::alloc::with_capacity::<u8>(src.pix.len()).map_err(|_| ())?;
+        pix.extend_from_slice(src.pix);
+        return Ok(Image { width: src.width, height: src.height, color: src.color, pix });
     }
     let ch = src.color.channels();
     let inter = if dst_w != src.width {
-        let plan = pil_plan(src.width as usize, dst_w as usize, ch);
-        let mut inter = Image::new(dst_w, src.height, src.color);
+        let plan = pil_plan(src.width as usize, dst_w as usize, ch)?;
+        let mut inter = Image::try_new(dst_w, src.height, src.color)?;
         let sw = src.width as usize;
         let dw = dst_w as usize;
         for y in 0..src.height as usize {
@@ -1113,8 +1163,8 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
         };
         let w = cur_w as usize;
         let row_stride = w * ch;
-        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride);
-        let mut out = Image::new(cur_w, dst_h, src.color);
+        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        let mut out = Image::try_new(cur_w, dst_h, src.color)?;
         for y in 0..dst_h as usize {
             let dst_row = &mut out.pix[y * row_stride..(y + 1) * row_stride];
             for x in 0..w {
@@ -1130,9 +1180,9 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
                 }
             }
         }
-        return out;
+        return Ok(out);
     }
-    inter.expect("width differs when height is unchanged")
+    Ok(inter.expect("width differs when height is unchanged"))
 }
 
 /// Result of classification Resize + CenterCrop, including the crop offsets.
@@ -1145,7 +1195,7 @@ pub struct CenterCrop {
 /// Two-pass PIL bilinear resize producing only the crop window `[left, left + target_w)` ×
 /// `[top, top + target_h)` of the `dst_w`×`dst_h` resized image. Same arithmetic and sample
 /// plans as [`resize_pil`]; out-of-range crop pixels stay zero.
-fn resize_pil_crop(
+fn try_resize_pil_crop(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,
@@ -1153,9 +1203,9 @@ fn resize_pil_crop(
     top: u32,
     target_w: u32,
     target_h: u32,
-) -> Image {
+) -> Result<Image, ()> {
     let ch = src.color.channels();
-    let mut out = Image::new(target_w, target_h, src.color);
+    let mut out = Image::try_new(target_w, target_h, src.color)?;
     if dst_w == src.width && dst_h == src.height {
         for y in 0..target_h {
             let sy = top + y;
@@ -1172,15 +1222,15 @@ fn resize_pil_crop(
                 out.pix[di..di + ch].copy_from_slice(&src.pix[si..si + ch]);
             }
         }
-        return out;
+        return Ok(out);
     }
     // Horizontal pass: only the crop columns are produced when the width changes.
     let inter: Option<Image> = if dst_w != src.width {
-        let plan = pil_plan(src.width as usize, dst_w as usize, ch);
+        let plan = pil_plan(src.width as usize, dst_w as usize, ch)?;
         let sw = src.width as usize;
         let dw = dst_w as usize;
         let tw = target_w as usize;
-        let mut inter = Image::new(target_w, src.height, src.color);
+        let mut inter = Image::try_new(target_w, src.height, src.color)?;
         for y in 0..src.height as usize {
             let src_row = &src.pix[y * sw * ch..(y + 1) * sw * ch];
             let dst_row = &mut inter.pix[y * tw * ch..(y + 1) * tw * ch];
@@ -1212,7 +1262,7 @@ fn resize_pil_crop(
         let cur_w = cur_w as usize;
         let tw = target_w as usize;
         let row_stride = cur_w * ch;
-        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride);
+        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
         for y in 0..target_h as usize {
             let sy = top as usize + y;
             if sy >= dst_h as usize {
@@ -1238,7 +1288,7 @@ fn resize_pil_crop(
                 }
             }
         }
-        return out;
+        return Ok(out);
     }
     // Height unchanged: the horizontal intermediate already has the crop columns; copy the
     // crop rows.
@@ -1253,13 +1303,12 @@ fn resize_pil_crop(
         let s = sy as usize * row_stride;
         out.pix[d..d + row_stride].copy_from_slice(&inter.pix[s..s + row_stride]);
     }
-    out
+    Ok(out)
 }
 
-/// Classification Resize + CenterCrop with the applied crop offsets (half-to-even rounding).
-pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> CenterCrop {
+fn center_crop_plan(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (u32, u32, u32, u32) {
     if target_w != target_h {
-        return CenterCrop { image: resize_pil(src, target_w, target_h), crop_left: 0, crop_top: 0 };
+        return (target_w, target_h, 0, 0);
     }
     let s = target_w;
     let (mut rw, mut rh);
@@ -1274,8 +1323,21 @@ pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h
     rh = rh.max(s);
     let left = round_half_even((rw - s) as f64 / 2.0) as u32;
     let top = round_half_even((rh - s) as f64 / 2.0) as u32;
-    let image = resize_pil_crop(src, rw, rh, left, top, target_w, target_h);
-    CenterCrop { image, crop_left: left, crop_top: top }
+    (rw, rh, left, top)
+}
+
+fn try_resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Result<CenterCrop, ()> {
+    let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
+    if target_w != target_h {
+        return Ok(CenterCrop { image: try_resize_pil(src, target_w, target_h)?, crop_left: 0, crop_top: 0 });
+    }
+    let image = try_resize_pil_crop(src, rw, rh, left, top, target_w, target_h)?;
+    Ok(CenterCrop { image, crop_left: left, crop_top: top })
+}
+
+/// Classification Resize + CenterCrop with the applied crop offsets (half-to-even rounding).
+pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> CenterCrop {
+    try_resize_center_crop_with_offset(src, target_w, target_h).expect("image resize failed")
 }
 
 /// Classification Resize + CenterCrop.
@@ -1298,15 +1360,24 @@ impl<'a> ImageRef<'a> {
     }
 }
 
-/// Color conversion. Returns `Err` for RGB/BGR -> GRAY (rejected) and for invalid inputs.
-pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow::Cow<'_, [u8]>, bool), &'static str> {
+enum ColorConvertError {
+    Reduction,
+    Alloc,
+}
+
+fn try_convert_color(
+    src: ImageRef<'_>,
+    dst: ColorFormat,
+) -> Result<(std::borrow::Cow<'_, [u8]>, bool), ColorConvertError> {
     if src.color == dst {
         return Ok((std::borrow::Cow::Borrowed(src.pix), false));
     }
-    let n = src.width as usize * src.height as usize;
+    let n = (src.width as usize)
+        .checked_mul(src.height as usize)
+        .ok_or(ColorConvertError::Alloc)?;
     match (src.color, dst) {
         (ColorFormat::Gray, ColorFormat::Rgb) | (ColorFormat::Gray, ColorFormat::Bgr) => {
-            let mut out = vec![0u8; n * 3];
+            let mut out = crate::alloc::zeroed::<u8>(n * 3).map_err(|_| ColorConvertError::Alloc)?;
             for i in 0..n {
                 let v = src.pix[i];
                 out[i * 3] = v;
@@ -1316,7 +1387,7 @@ pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow
             Ok((std::borrow::Cow::Owned(out), true))
         }
         (ColorFormat::Rgb, ColorFormat::Bgr) | (ColorFormat::Bgr, ColorFormat::Rgb) => {
-            let mut out = vec![0u8; n * 3];
+            let mut out = crate::alloc::zeroed::<u8>(n * 3).map_err(|_| ColorConvertError::Alloc)?;
             for i in 0..n {
                 out[i * 3] = src.pix[i * 3 + 2];
                 out[i * 3 + 1] = src.pix[i * 3 + 1];
@@ -1324,8 +1395,16 @@ pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow
             }
             Ok((std::borrow::Cow::Owned(out), true))
         }
-        _ => Err("color reduction not allowed"),
+        _ => Err(ColorConvertError::Reduction),
     }
+}
+
+/// Color conversion. Returns `Err` for RGB/BGR -> GRAY (rejected) and for invalid inputs.
+pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow::Cow<'_, [u8]>, bool), &'static str> {
+    try_convert_color(src, dst).map_err(|e| match e {
+        ColorConvertError::Reduction => "color reduction not allowed",
+        ColorConvertError::Alloc => "out of memory converting color",
+    })
 }
 
 /// Preprocessing failure categories.
@@ -1370,14 +1449,20 @@ pub fn preprocess_canvas(
     }
     let changed = src.color != dst_color;
     if task == Task::Classification {
-        let (converted, _) =
-            convert_color(src, dst_color).map_err(|_| PreprocessError::ColorReduction)?;
+        let (converted, _) = try_convert_color(src, dst_color).map_err(|e| match e {
+            ColorConvertError::Reduction => PreprocessError::ColorReduction,
+            ColorConvertError::Alloc => PreprocessError::CanvasTooLarge,
+        })?;
         let converted_ref = ImageRef::new(src.width, src.height, dst_color, &converted);
-        let cc = resize_center_crop_with_offset(converted_ref, target_w, target_h);
+        let cc = try_resize_center_crop_with_offset(converted_ref, target_w, target_h)
+            .map_err(|_| PreprocessError::CanvasTooLarge)?;
         let geom = LetterboxGeom { content_w: target_w, content_h: target_h, left: cc.crop_left, top: cc.crop_top };
         Ok(Canvas { image: cc.image, geom, converted: changed })
     } else {
-        let (image, geom) = letterbox_with_color(src, target_w, target_h, dst_color)?;
+        let (image, geom) = try_letterbox_with_color(src, target_w, target_h, dst_color).map_err(|e| match e {
+            LetterboxError::ColorReduction => PreprocessError::ColorReduction,
+            LetterboxError::Alloc => PreprocessError::CanvasTooLarge,
+        })?;
         Ok(Canvas { image, geom, converted: changed })
     }
 }
@@ -1413,7 +1498,7 @@ fn resize_opencv_into_planes(
     planes: &mut [f32],
     dst_row_stride: usize,
     dst_off: usize,
-) {
+) -> Result<(), ()> {
     let lut = norm_lut();
     let ch = src.color.channels();
     debug_assert_eq!(ch, 3);
@@ -1432,10 +1517,10 @@ fn resize_opencv_into_planes(
                 b_plane[di] = lut[src.pix[si + 2] as usize];
             }
         }
-        return;
+        return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, ch);
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch);
+    let xs = opencv_samples(src.width as usize, dst_w as usize, ch)?;
+    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch)?;
     for (j, yj) in ys.iter().enumerate() {
         let row = dst_off + j * dst_row_stride;
         for (i, s) in xs.iter().enumerate() {
@@ -1456,6 +1541,7 @@ fn resize_opencv_into_planes(
             b_plane[d] = out[2];
         }
     }
+    Ok(())
 }
 
 /// Letterbox directly into the NCHW f32 planes: resized content centered, fill 114 on the
@@ -1465,7 +1551,7 @@ fn letterbox_to_planes(
     target_w: u32,
     target_h: u32,
     planes: &mut [f32],
-) -> LetterboxGeom {
+) -> Result<LetterboxGeom, ()> {
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
     let tw = target_w as usize;
     let th = target_h as usize;
@@ -1503,8 +1589,8 @@ fn letterbox_to_planes(
         planes,
         tw,
         top * tw + left,
-    );
-    geom
+    )?;
+    Ok(geom)
 }
 
 /// Classification Resize + CenterCrop directly into the NCHW f32 planes (u8 canvas avoided).
@@ -1513,7 +1599,7 @@ fn resize_center_crop_to_planes(
     target_w: u32,
     target_h: u32,
     planes: &mut [f32],
-) -> LetterboxGeom {
+) -> Result<LetterboxGeom, ()> {
     let lut = norm_lut();
     let tw = target_w as usize;
     let th = target_h as usize;
@@ -1523,7 +1609,7 @@ fn resize_center_crop_to_planes(
     let (r_plane, rest) = planes.split_at_mut(hw);
     let (g_plane, b_plane) = rest.split_at_mut(hw);
     if target_w != target_h {
-        let resized = resize_pil(src, target_w, target_h);
+        let resized = try_resize_pil(src, target_w, target_h)?;
         for y in 0..th {
             let row = y * tw;
             for x in 0..tw {
@@ -1534,22 +1620,10 @@ fn resize_center_crop_to_planes(
                 b_plane[di] = lut[resized.pix[si + 2] as usize];
             }
         }
-        return LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 };
+        return Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 });
     }
-    let s = target_w;
-    let (mut rw, mut rh);
-    if src.width <= src.height {
-        rw = s;
-        rh = ((s as u64 * src.height as u64) / src.width as u64) as u32;
-    } else {
-        rh = s;
-        rw = ((s as u64 * src.width as u64) / src.height as u64) as u32;
-    }
-    rw = rw.max(s);
-    rh = rh.max(s);
-    let resized = resize_pil(src, rw, rh);
-    let left = round_half_even((rw - s) as f64 / 2.0) as u32;
-    let top = round_half_even((rh - s) as f64 / 2.0) as u32;
+    let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
+    let resized = try_resize_pil(src, rw, rh)?;
     // Out-of-range crop pixels stay 0 (as in the zero-initialized u8 canvas).
     r_plane.fill(0.0);
     g_plane.fill(0.0);
@@ -1571,7 +1645,7 @@ fn resize_center_crop_to_planes(
             b_plane[di] = lut[resized.pix[si + 2] as usize];
         }
     }
-    LetterboxGeom { content_w: target_w, content_h: target_h, left, top }
+    Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left, top })
 }
 
 /// Full profile preprocessing into a caller-provided NCHW f32 buffer (1,3,H,W), which must
@@ -1589,8 +1663,13 @@ pub fn preprocess_for_profile_into(
 ) -> CResult<Prepared> {
     let orig_w = src.width;
     let orig_h = src.height;
-    let (converted, changed) = convert_color(src, dst_color).map_err(|_| {
-        CErr::input_item(log_path.map(|x| x.1 as u32).unwrap_or(0), "color reduction not allowed")
+    let (converted, changed) = try_convert_color(src, dst_color).map_err(|e| match e {
+        ColorConvertError::Reduction => {
+            CErr::input_item(log_path.map(|x| x.1 as u32).unwrap_or(0), "color reduction not allowed")
+        }
+        ColorConvertError::Alloc => {
+            CErr::new(crate::err::Code::EngineUnavailable, "out of memory converting input color")
+        }
     })?;
     let canvas_bytes = (target_w as u64)
         .checked_mul(target_h as u64)
@@ -1621,7 +1700,8 @@ pub fn preprocess_for_profile_into(
         resize_center_crop_to_planes(converted_ref, target_w, target_h, tensor)
     } else {
         letterbox_to_planes(converted_ref, target_w, target_h, tensor)
-    };
+    }
+    .map_err(|_| CErr::new(crate::err::Code::EngineUnavailable, "out of memory preprocessing input image"))?;
     Ok(Prepared {
         h: target_h as usize,
         w: target_w as usize,
@@ -1721,7 +1801,8 @@ pub fn preprocess_for_profile(
         .checked_mul(target_h as usize)
         .and_then(|v| v.checked_mul(3))
         .ok_or_else(|| CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
-    let mut tensor = vec![0f32; elems];
+    let mut tensor: Vec<f32> = crate::alloc::zeroed(elems)
+        .map_err(|_| CErr::new(crate::err::Code::EngineUnavailable, "out of memory allocating input tensor"))?;
     let prepared = preprocess_for_profile_into(src, target_w, target_h, dst_color, task, log_path, &mut tensor)?;
     Ok(PreparedTensor { tensor, prepared })
 }

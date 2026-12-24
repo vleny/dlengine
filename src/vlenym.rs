@@ -1,4 +1,4 @@
-use crate::err::{CErr, CResult};
+use crate::err::{CErr, Code, CResult};
 use crate::manifest::{Manifest, Shell};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
@@ -224,17 +224,37 @@ impl<R: Read + Seek> Container<R> {
             None => return Err(zip::result::ZipError::FileNotFound),
         };
         let mut f = self.archive.by_index(idx)?;
+        let declared = f.size();
         if let Some(max) = max {
-            if f.size() > max {
+            if declared > max {
                 return Err(zip::result::ZipError::InvalidArchive(std::borrow::Cow::Borrowed(
                     "entry exceeds size limit",
                 )));
             }
         }
-        let mut buf = Vec::with_capacity((f.size() as usize).min(16 * 1024 * 1024));
+        // Reserve the declared size up front so decompression never grows the buffer
+        // infallibly; the extra byte absorbs the reader's one-past-the-limit probe that
+        // detects archives whose actual size exceeds the declared size.
+        let cap = usize::try_from(declared)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(zip_oom_error)?;
+        let mut buf = crate::alloc::with_capacity::<u8>(cap).map_err(|_| zip_oom_error())?;
         f.read_to_end(&mut buf)?;
         Ok(buf)
     }
+}
+
+fn zip_oom_error() -> zip::result::ZipError {
+    zip::result::ZipError::Io(std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        "out of memory reading package entry",
+    ))
+}
+
+/// True when a zip error is a failed allocation rather than a malformed archive.
+fn is_oom_zip(e: &zip::result::ZipError) -> bool {
+    matches!(e, zip::result::ZipError::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory)
 }
 
 /// Reject entries whose declared uncompressed size exceeds the per-kind limits.
@@ -264,7 +284,13 @@ pub fn inspect_package(data: Vec<u8>) -> CResult<InspectedPackage> {
     let mut c = Container::open_inspect(data)?;
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
-        .map_err(|e| CErr::package("package", format!("cannot read manifest.json: {e}")))?;
+        .map_err(|e| {
+            if is_oom_zip(&e) {
+                CErr::new(Code::EngineUnavailable, "out of memory reading manifest.json")
+            } else {
+                CErr::package("package", format!("cannot read manifest.json: {e}"))
+            }
+        })?;
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
     let shell: Shell = crate::manifest::parse_shell(&v)?;
@@ -304,7 +330,13 @@ fn load_package_impl<R: Read + Seek>(
     let mut c = Container::open_archive(archive)?;
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
-        .map_err(|e| CErr::package("package", format!("cannot read manifest.json: {e}")))?;
+        .map_err(|e| {
+            if is_oom_zip(&e) {
+                CErr::new(Code::EngineUnavailable, "out of memory reading manifest.json")
+            } else {
+                CErr::package("package", format!("cannot read manifest.json: {e}"))
+            }
+        })?;
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
     let shell = crate::manifest::parse_shell(&v)?;
@@ -317,7 +349,15 @@ fn load_package_impl<R: Read + Seek>(
     }
     let model_onnx = c
         .read_entry_limited("model.onnx", Some(MAX_ONNX_BYTES))
-        .map_err(|e| CErr::package("package", format!("cannot decompress model.onnx: {e}")))?;
+        .map_err(|e| {
+            if is_oom_zip(&e) {
+                CErr::new(Code::EngineUnavailable, "out of memory decompressing model.onnx")
+            } else {
+                CErr::package("package", format!("cannot decompress model.onnx: {e}"))
+            }
+        })?;
+    // The archive bytes are no longer needed once `model.onnx` is extracted.
+    drop(c);
 
     if model_onnx.len() as u64 > MAX_ONNX_BYTES {
         return Err(CErr::package("package", "model.onnx is too large"));
@@ -339,8 +379,6 @@ fn load_package_impl<R: Read + Seek>(
     }
 
     let graph = onnx_check::parse_onnx(&model_onnx, &manifest)?;
-    // The archive bytes are no longer needed once `model.onnx` is extracted and verified.
-    drop(c);
     Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
 }
 
