@@ -1,0 +1,21 @@
+{
+  "id": "apply-orientation-7",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "apply_orientation",
+    "width": 2,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "010203040506",
+    "orientation": 7
+  },
+  "expect": {
+    "result": {
+      "width": 3,
+      "height": 2,
+      "color_format": "GRAY",
+      "pixels_hex": "060402050301"
+    }
+  }
+}

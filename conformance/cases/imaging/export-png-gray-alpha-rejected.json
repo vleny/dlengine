@@ -1,0 +1,16 @@
+{
+  "id": "export-png-gray-alpha-rejected",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_export_image",
+    "data_hex": "89504e470d0a1a0a0000000d4948445200000002000000020804000000d8bfc5af0000001249444154789c63486938c1c060f49f8b110010e002e9972a40fa0000000049454e44ae426082",
+    "ext": "png"
+  },
+  "expect": {
+    "error": {
+      "code": "IMAGE_UNSUPPORTED",
+      "field_path": "data"
+    }
+  }
+}

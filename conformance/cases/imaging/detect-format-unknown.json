@@ -1,0 +1,15 @@
+{
+  "id": "detect-format-unknown",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "detect_format",
+    "data_hex": "00010203"
+  },
+  "expect": {
+    "error": {
+      "code": "IMAGE_UNRECOGNIZED",
+      "field_path": "data"
+    }
+  }
+}
