@@ -55,6 +55,23 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Query a running engine's status via GetSystemInfo
     Status(StatusArgs),
+    /// Pack a local ONNX model and manifest.json into a .vlenym package (offline)
+    Pack(PackArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PackArgs {
+    /// Local ONNX model file to embed as `model.onnx`.
+    #[arg(long, value_name = "PATH")]
+    pub onnx: PathBuf,
+
+    /// Local manifest.json describing the model package.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: PathBuf,
+
+    /// Output `.vlenym` package path.
+    #[arg(short, long, value_name = "PATH")]
+    pub output: PathBuf,
 }
 
 #[derive(Args, Debug, Clone)]
