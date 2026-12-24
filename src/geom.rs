@@ -723,17 +723,39 @@ pub fn letterbox_geom(w: u32, h: u32, target_w: u32, target_h: u32) -> Letterbox
 
 /// OpenCV INTER_LINEAR resize (half-pixel center, clamped edges).
 pub fn resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
-    if dst_w == src.width && dst_h == src.height {
-        return Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
-    }
-    let ch = src.color.channels();
     let mut out = Image::new(dst_w, dst_h, src.color);
+    let stride = dst_w as usize * src.color.channels();
+    resize_opencv_into(src, dst_w, dst_h, &mut out.pix, stride, 0);
+    out
+}
+
+/// Resize `src` into a `dst_w`×`dst_h` region of `dst` starting at byte offset `dst_off`, using
+/// `dst_stride` bytes between destination rows. Produces the same pixels as [`resize_opencv`]
+/// without allocating an intermediate image.
+pub fn resize_opencv_into(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_off: usize,
+) {
+    let ch = src.color.channels();
+    let row_bytes = dst_w as usize * ch;
+    if dst_w == src.width && dst_h == src.height {
+        for j in 0..dst_h as usize {
+            let d = dst_off + j * dst_stride;
+            let s = j * src.width as usize * ch;
+            dst[d..d + row_bytes].copy_from_slice(&src.pix[s..s + row_bytes]);
+        }
+        return;
+    }
     let xs = opencv_samples(src.width as usize, dst_w as usize, ch);
     let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch);
-    for j in 0..dst_h as usize {
-        let yj = &ys[j];
-        for i in 0..dst_w as usize {
-            let s = &xs[i];
+    for (j, yj) in ys.iter().enumerate() {
+        let row = dst_off + j * dst_stride;
+        for (i, s) in xs.iter().enumerate() {
+            let d = row + i * ch;
             for c in 0..ch {
                 let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
                 let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
@@ -742,11 +764,10 @@ pub fn resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
                 let top = p00 * s.omf + p10 * s.f;
                 let bot = p01 * s.omf + p11 * s.f;
                 let v = top * yj.omf + bot * yj.f;
-                out.pix[(j * dst_w as usize + i) * ch + c] = clamp_u8(v);
+                dst[d + c] = clamp_u8(v);
             }
         }
     }
-    out
 }
 
 struct AxisSample {
@@ -780,19 +801,29 @@ fn clamp_u8(v: f64) -> u8 {
     }
 }
 
-/// Letterbox to target canvas: resized content centered, fill 114.
+/// Letterbox to target canvas: resized content centered, fill 114 on the padding border only.
 pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
-    let resized = resize_opencv(src, geom.content_w, geom.content_h);
     let ch = src.color.channels();
+    let tw = target_w as usize;
+    let stride = tw * ch;
     let mut out = Image::new(target_w, target_h, src.color);
-    out.pix.fill(114);
-    for y in 0..geom.content_h as usize {
-        let dst_start = ((geom.top as usize + y) * target_w as usize + geom.left as usize) * ch;
-        let src_start = y * geom.content_w as usize * ch;
-        let len = geom.content_w as usize * ch;
-        out.pix[dst_start..dst_start + len].copy_from_slice(&resized.pix[src_start..src_start + len]);
+    let top = geom.top as usize;
+    let left = geom.left as usize;
+    let cw = geom.content_w as usize;
+    let chh = geom.content_h as usize;
+    // Fill only the padding border; the content region is written directly by the resize.
+    out.pix[..top * stride].fill(114);
+    let bottom_start = (top + chh) * stride;
+    out.pix[bottom_start..].fill(114);
+    let left_bytes = left * ch;
+    let right_start = (left + cw) * ch;
+    for y in top..top + chh {
+        let row = y * stride;
+        out.pix[row..row + left_bytes].fill(114);
+        out.pix[row + right_start..row + stride].fill(114);
     }
+    resize_opencv_into(src, geom.content_w, geom.content_h, &mut out.pix, stride, top * stride + left_bytes);
     (out, geom)
 }
 
@@ -1125,4 +1156,39 @@ pub fn preprocess_for_profile(
         orig_h,
         geom: canvas.geom,
     })
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::*;
+
+    fn reference_letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
+        let geom = letterbox_geom(src.width, src.height, target_w, target_h);
+        let resized = resize_opencv(src, geom.content_w, geom.content_h);
+        let ch = src.color.channels();
+        let mut out = Image::new(target_w, target_h, src.color);
+        out.pix.fill(114);
+        for y in 0..geom.content_h as usize {
+            let dst_start = ((geom.top as usize + y) * target_w as usize + geom.left as usize) * ch;
+            let src_start = y * geom.content_w as usize * ch;
+            let len = geom.content_w as usize * ch;
+            out.pix[dst_start..dst_start + len].copy_from_slice(&resized.pix[src_start..src_start + len]);
+        }
+        (out, geom)
+    }
+
+    #[test]
+    fn letterbox_direct_matches_reference_bit_exact() {
+        for (w, h, tw, th) in [(13, 7, 16, 16), (7, 13, 16, 16), (16, 16, 16, 16), (1, 1, 5, 3), (33, 21, 24, 24)] {
+            let pix: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+            let src = ImageRef { width: w, height: h, color: ColorFormat::Rgb, pix: &pix };
+            let (a, ga) = letterbox(src, tw, th);
+            let (b, gb) = reference_letterbox(src, tw, th);
+            assert_eq!(ga.content_w, gb.content_w);
+            assert_eq!(ga.content_h, gb.content_h);
+            assert_eq!(ga.left, gb.left);
+            assert_eq!(ga.top, gb.top);
+            assert_eq!(a.pix, b.pix, "mismatch for {w}x{h} -> {tw}x{th}");
+        }
+    }
 }
