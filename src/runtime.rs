@@ -11,7 +11,7 @@ use ort::environment::{Environment, GlobalThreadPoolOptions};
 use ort::ep::{ArenaExtendStrategy, CUDA};
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::{DynValue, TensorRef};
 use std::path::{Path, PathBuf};
 
 use std::sync::Mutex;
@@ -733,8 +733,9 @@ pub enum LoadTarget {
     Cuda { ordinal: usize, vram_limit: Option<u64> },
 }
 
-/// Raw graph outputs as `(name, shape, flat_data)` in graph output order.
-pub type RawOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
+/// Raw graph outputs as `(name, value)` in graph output order. The values stay owned by the
+/// caller so downstream consumers can read tensor data without copying it.
+pub type RawOutputs = Vec<(String, DynValue)>;
 
 impl Backend {
     /// Load an ONNX model on an explicit target device and run one warmup pass at
@@ -816,7 +817,7 @@ impl Backend {
     }
 
     /// Run a raw forward pass with a flat NCHW `f32` tensor and return every graph output as
-    /// `(name, shape, flat_data)` in graph output order.
+    /// `(name, value)` in graph output order, without copying tensor data.
     pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<RawOutputs> {
         if let Some(ordinal) = self.device.ordinal {
             set_current_cuda_device(ordinal);
@@ -824,20 +825,16 @@ impl Backend {
         let shape_i64: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let tensor = TensorRef::from_array_view((shape_i64, input))
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create input tensor: {e}")))?;
-        let outputs = self
+        let mut outputs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => tensor])
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")))?;
         let mut out = Vec::with_capacity(self.output_names.len());
         for name in &self.output_names {
             let value = outputs
-                .get(name.as_str())
+                .remove(name.as_str())
                 .ok_or_else(|| CErr::new(Code::EngineUnavailable, format!("Output '{name}' not found")))?;
-            let (shape, data) = value
-                .try_extract_tensor::<f32>()
-                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to extract output: {e}")))?;
-            let shape_usize: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-            out.push((name.clone(), shape_usize, data.to_vec()));
+            out.push((name.clone(), value));
         }
         Ok(out)
     }
