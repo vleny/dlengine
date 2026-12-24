@@ -261,7 +261,7 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 - 模型状态名：`loading`、`warming`、`ready`、`idle`、`error`、`unknown`；`last_error.reason` 为 `package` / `backend` / `unknown`。
 - 连接与 RPC 超时均为 5 秒；仅支持明文 TCP，描述符要求 TLS 或使用 unix 传输时给出明确错误。
 - 引擎未运行或无法连接时 stderr 输出 `dlengine: ...` 并以 exit 1 退出（端点文件不存在、描述符非法、连接失败、RPC 错误分别给出不同提示）。
-- 退出码：0 查询成功；1 端点文件缺失/非法、连接失败、RPC 错误或输出写入失败；2 参数错误。
+- 退出码：0 查询成功；1 端点文件缺失/非法、连接失败、RPC 错误或输出写入失败；2 参数错误（含 `--endpoint`/环境变量端点路径非绝对路径）。
 
 ### 环境变量
 

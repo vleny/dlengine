@@ -272,8 +272,10 @@ async fn fetch_status(url: String) -> Result<pb::GetSystemInfoResponse, String> 
         .map_err(|e| format!("GetSystemInfo failed: {}: {}", e.code(), e.message()))
 }
 
-fn run_inner(args: &StatusArgs) -> Result<String, String> {
-    let path = match &args.endpoint {
+/// Resolve the descriptor path from `--endpoint` or the server's path rules. Failures here are
+/// argument/path validation errors (exit 2, same as the server).
+fn resolve_status_path(args: &StatusArgs) -> Result<PathBuf, String> {
+    match &args.endpoint {
         Some(p) => {
             if !p.is_absolute() {
                 return Err(format!(
@@ -281,27 +283,38 @@ fn run_inner(args: &StatusArgs) -> Result<String, String> {
                     p.display()
                 ));
             }
-            p.clone()
+            Ok(p.clone())
         }
-        None => resolve_endpoint_path()?,
-    };
-    let url = endpoint_url(&path)?;
+        None => resolve_endpoint_path(),
+    }
+}
+
+fn run_inner(path: &Path, json: bool) -> Result<String, String> {
+    let url = endpoint_url(path)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start async runtime: {e}"))?;
     let info = rt.block_on(fetch_status(url))?;
     let out = status_output(&info);
-    if args.json {
+    if json {
         Ok(format!("{}\n", render_json(&out)?))
     } else {
         Ok(render_text(&out))
     }
 }
 
-/// Run the `status` subcommand and return the process exit code.
+/// Run the `status` subcommand and return the process exit code: 2 for invalid endpoint path
+/// arguments, 1 for runtime failures (descriptor missing/invalid, connection, RPC, output).
 pub fn run_status(args: &StatusArgs) -> i32 {
-    match run_inner(args) {
+    let path = match resolve_status_path(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("dlengine: {e}");
+            return 2;
+        }
+    };
+    match run_inner(&path, args.json) {
         Ok(s) => match write_stdout(&s) {
             Ok(()) => 0,
             Err(e) => {
@@ -361,6 +374,13 @@ mod tests {
         });
         let err = tcp_url_from_descriptor(&unix).unwrap_err();
         assert!(err.contains("unix"), "{err}");
+    }
+
+    #[test]
+    fn relative_endpoint_path_is_a_usage_error() {
+        let args = StatusArgs { endpoint: Some(PathBuf::from("relative/engine-endpoint.json")), json: false };
+        let err = resolve_status_path(&args).unwrap_err();
+        assert!(err.contains("ENDPOINT_PATH_INVALID"), "{err}");
     }
 
     #[test]
