@@ -867,8 +867,7 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
         return Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
     }
     let ch = src.color.channels();
-    let mut cur = Image { width: src.width, height: src.height, color: src.color, pix: src.pix.to_vec() };
-    if dst_w != src.width {
+    let inter = if dst_w != src.width {
         let plan = pil_plan(src.width as usize, dst_w as usize, ch);
         let mut inter = Image::new(dst_w, src.height, src.color);
         let sw = src.width as usize;
@@ -888,13 +887,19 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
                 }
             }
         }
-        cur = inter;
-    }
+        Some(inter)
+    } else {
+        None
+    };
     if dst_h != src.height {
-        let w = cur.width as usize;
+        let (cur_w, cur_pix): (u32, &[u8]) = match &inter {
+            Some(im) => (im.width, im.pix.as_slice()),
+            None => (src.width, src.pix),
+        };
+        let w = cur_w as usize;
         let row_stride = w * ch;
-        let plan = pil_plan(cur.height as usize, dst_h as usize, row_stride);
-        let mut out = Image::new(cur.width, dst_h, src.color);
+        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride);
+        let mut out = Image::new(cur_w, dst_h, src.color);
         for y in 0..dst_h as usize {
             let dst_row = &mut out.pix[y * row_stride..(y + 1) * row_stride];
             for x in 0..w {
@@ -902,7 +907,7 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
                 for t in &plan.taps[plan.offsets[y]..plan.offsets[y + 1]] {
                     let p = t.off + x * ch;
                     for c in 0..ch {
-                        sums[c] += cur.pix[p + c] as i64 * t.w as i64;
+                        sums[c] += cur_pix[p + c] as i64 * t.w as i64;
                     }
                 }
                 for c in 0..ch {
@@ -910,9 +915,9 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
                 }
             }
         }
-        cur = out;
+        return out;
     }
-    cur
+    inter.expect("width differs when height is unchanged")
 }
 
 /// Result of classification Resize + CenterCrop, including the crop offsets.
