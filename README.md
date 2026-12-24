@@ -206,7 +206,3 @@ just build
 | `just package [12\|13]` | 打包自包含的 `dist/*.zip` |
 | `just release` | 打包两个变体并上传到 GitHub 草稿 Release |
 | `just clean` | 删除 `target/` 与 `dist/` |
-
-## 许可
-
-AGPL-3.0-only
