@@ -193,6 +193,7 @@ just build
 
 - 仅监听 loopback 明文 TCP（`127.0.0.1` 或 `::1`）；非回环地址拒绝启动（exit 1）；不支持 TLS。
 - `RegisterShmPool` 与 shm 载荷仅接受回环连接。`RegisterShmPool` 由运行时传输层调用，业务调用方不得直接调用。
+- 运行时不发起任何外部网络请求：不下载依赖、模型或 ONNX Runtime，不检查更新；模型仅来自本地路径或流式上传的 `.vlenym` 包，ONNX external data 一律拒绝。构建期 `just` 首次获取 ONNX Runtime 时会从 GitHub 下载并校验 SHA-256，之后复用本地缓存（`DLENGINE_ORT_CACHE` 可指定缓存目录）。
 
 ## 系统信息与上限
 
