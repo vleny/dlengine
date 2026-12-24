@@ -2887,19 +2887,32 @@ fn run_inference(
             postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
     } else {
+        // Reuse one tensor buffer across items instead of allocating per item. Apply the same
+        // 512 MiB canvas guard as preprocessing before allocating it.
+        let per = per_item_elems
+            .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
+            .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+        let mut scratch = vec![0f32; per];
         for (i, item) in prepared.items.iter().enumerate() {
             let t0 = Instant::now();
             let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
-                .map_err(|mut e| {
-                    e.item_index = Some(i as u32);
-                    e
-                })?;
+            geom::preprocess_for_profile_into(
+                img,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                Some((request_id, i)),
+                &mut scratch,
+            )
+            .map_err(|mut e| {
+                e.item_index = Some(i as u32);
+                e
+            })?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let t0 = Instant::now();
-            let outs = run_session(guard.backend(), &p.tensor, &[1, 3, target_h as usize, target_w as usize])?;
+            let outs = run_session(guard.backend(), &scratch, &[1, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            drop(p);
             let mapped = map_outputs(slot, &outs)?;
             let t0 = Instant::now();
             results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
@@ -2962,12 +2975,19 @@ fn preprocess_batch(
     if workers <= 1 {
         for (i, item) in items.iter().enumerate() {
             let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
-                .map_err(|mut e| {
-                    e.item_index = Some(i as u32);
-                    e
-                })?;
-            buf[i * per..(i + 1) * per].copy_from_slice(&p.tensor);
+            geom::preprocess_for_profile_into(
+                img,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                Some((request_id, i)),
+                &mut buf[i * per..(i + 1) * per],
+            )
+            .map_err(|mut e| {
+                e.item_index = Some(i as u32);
+                e
+            })?;
         }
         return Ok(());
     }
@@ -2986,12 +3006,19 @@ fn preprocess_batch(
                 for (k, item) in items.iter().enumerate() {
                     let i = start + k;
                     let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-                    let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
-                        .map_err(|mut e| {
-                            e.item_index = Some(i as u32);
-                            (i, e)
-                        })?;
-                    region[k * per..(k + 1) * per].copy_from_slice(&p.tensor);
+                    geom::preprocess_for_profile_into(
+                        img,
+                        target_w,
+                        target_h,
+                        dst_color,
+                        task,
+                        Some((request_id, i)),
+                        &mut region[k * per..(k + 1) * per],
+                    )
+                    .map_err(|mut e| {
+                        e.item_index = Some(i as u32);
+                        (i, e)
+                    })?;
                 }
                 Ok(())
             }));
