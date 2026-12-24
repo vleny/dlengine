@@ -102,7 +102,7 @@ just build
   - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
 - **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。
 - **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
-- proto 中的 `MODEL_STATE_WARMING` 当前实现未赋值。
+- `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 
 ## 推理
 
