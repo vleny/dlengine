@@ -893,13 +893,92 @@ fn clamp_u8(v: f64) -> u8 {
     }
 }
 
-/// Letterbox to target canvas: resized content centered, fill 114 on the padding border only.
-pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
+/// Whether `src` can be mapped to `dst` by the color fallback (same format, RGB↔BGR swap,
+/// or Gray broadcast to RGB/BGR). RGB/BGR → GRAY reduction is rejected.
+fn color_fallback_allowed(src: ColorFormat, dst: ColorFormat) -> bool {
+    use ColorFormat::*;
+    src == dst || matches!((src, dst), (Gray, Rgb) | (Gray, Bgr) | (Rgb, Bgr) | (Bgr, Rgb))
+}
+
+/// Source channel index that provides destination channel `dst_c` after the color fallback.
+#[inline]
+fn map_src_channel(src: ColorFormat, dst: ColorFormat, dst_c: usize) -> usize {
+    match (src, dst) {
+        (ColorFormat::Gray, _) => 0,
+        (ColorFormat::Rgb, ColorFormat::Bgr) | (ColorFormat::Bgr, ColorFormat::Rgb) => 2 - dst_c,
+        _ => dst_c,
+    }
+}
+
+/// Resize `src` into a `dst_w`×`dst_h` region of `dst` while mapping channels from
+/// `src.color` to `dst_color` on read (no intermediate converted image). The arithmetic is the
+/// same as converting first and then calling [`resize_opencv_into`], so results are
+/// bit-identical.
+fn resize_mapped_into(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    dst_color: ColorFormat,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_off: usize,
+) {
+    if src.color == dst_color {
+        resize_opencv_into(src, dst_w, dst_h, dst, dst_stride, dst_off);
+        return;
+    }
+    let sch = src.color.channels();
+    let dch = dst_color.channels();
+    if dst_w == src.width && dst_h == src.height {
+        for j in 0..dst_h as usize {
+            let d = dst_off + j * dst_stride;
+            let s = j * src.width as usize * sch;
+            for i in 0..dst_w as usize {
+                for c in 0..dch {
+                    dst[d + i * dch + c] = src.pix[s + i * sch + map_src_channel(src.color, dst_color, c)];
+                }
+            }
+        }
+        return;
+    }
+    let xs = opencv_samples(src.width as usize, dst_w as usize, sch);
+    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * sch);
+    for (j, yj) in ys.iter().enumerate() {
+        let row = dst_off + j * dst_stride;
+        for (i, s) in xs.iter().enumerate() {
+            let d = row + i * dch;
+            for c in 0..dch {
+                let sc = map_src_channel(src.color, dst_color, c);
+                let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
+                let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
+                let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
+                let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
+                let top = p00 * s.omf + p10 * s.f;
+                let bot = p01 * s.omf + p11 * s.f;
+                let v = top * yj.omf + bot * yj.f;
+                dst[d + c] = clamp_u8(v);
+            }
+        }
+    }
+}
+
+/// Letterbox to `dst_color` with the color fallback fused into the resize sampling, so no
+/// full-size converted copy is allocated. Returns `ColorReduction` when the mapping is not
+/// allowed.
+fn letterbox_with_color(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+) -> Result<(Image, LetterboxGeom), PreprocessError> {
+    if !color_fallback_allowed(src.color, dst_color) {
+        return Err(PreprocessError::ColorReduction);
+    }
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
-    let ch = src.color.channels();
+    let dch = dst_color.channels();
     let tw = target_w as usize;
-    let stride = tw * ch;
-    let mut out = Image::new(target_w, target_h, src.color);
+    let stride = tw * dch;
+    let mut out = Image::new(target_w, target_h, dst_color);
     let top = geom.top as usize;
     let left = geom.left as usize;
     let cw = geom.content_w as usize;
@@ -908,15 +987,28 @@ pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, Let
     out.pix[..top * stride].fill(114);
     let bottom_start = (top + chh) * stride;
     out.pix[bottom_start..].fill(114);
-    let left_bytes = left * ch;
-    let right_start = (left + cw) * ch;
+    let left_bytes = left * dch;
+    let right_start = (left + cw) * dch;
     for y in top..top + chh {
         let row = y * stride;
         out.pix[row..row + left_bytes].fill(114);
         out.pix[row + right_start..row + stride].fill(114);
     }
-    resize_opencv_into(src, geom.content_w, geom.content_h, &mut out.pix, stride, top * stride + left_bytes);
-    (out, geom)
+    resize_mapped_into(
+        src,
+        geom.content_w,
+        geom.content_h,
+        dst_color,
+        &mut out.pix,
+        stride,
+        top * stride + left_bytes,
+    );
+    Ok((out, geom))
+}
+
+/// Letterbox to target canvas: resized content centered, fill 114 on the padding border only.
+pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
+    letterbox_with_color(src, target_w, target_h, src.color).expect("same-color letterbox is always allowed")
 }
 
 // ---------- PIL-style bilinear resize (torchvision T.Resize BILINEAR) ----------
@@ -1156,6 +1248,8 @@ pub struct Canvas {
 }
 
 /// Color fallback + Profile resize/crop/letterbox to the target canvas (no tensor wrapping).
+/// For letterbox tasks the color fallback is fused into the resize sampling, so no full-size
+/// converted copy is allocated; classification keeps the explicit conversion path.
 pub fn preprocess_canvas(
     src: ImageRef<'_>,
     target_w: u32,
@@ -1163,8 +1257,11 @@ pub fn preprocess_canvas(
     dst_color: ColorFormat,
     task: Task,
 ) -> Result<Canvas, PreprocessError> {
-    let (converted, changed) =
-        convert_color(src, dst_color).map_err(|_| PreprocessError::ColorReduction)?;
+    // Color reduction is rejected before any canvas size check, matching the conversion-first
+    // error precedence.
+    if !color_fallback_allowed(src.color, dst_color) {
+        return Err(PreprocessError::ColorReduction);
+    }
     // Validate the profile canvas before allocating: a manifest may declare up to 65536x65536,
     // which would otherwise try to allocate tens of GiB for one tensor.
     let canvas_bytes = (target_w as u64)
@@ -1174,17 +1271,18 @@ pub fn preprocess_canvas(
     if canvas_bytes > 512 * 1024 * 1024 {
         return Err(PreprocessError::CanvasTooLarge);
     }
-    let converted_ref = ImageRef::new(src.width, src.height, dst_color, &converted);
-    let (image, geom) = if task == Task::Classification {
+    let changed = src.color != dst_color;
+    if task == Task::Classification {
+        let (converted, _) =
+            convert_color(src, dst_color).map_err(|_| PreprocessError::ColorReduction)?;
+        let converted_ref = ImageRef::new(src.width, src.height, dst_color, &converted);
         let cc = resize_center_crop_with_offset(converted_ref, target_w, target_h);
-        (
-            cc.image,
-            LetterboxGeom { content_w: target_w, content_h: target_h, left: cc.crop_left, top: cc.crop_top },
-        )
+        let geom = LetterboxGeom { content_w: target_w, content_h: target_h, left: cc.crop_left, top: cc.crop_top };
+        Ok(Canvas { image: cc.image, geom, converted: changed })
     } else {
-        letterbox(converted_ref, target_w, target_h)
-    };
-    Ok(Canvas { image, geom, converted: changed })
+        let (image, geom) = letterbox_with_color(src, target_w, target_h, dst_color)?;
+        Ok(Canvas { image, geom, converted: changed })
+    }
 }
 
 /// Geometry info produced by profile preprocessing.
@@ -1467,6 +1565,48 @@ mod letterbox_tests {
             assert_eq!(ga.left, gb.left);
             assert_eq!(ga.top, gb.top);
             assert_eq!(a.pix, b.pix, "mismatch for {w}x{h} -> {tw}x{th}");
+        }
+    }
+
+    #[test]
+    fn letterbox_color_fallback_matches_convert_then_letterbox_bit_exact() {
+        let cases: [(ColorFormat, ColorFormat); 4] = [
+            (ColorFormat::Rgb, ColorFormat::Bgr),
+            (ColorFormat::Bgr, ColorFormat::Rgb),
+            (ColorFormat::Gray, ColorFormat::Rgb),
+            (ColorFormat::Gray, ColorFormat::Bgr),
+        ];
+        for (src_color, dst_color) in cases {
+            for (w, h, tw, th) in [(13, 7, 16, 16), (7, 13, 16, 16), (16, 16, 16, 16), (1, 1, 5, 3), (33, 21, 24, 24)] {
+                let n = (w * h) as usize * src_color.channels();
+                let pix: Vec<u8> = (0..n).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                let src = ImageRef { width: w, height: h, color: src_color, pix: &pix };
+                let (converted, changed) = convert_color(src, dst_color).unwrap();
+                assert!(changed);
+                let converted_ref = ImageRef { width: w, height: h, color: dst_color, pix: &converted };
+                let (expected, g_expected) = letterbox(converted_ref, tw, th);
+                let (got, g_got) = letterbox_with_color(src, tw, th, dst_color).unwrap();
+                assert_eq!(g_got.content_w, g_expected.content_w);
+                assert_eq!(g_got.content_h, g_expected.content_h);
+                assert_eq!(g_got.left, g_expected.left);
+                assert_eq!(g_got.top, g_expected.top);
+                assert_eq!(
+                    got.pix, expected.pix,
+                    "mismatch for {src_color:?}->{dst_color:?} {w}x{h} -> {tw}x{th}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn letterbox_color_reduction_is_rejected() {
+        for src_color in [ColorFormat::Rgb, ColorFormat::Bgr] {
+            let pix = vec![1u8; 4 * 4 * 3];
+            let src = ImageRef { width: 4, height: 4, color: src_color, pix: &pix };
+            assert!(matches!(
+                letterbox_with_color(src, 8, 8, ColorFormat::Gray),
+                Err(PreprocessError::ColorReduction)
+            ));
         }
     }
 }
