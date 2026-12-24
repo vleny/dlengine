@@ -50,17 +50,20 @@ clean:
 [script('sh', '-eu')]
 [windows]
 package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
-    case "{{ cuda }}" in
+    cuda="$1"
+    vc="$2"
+    version={{ quote(version) }}
+    case "$cuda" in
         12|13) ;;
-        *) echo "unsupported CUDA variant '{{ cuda }}': use 12 or 13" >&2; exit 1 ;;
+        *) echo "unsupported CUDA variant '$cuda': use 12 or 13" >&2; exit 1 ;;
     esac
-    case "{{ vc }}" in
+    case "$vc" in
         0|1) ;;
-        *) echo "unsupported VC++ runtime option '{{ vc }}': use 0 or 1" >&2; exit 1 ;;
+        *) echo "unsupported VC++ runtime option '$vc': use 0 or 1" >&2; exit 1 ;;
     esac
     cargo build --release --locked
 
-    name="dlengine-{{ version }}-windows-x64-cuda{{ cuda }}"
+    name="dlengine-${version}-windows-x64-cuda${cuda}"
     stage="dist/${name}"
     rm -rf -- "$stage"
     mkdir -p "$stage"
@@ -70,7 +73,7 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
 
     # ONNX Runtime imports the VC++ 143 runtime. By default the host provides it via the
     # Visual C++ Redistributable; `vc=1` ships it app-local from the VS install.
-    if [ "{{ vc }}" = "1" ]; then
+    if [ "$vc" = "1" ]; then
         vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
         if [ ! -f "$vswhere" ]; then
             echo "vswhere.exe not found at $vswhere; install Visual Studio Build Tools" >&2
@@ -91,8 +94,12 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
         done
     fi
 
-    rm -f -- "dist/${name}.zip"
     tar_exe="/c/Windows/System32/tar.exe"
+    if [ ! -x "$tar_exe" ]; then
+        echo "$tar_exe not found" >&2
+        exit 1
+    fi
+    rm -f -- "dist/${name}.zip"
     "$tar_exe" -a -cf "dist/${name}.zip" -C dist "$name"
     echo "dist/${name}.zip"
 
@@ -100,54 +107,109 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
 [group('release')]
 [script('sh', '-eu')]
 release vc="0":
-    case "{{ vc }}" in
+    vc="$1"
+    version={{ quote(version) }}
+    supported_versions={{ quote(supported_versions) }}
+    case "$vc" in
         0|1) ;;
-        *) echo "unsupported VC++ runtime option '{{ vc }}': use 0 or 1" >&2; exit 1 ;;
+        *) echo "unsupported VC++ runtime option '$vc': use 0 or 1" >&2; exit 1 ;;
     esac
-    tag="v{{ version }}"
-    just package 13 "{{ vc }}"
-    just package 12 "{{ vc }}"
-    (cd dist && sha256sum \
-        "dlengine-{{ version }}-windows-x64-cuda13.zip" \
-        "dlengine-{{ version }}-windows-x64-cuda12.zip" > SHA256SUMS)
+    tag="v${version}"
+    just package 13 "$vc"
+    just package 12 "$vc"
+    zip13="dlengine-${version}-windows-x64-cuda13.zip"
+    zip12="dlengine-${version}-windows-x64-cuda12.zip"
+    for zip in "$zip13" "$zip12"; do
+        if [ ! -s "dist/$zip" ]; then
+            echo "missing release asset dist/$zip" >&2
+            exit 1
+        fi
+    done
+    (
+        cd dist
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$zip13" "$zip12" > SHA256SUMS.tmp
+        elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$zip13" "$zip12" > SHA256SUMS.tmp
+        else
+            echo "neither sha256sum nor shasum found" >&2
+            exit 1
+        fi
+        mv -f SHA256SUMS.tmp SHA256SUMS
+    )
     if ! gh release view "$tag" >/dev/null 2>&1; then
-        gh release create "$tag" --draft --verify-tag --title "dlengine {{ version }}" --notes "{{ supported_versions }}" --generate-notes
+        gh release create "$tag" --draft --verify-tag --title "dlengine ${version}" \
+            --notes "$supported_versions" --generate-notes
     fi
     gh release upload "$tag" --clobber \
         dist/SHA256SUMS \
-        "dist/dlengine-{{ version }}-windows-x64-cuda13.zip" \
-        "dist/dlengine-{{ version }}-windows-x64-cuda12.zip"
+        "dist/$zip13" \
+        "dist/$zip12"
     echo "Uploaded assets to release $tag; publish with: gh release edit $tag --draft=false"
 
 # Fetch the pinned official ONNX Runtime GPU zip on the first build, verify its SHA-256,
-# extract the three runtime DLLs into the shared user cache and copy them into `dir` when
-# changed. Later builds and releases reuse the cache without downloading again.
+# extract the three runtime DLLs into the shared user cache (recording their SHA-256 in
+# SHA256SUMS) and copy them into `dir` when missing or changed. Cached and staged DLLs are
+# verified against the recorded checksums on every build; the cache is rebuilt from the
+# verified archive only when it is missing or fails verification.
 [private]
 [script('sh', '-eu')]
 _ort_dlls dir cuda:
+    dir="$1"
+    cuda="$2"
     sha256_of() {
         if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$1" | awk '{print $1}'
+            out=$(sha256sum "$1") || return 1
+        elif command -v shasum >/dev/null 2>&1; then
+            out=$(shasum -a 256 "$1") || return 1
         else
-            shasum -a 256 "$1" | awk '{print $1}'
+            echo "neither sha256sum nor shasum found" >&2
+            exit 1
         fi
+        printf '%s\n' "${out%% *}"
     }
 
-    case "{{ cuda }}" in
+    case "$cuda" in
         13) expected="caa79b622b24861cfd8f0ad91d3e17eedad7dfc1bb9b23f6bdff70fa5a0f2351" ;;
         12) expected="11b2ee6bc3c25b559503ec52eca14515d6e38dc4c532cc3017644b0f01d83a39" ;;
-        *) echo "unsupported CUDA variant '{{ cuda }}': use 12 or 13" >&2; exit 1 ;;
+        *) echo "unsupported CUDA variant '$cuda': use 12 or 13" >&2; exit 1 ;;
     esac
 
-    version="{{ ort_version }}"
+    ort_version={{ quote(ort_version) }}
+    dlls="onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll"
     cache_root="${VLENY_ORT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dlengine/ort}"
     if command -v cygpath >/dev/null 2>&1; then
         cache_root=$(cygpath -u "$cache_root")
     fi
-    cache="${cache_root}/cuda{{ cuda }}-${version}"
-    if [ ! -f "$cache/.complete" ] || [ ! -s "$cache/onnxruntime.dll" ] || \
-        [ ! -s "$cache/onnxruntime_providers_shared.dll" ] || \
-        [ ! -s "$cache/onnxruntime_providers_cuda.dll" ]; then
+    cache="${cache_root}/cuda${cuda}-${ort_version}"
+
+    cached_sha256() {
+        awk -v f="$1" '$2 == f { print $1; exit }' "$cache/SHA256SUMS"
+    }
+
+    cache_valid() {
+        [ -f "$cache/.complete" ] || return 1
+        if [ ! -f "$cache/SHA256SUMS" ]; then
+            # Cache created before checksums were recorded: keep it (it came from the
+            # verified archive) and record checksums for corruption checks from now on.
+            for dll in $dlls; do
+                [ -s "$cache/$dll" ] || return 1
+            done
+            : > "$cache/SHA256SUMS.tmp.$$"
+            for dll in $dlls; do
+                printf '%s  %s\n' "$(sha256_of "$cache/$dll")" "$dll" >> "$cache/SHA256SUMS.tmp.$$"
+            done
+            mv -f "$cache/SHA256SUMS.tmp.$$" "$cache/SHA256SUMS"
+        fi
+        for dll in $dlls; do
+            [ -s "$cache/$dll" ] || return 1
+            want=$(cached_sha256 "$dll")
+            [ -n "$want" ] || return 1
+            [ "$(sha256_of "$cache/$dll")" = "$want" ] || return 1
+        done
+    }
+
+    if ! cache_valid; then
         mkdir -p "$cache"
         if [ -x "/c/Windows/System32/tar.exe" ]; then
             tar_exe="/c/Windows/System32/tar.exe"
@@ -158,10 +220,11 @@ _ort_dlls dir cuda:
             exit 1
         fi
         tmp="$(mktemp -d "${TMPDIR:-/tmp}/dlengine-ort.XXXXXX")"
-        trap 'rm -rf "$tmp"' EXIT
+        sums=""
+        trap 'rm -rf -- "$tmp"; [ -z "$sums" ] || rm -f -- "$sums"; rm -f -- "$cache"/*.tmp.$$' EXIT
         archive="$tmp/onnxruntime.zip"
-        url="https://github.com/microsoft/onnxruntime/releases/download/v${version}/onnxruntime-win-x64-gpu_cuda{{ cuda }}-${version}.zip"
-        echo "Downloading ONNX Runtime ${version} (CUDA {{ cuda }}): $url"
+        url="https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/onnxruntime-win-x64-gpu_cuda${cuda}-${ort_version}.zip"
+        echo "Downloading ONNX Runtime ${ort_version} (CUDA ${cuda}): $url"
         curl -fL --retry 3 --retry-delay 2 -o "$archive" "$url"
         got=$(sha256_of "$archive")
         if [ "$got" != "$expected" ]; then
@@ -173,30 +236,43 @@ _ort_dlls dir cuda:
             --include '*/lib/onnxruntime.dll' \
             --include '*/lib/onnxruntime_providers_shared.dll' \
             --include '*/lib/onnxruntime_providers_cuda.dll'
-        for dll in onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll; do
+        sums="$cache/SHA256SUMS.tmp.$$"
+        : > "$sums"
+        for dll in $dlls; do
             found=$(find "$tmp/extract" -type f -name "$dll" | head -n1)
-            if [ -z "$found" ]; then
+            if [ -z "$found" ] || [ ! -s "$found" ]; then
                 echo "$dll not found in $url" >&2
                 exit 1
             fi
             cp "$found" "$cache/$dll.tmp.$$"
             mv -f "$cache/$dll.tmp.$$" "$cache/$dll"
+            printf '%s  %s\n' "$(sha256_of "$cache/$dll")" "$dll" >> "$sums"
         done
+        mv -f "$sums" "$cache/SHA256SUMS"
+        sums=""
         : > "$cache/.complete"
-        rm -rf "$tmp"
+        rm -rf -- "$tmp"
         trap - EXIT
     fi
 
-    want="cuda{{ cuda }}-${version}"
-    stamp="{{ dir }}/.dlengine-ort"
-    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] && \
-        [ -s "{{ dir }}/onnxruntime.dll" ] && \
-        [ -s "{{ dir }}/onnxruntime_providers_shared.dll" ] && \
-        [ -s "{{ dir }}/onnxruntime_providers_cuda.dll" ]; then
-        exit 0
-    fi
-    mkdir -p "{{ dir }}"
-    for dll in onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll; do
-        cp "$cache/$dll" "{{ dir }}/$dll"
+    want="cuda${cuda}-${ort_version}"
+    mkdir -p "$dir"
+    for dll in $dlls; do
+        want_dll=$(cached_sha256 "$dll")
+        if [ -z "$want_dll" ]; then
+            echo "missing checksum for $dll in $cache/SHA256SUMS" >&2
+            exit 1
+        fi
+        if [ -s "$dir/$dll" ] && [ "$(sha256_of "$dir/$dll")" = "$want_dll" ]; then
+            continue
+        fi
+        cp "$cache/$dll" "$dir/$dll.tmp.$$"
+        if [ "$(sha256_of "$dir/$dll.tmp.$$")" != "$want_dll" ]; then
+            rm -f -- "$dir/$dll.tmp.$$"
+            echo "SHA-256 mismatch staging $dll into $dir" >&2
+            exit 1
+        fi
+        mv -f "$dir/$dll.tmp.$$" "$dir/$dll"
     done
-    printf '%s\n' "$want" > "$stamp"
+    printf '%s\n' "$want" > "$dir/.dlengine-ort.tmp.$$"
+    mv -f "$dir/.dlengine-ort.tmp.$$" "$dir/.dlengine-ort"

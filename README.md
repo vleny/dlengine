@@ -320,7 +320,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 ## 开发
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)。
-- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）；之后的每次编译、调试、发布、`just clean` 与切换 worktree 都直接复用缓存，不会重复下载。
+- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）并记录三个 DLL 的 SHA-256（`SHA256SUMS`）；之后每次构建都会校验缓存与 exe 同目录的 DLL，缺失或被改动时从缓存重新暂存，缓存本身校验失败才重新下载。`just clean` 与切换 worktree 直接复用缓存，不会重复下载。
 
 | 命令 | 作用 |
 |---|---|
@@ -331,3 +331,9 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `just package [12\|13] [0\|1]` | 打包 `dist/*.zip`（含 ONNX Runtime，`vc=1` 时附带 VC++ 运行库） |
 | `just release [0\|1]` | 打包两个变体并上传到 GitHub 草稿 Release |
 | `just clean` | 删除 `target/` 与 `dist/` |
+
+### CI 与发布
+
+- `.github/workflows/release.yml`：PR 与 main 推送在 `ubuntu-latest`、`windows-latest` 双平台运行 clippy（`-D warnings`）、build 与 test，另用 1.92 工具链验证 MSRV（`cargo check --all-targets --locked`）并运行 `cargo audit`（仅已知漏洞阻断，unmaintained/unsound/yanked 只告警）；PR 的新推送会取消同一 PR 的旧运行，main 与 tag 发布不取消。
+- 推送 `v*` tag：Windows 上校验 tag 与 `Cargo.toml` 版本一致，`just check`、`just test` 通过后由 `just release` 打包并上传，再发布 Release。
+- CI 需要外网拉取工具链、crate 与 RustSec 公告库；引擎运行时与离线约束不变。
