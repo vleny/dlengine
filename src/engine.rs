@@ -1524,6 +1524,10 @@ impl Engine {
     /// model stays `Ready`; busy replicas and replicas held by a guard are skipped. The VRAM
     /// accounting is released after the backend sessions are dropped.
     pub fn reclaim_idle_replicas(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
+        // Do not start new teardown/CUDA synchronization work once graceful shutdown has begun.
+        if self.is_shutting_down() {
+            return;
+        }
         let Some(ttl) = self.policy.replica_idle_ttl else { return };
         // Never block a request on a residency change in progress; the next tick retries.
         let _residency = match self.residency_lock.try_lock() {

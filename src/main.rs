@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 const ENDPOINT_VERSION: u32 = 1;
 const PROTO_PACKAGE: &str = "dl.engine.v1";
+/// Upper bound for waiting on leftover blocking tasks when dropping the Tokio runtime after the
+/// graceful drain deadline has passed.
+const SHUTDOWN_RUNTIME_DRAIN: Duration = Duration::from_secs(1);
 
 /// Resolve the endpoint descriptor path: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform
 /// default. Every source must yield an absolute path; errors carry `ENDPOINT_PATH_INVALID(path)`.
@@ -279,6 +282,9 @@ fn main() {
         }
     };
     rt.block_on(async_main(cli, endpoint_path));
+    // After the drain grace deadline, remaining blocking tasks may be stuck in ONNX Runtime or
+    // CUDA calls that cannot be cancelled; bound runtime teardown so they cannot hang exit.
+    rt.shutdown_timeout(SHUTDOWN_RUNTIME_DRAIN);
 }
 
 async fn async_main(cli: Cli, endpoint_path: PathBuf) {
@@ -310,31 +316,45 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     }
     let engine = Engine::new_with_device(cli.device.clone());
     let reclaimer_engine = engine.clone();
-    tokio::spawn(async move {
+    let (reclaim_stop, mut reclaim_stop_rx) = tokio::sync::watch::channel(false);
+    let reclaimer = tokio::spawn(async move {
         let Some(ttl) = reclaimer_engine.policy.replica_idle_ttl else { return };
         let period = (ttl / 2).clamp(Duration::from_millis(200), Duration::from_secs(10));
         loop {
-            tokio::time::sleep(period).await;
+            tokio::select! {
+                _ = tokio::time::sleep(period) => {}
+                _ = reclaim_stop_rx.changed() => return,
+            }
             if reclaimer_engine.is_shutting_down() {
                 return;
             }
             let engine = reclaimer_engine.clone();
-            let _ = tokio::task::spawn_blocking(move || engine.reclaim_all_idle_replicas()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _work = engine.begin_work();
+                engine.reclaim_all_idle_replicas();
+            })
+            .await;
         }
     });
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
     let shutdown_engine = engine.clone();
+    let shutdown_reclaim_stop = reclaim_stop.clone();
     let shutdown = async move {
         wait_for_shutdown_signal().await;
         eprintln!("dlengine: shutting down");
+        let _ = shutdown_reclaim_stop.send(true);
         shutdown_engine.begin_shutdown();
     };
     let result = tonic::transport::Server::builder()
         .add_service(service)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
+    // Stop the background reclaimer so it cannot start new blocking work during the drain; an
+    // in-flight reclaim tick holds a WorkGuard and is covered by the bounded wait below.
+    let _ = reclaim_stop.send(true);
+    reclaimer.abort();
     // Bounded drain: wait for accepted blocking tasks until the shutdown grace deadline.
     let remaining = engine
         .shutdown_deadline()
