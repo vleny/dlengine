@@ -515,10 +515,14 @@ impl InferenceService for DlService {
                     msg = done_rx.recv() => msg,
                     _ = async {
                         loop {
-                            if writer_engine.shutdown_expired() {
+                            let notified = writer_engine.shutdown_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if let Some(deadline) = writer_engine.shutdown_deadline() {
+                                tokio::time::sleep_until(deadline.into()).await;
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            notified.await;
                         }
                     } => {
                         writer_cancel.cancel();
