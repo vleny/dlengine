@@ -3036,9 +3036,8 @@ fn run_inference(
     let mut preprocess_ns: u64 = 0;
     let mut infer_ns: u64 = 0;
     let mut postprocess_ns: u64 = 0;
-    let mut results = Vec::with_capacity(n_items);
-
-    if batchable {
+    let workers = preprocess_workers(n_items);
+    let results: Vec<pb::ItemResult> = if batchable {
         let per = per_item_elems.unwrap();
         with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
@@ -3057,16 +3056,15 @@ fn run_inference(
             let outs = run_session(guard.backend(), buf, &[n_items, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let mapped = map_outputs(slot, &outs)?;
-            for (i, item) in prepared.items.iter().enumerate() {
-                let t0 = Instant::now();
-                results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
-                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            }
-            Ok::<(), CErr>(())
-        })?;
-    } else if batch_fits && n_items > 1 && preprocess_workers(n_items) > 1 {
+            let t0 = Instant::now();
+            let decoded = decode_items(slot, &prepared.params, &mapped, &prepared.items, workers)?;
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            Ok::<Vec<pb::ItemResult>, CErr>(decoded)
+        })?
+    } else if batch_fits && n_items > 1 && workers > 1 {
         // Not batch-inferable, but all per-item tensors fit the payload budget: preprocess
-        // every item in parallel up front, then run single-item inference sequentially.
+        // every item in parallel up front, then run single-item inference sequentially and
+        // decode each window of outputs in parallel.
         let per = per_item_elems.unwrap();
         with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
@@ -3081,18 +3079,38 @@ fn run_inference(
                 request_id,
             )?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            for (i, item) in prepared.items.iter().enumerate() {
+            let mut results = Vec::with_capacity(n_items);
+            let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+            let mut err: Option<CErr> = None;
+            for i in 0..n_items {
                 let tensor = &buf[i * per..(i + 1) * per];
                 let t0 = Instant::now();
-                let outs = run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize])?;
+                let outs = match run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize]) {
+                    Ok(outs) => outs,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                };
                 infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-                let mapped = map_outputs(slot, &outs)?;
+                pending.push((i, outs));
+                if pending.len() == workers {
+                    let t0 = Instant::now();
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
                 let t0 = Instant::now();
-                results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
+                decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
-            Ok::<(), CErr>(())
-        })?;
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok::<Vec<pb::ItemResult>, CErr>(results)
+        })?
     } else {
         // Reuse one tensor buffer across items instead of allocating per item. Apply the same
         // 512 MiB canvas guard as preprocessing before allocating it.
@@ -3100,10 +3118,14 @@ fn run_inference(
             .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
             .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
         with_scratch(guard.replica(), per, |scratch| {
-            for (i, item) in prepared.items.iter().enumerate() {
+            let mut results = Vec::with_capacity(n_items);
+            let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+            let mut err: Option<CErr> = None;
+            for i in 0..n_items {
+                let item = &prepared.items[i];
                 let t0 = Instant::now();
                 let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-                geom::preprocess_for_profile_into(
+                let pre = geom::preprocess_for_profile_into(
                     img,
                     target_w,
                     target_h,
@@ -3115,19 +3137,40 @@ fn run_inference(
                 .map_err(|mut e| {
                     e.item_index = Some(i as u32);
                     e
-                })?;
+                });
                 preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                if let Err(e) = pre {
+                    err = Some(e);
+                    break;
+                }
                 let t0 = Instant::now();
-                let outs = run_session(guard.backend(), scratch, &[1, 3, target_h as usize, target_w as usize])?;
+                let outs = match run_session(guard.backend(), scratch, &[1, 3, target_h as usize, target_w as usize]) {
+                    Ok(outs) => outs,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                };
                 infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-                let mapped = map_outputs(slot, &outs)?;
+                pending.push((i, outs));
+                if pending.len() == workers {
+                    let t0 = Instant::now();
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
                 let t0 = Instant::now();
-                results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
+                decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
-            Ok::<(), CErr>(())
-        })?;
-    }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok::<Vec<pb::ItemResult>, CErr>(results)
+        })?
+    };
     let total_ns = (start.elapsed().as_nanos() as u64)
         .max(preprocess_ns.saturating_add(infer_ns).saturating_add(postprocess_ns));
 
@@ -3264,6 +3307,10 @@ fn decode_item(
         item.orig_w,
         item.orig_h,
     )?;
+    Ok(item_result_from(out))
+}
+
+fn item_result_from(out: decode::ItemOutput) -> pb::ItemResult {
     let mut detections = Vec::with_capacity(out.detections.len());
     for d in out.detections {
         detections.push(pb::Detection {
@@ -3280,14 +3327,116 @@ fn decode_item(
                 .collect(),
         });
     }
-    Ok(pb::ItemResult {
+    pb::ItemResult {
         detections,
         scores: out
             .scores
             .into_iter()
             .map(|s| pb::ClassScore { class_id: s.class_id, label: s.label, score: s.score })
             .collect(),
-    })
+    }
+}
+
+/// Run `f` over indices `0..n`, split across up to `workers` threads, storing each result
+/// in a preallocated slot. A panic in a worker is re-raised on the caller's thread after all
+/// workers have joined, matching serial panic propagation.
+fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<Option<T>> {
+    let workers = workers.min(n).max(1);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    if workers <= 1 {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = Some(f(i));
+        }
+        return slots;
+    }
+    let chunk_len = n.div_ceil(workers);
+    let f = &f;
+    let mut panic_payload = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest: &mut [Option<T>] = &mut slots;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk_len.min(n - start);
+            let (region, tail) = rest.split_at_mut(len);
+            rest = tail;
+            handles.push(scope.spawn(move || {
+                for (k, slot) in region.iter_mut().enumerate() {
+                    *slot = Some(f(start + k));
+                }
+            }));
+            start += len;
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
+        }
+    });
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+    slots
+}
+
+/// Decode every item from shared outputs, across up to `workers` threads. Results are
+/// returned in item order; on failure the error of the lowest failing item index is
+/// returned, matching serial order.
+fn decode_items(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    items: &[PreparedItem],
+    workers: usize,
+) -> CResult<Vec<pb::ItemResult>> {
+    let n = items.len();
+    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, i, &items[i]));
+    let mut results = Vec::with_capacity(n);
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    for (i, r) in slots.into_iter().enumerate() {
+        match r {
+            Some(Ok(v)) => results.push(v),
+            Some(Err(e)) => errors.push((i, e)),
+            None => errors.push((i, CErr::new(Code::EngineUnavailable, "postprocessing panicked"))),
+        }
+    }
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    Ok(results)
+}
+
+/// Decode a window of individually inferred items in parallel and append the results to
+/// `out` in item order. On failure the error of the lowest failing item index in the
+/// window is returned, matching serial order.
+fn decode_window_into(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    items: &[PreparedItem],
+    pending: &[(usize, RawSessionOutputs)],
+    workers: usize,
+    out: &mut Vec<pb::ItemResult>,
+) -> CResult<()> {
+    let slots = parallel_map_slots(pending.len(), workers, |k| {
+        let (i, outs) = &pending[k];
+        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i]))
+    });
+    let mut results = Vec::with_capacity(pending.len());
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    for ((i, _), r) in pending.iter().zip(slots) {
+        match r {
+            Some(Ok(v)) => results.push(v),
+            Some(Err(e)) => errors.push((*i, e)),
+            None => errors.push((*i, CErr::new(Code::EngineUnavailable, "postprocessing panicked"))),
+        }
+    }
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    out.extend(results);
+    Ok(())
 }
 
 fn run_session(
