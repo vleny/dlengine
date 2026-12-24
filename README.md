@@ -62,7 +62,7 @@ just build
 - 首帧 `model_id` 非空且 ≤256 字节；source 二选一：
   - `path`：流内仅一帧，路径非空；
   - `package_chunk`：每块 1 B–1 MiB，后续帧 `model_id` 必须一致且不得混用分支。
-- 调用内同步完成包结构、manifest、Profile、ONNX 图校验，持久化私有副本到 `<state_dir>/models/<hash>/`（`model.onnx`、`package.vlenym`、`meta.json`），随后返回并在后台加载/预热。**返回不代表已 `READY`**。
+- 调用内同步完成包结构、manifest、Profile、ONNX 图校验，持久化私有副本到 `<state_dir>/models/<hash>/`（`model.onnx`、`meta.json`），随后返回并在后台加载/预热。**返回不代表已 `READY`**。
 - 同 `model_id` 且 sha256 与 manifest 语义一致时幂等返回；不一致返回 `MODEL_ID_CONFLICT`。
 - 模型已处于终态 `MODEL_STATE_ERROR` 时直接返回 `MODEL_FAILED`（先于 source 读取与包校验）。
 
