@@ -61,7 +61,7 @@ just build
 
 - 首帧 `model_id` 非空且 ≤256 字节；source 二选一：
   - `path`：流内仅一帧，路径非空；
-  - `package_chunk`：每块 1 B–1 MiB，后续帧 `model_id` 必须一致且不得混用分支。
+  - `package_chunk`：每块 1 B–1 MiB，后续帧 `model_id` 必须一致且不得混用分支。相邻分块之间的空闲时间超过 `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS`（默认 30 秒）或请求 `grpc-timeout` 截止时间到达时，上传中止并返回 `ENGINE_UNAVAILABLE`，已缓冲的载荷随之释放。
 - 调用内同步完成包结构、manifest、Profile、ONNX 图校验，持久化私有副本到 `<state_dir>/models/<hash>/`（`model.onnx`、`meta.json`），随后返回并在后台加载/预热。**返回不代表已 `READY`**。
 - 同 `model_id` 且 sha256 与 manifest 语义一致时幂等返回；不一致返回 `MODEL_ID_CONFLICT`。
 - 模型已处于终态 `MODEL_STATE_ERROR` 时直接返回 `MODEL_FAILED`（先于 source 读取与包校验）。
@@ -295,6 +295,7 @@ dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/mo
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
 | `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理/后处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认；进程启动后首次使用时解析并缓存 |
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
+| `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS` | `30000` | `LoadModel`/`InspectModel` 分块上传相邻分块间的空闲超时（毫秒），超时返回 `ENGINE_UNAVAILABLE` 并释放已缓冲载荷；`0` 禁用空闲超时（仍遵守 `grpc-timeout`），解析失败按 30000 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
@@ -360,7 +361,7 @@ dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/mo
 | `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
 | `BAD_INPUT` | `INVALID_ARGUMENT` | 字段缺失或超限、参数非法、`items` 不在 1–64 |
 | `PAYLOAD_TOO_LARGE` | `RESOURCE_EXHAUSTED` | 单项/内联/总载荷/解码后字节超限 |
-| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败 |
+| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败、分块上传空闲超时或请求截止时间到达 |
 
 ### stderr 速查
 

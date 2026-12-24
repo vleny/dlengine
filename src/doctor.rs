@@ -118,6 +118,9 @@ fn check_env() -> Vec<Check> {
     if let Some(c) = check_positive_usize("VLENY_CPU_THREADS", "CPU core count", false) {
         checks.push(c);
     }
+    if let Some(c) = check_positive_usize("VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS", "30000", true) {
+        checks.push(c);
+    }
 
     if let Ok(raw) = std::env::var("VLENY_VRAM_BUDGET_FRACTION") {
         match raw.parse::<f64>() {
