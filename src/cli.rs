@@ -6,6 +6,7 @@ use crate::err::CErr;
 use crate::manifest::Task;
 use crate::pb;
 use crate::runtime;
+use crate::status::StatusArgs;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,8 @@ pub enum Command {
     Inspect(InspectArgs),
     /// Check the local environment (env vars, ONNX Runtime, CUDA, endpoint, locks) before startup
     Doctor(DoctorArgs),
+    /// Query a running engine's status via GetSystemInfo
+    Status(StatusArgs),
 }
 
 #[derive(Args, Debug, Clone)]
