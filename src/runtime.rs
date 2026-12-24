@@ -103,6 +103,9 @@ fn first_env_path(names: &[&str]) -> Option<PathBuf> {
     names.iter().find_map(|name| non_empty_env_path(name))
 }
 
+/// Directories searched for the ONNX Runtime library file, lower priority than direct paths.
+const ORT_DYLIB_SEARCH_VARS: &[&str] = &["VLENY_ORT_DYLIB_SEARCH_PATH"];
+
 /// `VLENY_` override first, then the conventional CUDA Toolkit environment variables.
 const CUDA_HOME_VARS: &[&str] = &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"];
 /// `VLENY_` override first, then the conventional cuDNN environment variables.
@@ -181,12 +184,35 @@ fn ort_library_name() -> &'static str {
     }
 }
 
+/// Return `<dir>/<name>` for the first directory in the search-path variables that contains it.
+fn ort_library_in_search_paths(name: &str) -> Option<PathBuf> {
+    for var in ORT_DYLIB_SEARCH_VARS {
+        let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        for dir in std::env::split_paths(&value) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn ort_library_path() -> PathBuf {
     // `ORT_DYLIB_PATH` is the `ort` crate's conventional variable; the `VLENY_` override wins.
+    // A direct library path takes precedence over search directories.
     if let Some(p) = first_env_path(&["VLENY_ORT_DYLIB_PATH", "ORT_DYLIB_PATH"]) {
         return p;
     }
     let name = ort_library_name();
+    if let Some(p) = ort_library_in_search_paths(name) {
+        return p;
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let beside_exe = dir.join(name);

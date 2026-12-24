@@ -34,7 +34,7 @@ just build
 - **连接**：客户端读取端点文件后连接 `dl.engine.v1.InferenceService`，无需约定端口。
 - **退出**：收到 Ctrl-C 或 SIGTERM 时优雅退出，并删除端点文件（仅当文件仍指向本实例地址）；强杀或崩溃不删。
 - **单实例**：默认只允许一个实例使用同一状态目录与端点路径（OS 文件锁 `<state_dir>/.dlengine.lock`、`<endpoint>.lock`，进程退出或崩溃自动释放）。被占用时启动失败（exit 1）并打印现有实例的 pid、端点路径与监听地址；需要多开时显式指定不同的 `--endpoint` 与 `VLENY_ENGINE_STATE_DIR`。
-- **运行时依赖**：ONNX Runtime 动态库按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH`（均取非空值）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
+- **运行时依赖**：ONNX Runtime 动态库按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH`（均取非空值）→ `VLENY_ORT_DYLIB_SEARCH_PATH` 所列目录（取首个含库文件的目录）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
 ## 模型
 
@@ -224,6 +224,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
+| `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_CUDNN_HOME`、`CUDNN_HOME`、`CUDNN_PATH`、`CUDNN_ROOT` | – | cuDNN 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 
