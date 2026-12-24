@@ -699,7 +699,12 @@ impl Engine {
                 };
                 let message = err["message"].as_str().unwrap_or("terminal error").to_string();
                 let m = crate::manifest::validate_manifest_value(&manifest_v).ok();
-                let g = m.as_ref().and_then(|m| std::fs::read(&onnx_path).ok().and_then(|b| crate::onnx_check::parse_onnx(&b, m).ok()));
+                let g = m.as_ref().and_then(|m| {
+                    if let Some(g) = persisted_graph(&meta, m) {
+                        return Some(g);
+                    }
+                    crate::onnx_check::parse_onnx_file_with_sha256(&onnx_path, m).ok().and_then(|p| p.graph.ok())
+                });
                 let slot = build_error(reason, message, m, g);
                 lock(&self.models).insert(model_id, slot);
                 continue;
@@ -713,32 +718,47 @@ impl Engine {
                     continue;
                 }
             };
-            // Verify private copy onnx bytes match registered sha and parse graph.
-            let ok_bytes = std::fs::read(&onnx_path).ok();
-            let graph = match ok_bytes {
-                Some(b) => {
-                    use sha2::{Digest, Sha256};
-                    let mut h = Sha256::new();
-                    h.update(&b);
-                    let digest = hex::encode(h.finalize());
-                    if digest != sha || manifest.model_sha256 != sha {
-                        let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
-                        lock(&self.models).insert(model_id, slot);
-                        continue;
-                    }
-                    match crate::onnx_check::parse_onnx(&b, &manifest) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            let slot = build_error(pb::ModelFailureReason::Package, e.message, Some(manifest), None);
+            // Verify private copy onnx bytes match registered sha. When the verified graph metadata
+            // persisted at registration is usable, only the file digest is streamed; otherwise fall
+            // back to streaming decode of the graph.
+            let graph = if let Some(g) = persisted_graph(&meta, &manifest) {
+                match crate::onnx_check::sha256_file(&onnx_path) {
+                    Ok(digest) => {
+                        if digest != sha || manifest.model_sha256 != sha {
+                            let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
                             lock(&self.models).insert(model_id, slot);
                             continue;
                         }
+                        g
+                    }
+                    Err(_) => {
+                        let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
+                        lock(&self.models).insert(model_id, slot);
+                        continue;
                     }
                 }
-                None => {
-                    let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
-                    lock(&self.models).insert(model_id, slot);
-                    continue;
+            } else {
+                match crate::onnx_check::parse_onnx_file_with_sha256(&onnx_path, &manifest) {
+                    Ok(parsed) => {
+                        if parsed.sha256 != sha || manifest.model_sha256 != sha {
+                            let slot = build_error(pb::ModelFailureReason::Package, "persisted model.sha256 mismatch".into(), Some(manifest), None);
+                            lock(&self.models).insert(model_id, slot);
+                            continue;
+                        }
+                        match parsed.graph {
+                            Ok(g) => g,
+                            Err(e) => {
+                                let slot = build_error(pb::ModelFailureReason::Package, e.message, Some(manifest), None);
+                                lock(&self.models).insert(model_id, slot);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let slot = build_error(pb::ModelFailureReason::Package, "persisted model.onnx missing".into(), Some(manifest), None);
+                        lock(&self.models).insert(model_id, slot);
+                        continue;
+                    }
                 }
             };
             let slot = Arc::new(ModelSlot {
@@ -794,6 +814,7 @@ impl Engine {
             "profile_version": slot.manifest.profile_version,
             "manifest": manifest_to_value(&slot.manifest),
             "key_semantics": slot.key_semantics,
+            "graph": if slot.graph.opset > 0 { Some(slot.graph.clone()) } else { None },
             "state_error": {"reason": if reason == pb::ModelFailureReason::Backend { 2 } else { 1 }, "message": message},
         });
         if let Some(obj) = meta.as_object_mut() {
@@ -1028,6 +1049,7 @@ impl Engine {
                 "profile_version": loaded.manifest.profile_version,
                 "manifest": manifest_to_value(&loaded.manifest),
                 "key_semantics": key_sem,
+                "graph": loaded.graph,
             });
             // meta.json is written last: a dir without meta.json is an incomplete persist.
             write_atomic(&tmp_meta, meta.to_string().as_bytes())
@@ -1766,22 +1788,16 @@ impl Engine {
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
     ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
-        // Re-verify stored private copy identity (load review, §2.1).
-        let onnx_bytes = std::fs::read(&slot.onnx_path).map_err(|e| {
-            LoadFail::Terminal(pb::ModelFailureReason::Package, format!("cannot read stored model.onnx: {e}"))
-        })?;
-        {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(&onnx_bytes);
-            if hex::encode(h.finalize()) != slot.sha256 {
-                return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
-            }
+        // Re-verify stored private copy identity (load review, §2.1) by streaming the file through
+        // SHA-256 and decoding only the graph metadata (weight payloads are not copied).
+        let parsed = crate::onnx_check::parse_onnx_file_with_sha256(&slot.onnx_path, &slot.manifest)
+            .map_err(|e| LoadFail::Terminal(pb::ModelFailureReason::Package, format!("cannot read stored model.onnx: {e}")))?;
+        if parsed.sha256 != slot.sha256 {
+            return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
         }
-        if let Err(e) = crate::onnx_check::parse_onnx(&onnx_bytes, &slot.manifest) {
+        if let Err(e) = parsed.graph {
             return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
         }
-        drop(onnx_bytes);
 
         let candidates = self.device_request.cuda_candidates();
         if candidates.is_empty() {
@@ -2173,6 +2189,13 @@ fn empty_graph() -> crate::onnx_check::GraphInfo {
         batchable: false,
         opset: 0,
     }
+}
+
+/// Graph metadata persisted at registration, if present and still consistent with `manifest`.
+fn persisted_graph(meta: &Value, manifest: &Manifest) -> Option<crate::onnx_check::GraphInfo> {
+    let g: crate::onnx_check::GraphInfo = serde_json::from_value(meta.get("graph")?.clone()).ok()?;
+    crate::onnx_check::validate_graph_info(&g, manifest).ok()?;
+    Some(g)
 }
 
 fn placeholder_manifest(meta: &Value) -> Manifest {

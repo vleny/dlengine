@@ -1,18 +1,25 @@
 use crate::err::{CErr, CResult};
 use crate::manifest::{Manifest, Task};
 use crate::proto::onnx as onnx_pb;
+use bytes::{Buf, Bytes};
 use prost::Message;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 pub const FLOAT32: i32 = 1;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Dim {
     Static(i64),
     Dynamic,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorInfo {
     pub name: String,
     pub elem_type: i32,
@@ -34,7 +41,7 @@ impl TensorInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphInfo {
     pub inputs: Vec<TensorInfo>,
     pub outputs: Vec<TensorInfo>,
@@ -171,8 +178,35 @@ fn model_external(model: &onnx_pb::ModelProto) -> bool {
     false
 }
 
-pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
-    let model = onnx_pb::ModelProto::decode(data)
+/// `Buf` adapter for decoding `ModelProto`: payloads requested through `copy_to_bytes` (only
+/// `TensorProto.raw_data`, generated as `Bytes`) are consumed without materializing their bytes.
+/// Graph validation never inspects weight payloads, so they are skipped instead of copied into
+/// the decoded model.
+struct SkipPayloads<B> {
+    inner: B,
+}
+
+impl<B: Buf> Buf for SkipPayloads<B> {
+    fn remaining(&self) -> usize {
+        self.inner.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.inner.chunk()
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.inner.advance(cnt);
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        self.inner.advance(len);
+        Bytes::new()
+    }
+}
+
+fn parse_onnx_buf<B: Buf>(buf: B, manifest: &Manifest) -> CResult<GraphInfo> {
+    let model = onnx_pb::ModelProto::decode(SkipPayloads { inner: buf })
         .map_err(|e| CErr::package("model.onnx", format!("invalid ONNX model: {e}")))?;
     let graph = model
         .graph
@@ -252,7 +286,12 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
     // ------- Profile-specific tensor validation -------
     validate_profile_tensors(manifest, &inputs, &outputs)?;
 
-    // batchability: all bound inputs and all required outputs have dynamic batch dim
+    let batchable = is_batchable(manifest, &inputs, &outputs);
+    Ok(GraphInfo { inputs, outputs, initializer_names: init, batchable, opset })
+}
+
+/// batchability: all bound inputs and all required outputs have dynamic batch dim
+fn is_batchable(manifest: &Manifest, inputs: &[TensorInfo], outputs: &[TensorInfo]) -> bool {
     let mut batchable = true;
     for b in &manifest.inputs {
         let t = inputs.iter().find(|i| i.name == b.name).unwrap();
@@ -266,8 +305,192 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
             batchable = false;
         }
     }
+    batchable
+}
 
-    Ok(GraphInfo { inputs, outputs, initializer_names: init, batchable, opset })
+/// Re-run the manifest/graph cross-validation on persisted graph metadata, so restoring a
+/// persisted model yields the same conclusions as decoding the ONNX model again.
+pub fn validate_graph_info(g: &GraphInfo, manifest: &Manifest) -> CResult<()> {
+    if !(1..=21).contains(&g.opset) {
+        return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {}", g.opset)));
+    }
+    let input_names: BTreeSet<&str> = g.inputs.iter().map(|i| i.name.as_str()).collect();
+    let output_names: BTreeSet<&str> = g.outputs.iter().map(|o| o.name.as_str()).collect();
+    for (i, b) in manifest.inputs.iter().enumerate() {
+        if !input_names.contains(b.name.as_str()) {
+            return Err(CErr::package(
+                format!("bindings.inputs[{i}].name"),
+                format!("graph input `{}` not found", b.name),
+            ));
+        }
+    }
+    for (i, b) in manifest.outputs.iter().enumerate() {
+        if !output_names.contains(b.name.as_str()) {
+            return Err(CErr::package(
+                format!("bindings.outputs[{i}].name"),
+                format!("graph output `{}` not found", b.name),
+            ));
+        }
+    }
+    validate_profile_tensors(manifest, &g.inputs, &g.outputs)?;
+    if is_batchable(manifest, &g.inputs, &g.outputs) != g.batchable {
+        return Err(CErr::package("model.onnx", "persisted graph metadata batchability mismatch"));
+    }
+    Ok(())
+}
+
+/// Decode and validate a model from an in-memory buffer. Initializer `raw_data` payloads are
+/// skipped instead of being copied into the decoded model object.
+pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
+    parse_onnx_buf(data, manifest)
+}
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Sequential `Buf` over a file that hashes every consumed byte (including payloads skipped via
+/// `advance`) and keeps only one chunk in memory.
+struct HashingFileBuf {
+    file: File,
+    total: u64,
+    pos: u64,
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    hasher: Sha256,
+    error: Option<io::Error>,
+}
+
+impl HashingFileBuf {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let total = file.metadata()?.len();
+        let mut me = Self {
+            file,
+            total,
+            pos: 0,
+            buf: vec![0u8; STREAM_CHUNK_BYTES],
+            start: 0,
+            end: 0,
+            hasher: Sha256::new(),
+            error: None,
+        };
+        me.refill()?;
+        Ok(me)
+    }
+
+    fn refill(&mut self) -> io::Result<()> {
+        if self.start < self.end {
+            return Ok(());
+        }
+        self.start = 0;
+        self.end = 0;
+        if self.pos >= self.total {
+            return Ok(());
+        }
+        let want = (self.total - self.pos).min(self.buf.len() as u64) as usize;
+        let mut filled = 0;
+        while filled < want {
+            let n = self.file.read(&mut self.buf[filled..want])?;
+            if n == 0 {
+                // File shrank since metadata was read: behave like reading the current file
+                // contents (short buffer), not as an I/O error.
+                self.total = self.pos + filled as u64;
+                break;
+            }
+            filled += n;
+        }
+        self.end = filled;
+        Ok(())
+    }
+
+    fn consume(&mut self, mut cnt: usize) -> io::Result<()> {
+        while cnt > 0 {
+            if self.start == self.end {
+                self.refill()?;
+                if self.start == self.end {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "model.onnx is truncated"));
+                }
+            }
+            let n = cnt.min(self.end - self.start);
+            self.hasher.update(&self.buf[self.start..self.start + n]);
+            self.start += n;
+            self.pos += n as u64;
+            cnt -= n;
+        }
+        if self.start == self.end && self.pos < self.total {
+            self.refill()?;
+        }
+        Ok(())
+    }
+}
+
+impl Buf for HashingFileBuf {
+    fn remaining(&self) -> usize {
+        if self.error.is_some() {
+            0
+        } else {
+            usize::try_from(self.total - self.pos).unwrap_or(usize::MAX)
+        }
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.error.is_some() {
+            &[]
+        } else {
+            &self.buf[self.start..self.end]
+        }
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        if self.error.is_some() || cnt == 0 {
+            return;
+        }
+        assert!(cnt as u64 <= self.total - self.pos, "advance past end of model.onnx");
+        if let Err(e) = self.consume(cnt) {
+            self.error = Some(e);
+        }
+    }
+}
+
+pub struct ParsedOnnxFile {
+    pub graph: CResult<GraphInfo>,
+    pub sha256: String,
+}
+
+/// Stream `model.onnx` from `path` once: compute its SHA-256 while decoding the graph metadata.
+/// Initializer `raw_data` payloads are hashed but never copied into memory. I/O failures are
+/// returned as `Err`; graph validation failures are returned in `ParsedOnnxFile::graph`.
+pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Result<ParsedOnnxFile> {
+    let mut reader = HashingFileBuf::open(path)?;
+    let graph = parse_onnx_buf(&mut reader, manifest);
+    if let Some(e) = reader.error.take() {
+        return Err(e);
+    }
+    // If decoding stopped early (parse error), consume the rest so the digest covers the file.
+    let remaining = reader.remaining();
+    if remaining > 0 {
+        reader.advance(remaining);
+        if let Some(e) = reader.error.take() {
+            return Err(e);
+        }
+    }
+    let sha256 = hex::encode(reader.hasher.finalize());
+    Ok(ParsedOnnxFile { graph, sha256 })
+}
+
+/// Stream a file through SHA-256 in fixed-size chunks (constant memory).
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn input_indices(manifest: &Manifest) -> Vec<usize> {
