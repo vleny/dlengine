@@ -51,6 +51,66 @@ fn append_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
+#[inline]
+fn push_run(out: &mut Vec<u8>, current: &mut u8, run: &mut u64, v: u8, n: u64) {
+    if n == 0 {
+        return;
+    }
+    if v != *current {
+        append_varint(out, *run);
+        *run = 0;
+        *current = v;
+    }
+    *run += n;
+}
+
+/// Column-major RLE encode where only the window `[x_lo, x_hi) x [y_lo, y_hi)` of the
+/// `width x height` mask may be non-zero; everything outside the window is zero. `window` is the
+/// row-major window mask of size `(x_hi - x_lo) * (y_hi - y_lo)`. The output is bit-identical to
+/// `rle_encode` on the equivalent full mask.
+pub fn rle_encode_window(
+    width: usize,
+    height: usize,
+    x_lo: usize,
+    x_hi: usize,
+    y_lo: usize,
+    y_hi: usize,
+    window: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    let total = width as u64 * height as u64;
+    if total == 0 {
+        return out;
+    }
+    let x_lo = x_lo.min(width);
+    let x_hi = x_hi.clamp(x_lo, width);
+    let y_lo = y_lo.min(height);
+    let y_hi = y_hi.clamp(y_lo, height);
+    if x_lo >= x_hi || y_lo >= y_hi {
+        append_varint(&mut out, total);
+        return out;
+    }
+    let win_w = x_hi - x_lo;
+    let win_h = y_hi - y_lo;
+    let mut current = 0u8;
+    let mut run = 0u64;
+    // Zero columns before the window, then per window column: leading zero rows, window rows
+    // (column-major) and trailing zero rows; then zero columns after the window.
+    push_run(&mut out, &mut current, &mut run, 0, x_lo as u64 * height as u64);
+    let trailing_rows = (height - y_hi) as u64;
+    for c in x_lo..x_hi {
+        push_run(&mut out, &mut current, &mut run, 0, y_lo as u64);
+        let col = c - x_lo;
+        for r in 0..win_h {
+            push_run(&mut out, &mut current, &mut run, window[r * win_w + col], 1);
+        }
+        push_run(&mut out, &mut current, &mut run, 0, trailing_rows);
+    }
+    push_run(&mut out, &mut current, &mut run, 0, (width - x_hi) as u64 * height as u64);
+    append_varint(&mut out, run);
+    out
+}
+
 /// Maximum mask elements the decoder will materialize (resource guard; the protocol allows
 /// dimensions up to 65536 x 65536, which cannot be allocated in memory).
 pub const MAX_RLE_PIXELS: u64 = 134_217_728;
