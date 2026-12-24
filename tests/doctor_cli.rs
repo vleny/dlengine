@@ -102,7 +102,16 @@ fn doctor_flags_relative_endpoint_and_held_lock() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let endpoint = dir.path().join("engine-endpoint.json");
+    // Doctor requires the endpoint parent directory to be private (mode 0700 on Unix), matching
+    // server startup; a tempdir itself is 0755 on Linux, so give the endpoint its own directory.
+    let ep_dir = dir.path().join("ep");
+    std::fs::create_dir_all(&ep_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ep_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let endpoint = ep_dir.join("engine-endpoint.json");
 
     // Relative endpoint path is rejected.
     let out = doctor_cmd()
