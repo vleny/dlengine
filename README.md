@@ -144,6 +144,7 @@ just build
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox。
 - **张量格式**：输出 NCHW float32，除以 255，无 mean/std。
 - **合批**：仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
+- **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 
 ### 推理参数
 
@@ -274,6 +275,7 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
+| `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认 |
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
