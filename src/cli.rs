@@ -57,9 +57,32 @@ fn parse_listen(s: &str) -> Result<(String, u16), String> {
     let Some((host, port)) = s.rsplit_once(':') else {
         return Err(format!("invalid listen address `{s}`: expected host:port"));
     };
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    if host.parse::<std::net::IpAddr>().is_err() {
+    // Brackets are allowed only around a literal IPv6 address (`[::1]:PORT`); reject stray
+    // or unbalanced brackets instead of trimming them.
+    let (host, bracketed) = if let Some(rest) = host.strip_prefix('[') {
+        let Some(inner) = rest.strip_suffix(']') else {
+            return Err(format!("invalid listen host `{host}`: unbalanced brackets"));
+        };
+        if inner.contains(['[', ']']) {
+            return Err(format!("invalid listen host `{host}`: unexpected bracket"));
+        }
+        (inner, true)
+    } else if host.contains(['[', ']']) {
+        return Err(format!("invalid listen host `{host}`: unexpected bracket"));
+    } else {
+        (host, false)
+    };
+    // Brackets are only for IPv6 literals; a bare IPv4 or IPv6 address is also accepted.
+    let valid = if bracketed {
+        host.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        host.parse::<std::net::Ipv6Addr>().is_ok() || host.parse::<std::net::Ipv4Addr>().is_ok()
+    };
+    if !valid {
         return Err(format!("invalid listen host `{host}`: expected an IP address"));
+    }
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid listen port `{port}`"));
     }
     let port: u16 = port
         .parse()
@@ -142,12 +165,22 @@ fn expand_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for src in sources {
         if src.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+            let mut entries: Vec<PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(src)
                 .map_err(|e| format!("cannot read source directory `{}`: {e}", src.display()))?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && has_image_extension(p))
-                .collect();
+            {
+                let Ok(entry) = entry else { continue };
+                let p = entry.path();
+                if p.is_file() && has_image_extension(&p) {
+                    entries.push(p);
+                    if entries.len() > MAX_SOURCE_ITEMS {
+                        return Err(format!(
+                            "too many input images in `{}`; at most {MAX_SOURCE_ITEMS} per run",
+                            src.display()
+                        ));
+                    }
+                }
+            }
             entries.sort();
             if entries.is_empty() {
                 return Err(format!("source directory `{}` contains no images", src.display()));
@@ -158,15 +191,14 @@ fn expand_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         } else {
             return Err(format!("source `{}` does not exist", src.display()));
         }
+        if out.len() > MAX_SOURCE_ITEMS {
+            return Err(format!(
+                "too many input images; at most {MAX_SOURCE_ITEMS} per run"
+            ));
+        }
     }
     if out.is_empty() {
         return Err("no input images: pass at least one --source".to_string());
-    }
-    if out.len() > MAX_SOURCE_ITEMS {
-        return Err(format!(
-            "too many input images ({}); at most {MAX_SOURCE_ITEMS} per run",
-            out.len()
-        ));
     }
     Ok(out)
 }
@@ -209,7 +241,11 @@ fn run_predict_inner(args: &PredictArgs) -> Result<InferOutcome, String> {
 
 async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) -> Result<InferOutcome, String> {
     let engine = Engine::new_with_device_and_store(args.device.clone(), state_dir);
-    let model_path = args.model.to_string_lossy().into_owned();
+    let model_path = args
+        .model
+        .to_str()
+        .ok_or_else(|| format!("model package path `{}` is not valid UTF-8", args.model.display()))?
+        .to_string();
     let model = {
         let engine = engine.clone();
         tokio::task::spawn_blocking(move || engine.register_model(MODEL_ID, SourceInput::Path(model_path)))
@@ -219,6 +255,20 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
     };
     let task = model.task_type;
 
+    // Pre-check sizes before reading so an oversized file is rejected without allocating it.
+    let mut total_size: u64 = 0;
+    for path in &files {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
+        let len = meta.len();
+        if len > engine::MAX_ITEM_PAYLOAD_BYTES {
+            return Err(format!("image `{}` exceeds the 128 MiB payload limit", path.display()));
+        }
+        total_size = total_size.saturating_add(len);
+        if total_size > engine::MAX_INLINE_PAYLOAD_BYTES {
+            return Err("total image payload exceeds the 128 MiB inline limit".to_string());
+        }
+    }
     let mut items = Vec::with_capacity(files.len());
     for path in &files {
         let data = std::fs::read(path)
@@ -353,7 +403,7 @@ fn json_item<'a>(file: &Path, item: &'a pb::ItemResult) -> JsonItem<'a> {
     }
 }
 
-fn print_json(outcome: &InferOutcome) {
+fn print_json(outcome: &InferOutcome) -> Result<(), String> {
     let timing = outcome.result.timing.as_ref();
     let doc = JsonOutput {
         model: JsonModel {
@@ -376,33 +426,43 @@ fn print_json(outcome: &InferOutcome) {
             postprocess_ns: timing.map_or(0, |t| t.postprocess_ns),
         },
     };
-    match serde_json::to_string_pretty(&doc) {
-        Ok(s) => println!("{s}"),
-        Err(e) => eprintln!("dlengine: cannot serialize JSON output: {e}"),
-    }
+    let s = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("cannot serialize JSON output: {e}"))?;
+    write_stdout(&format!("{s}\n"))
 }
 
-fn print_text(outcome: &InferOutcome) {
-    println!(
-        "model: family={} task={} profile_version={} sha256={}",
+/// Write text to stdout, reporting write failures (e.g. closed pipe) instead of panicking.
+fn write_stdout(s: &str) -> Result<(), String> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(s.as_bytes())
+        .and_then(|()| lock.flush())
+        .map_err(|e| format!("cannot write output: {e}"))
+}
+
+fn print_text(outcome: &InferOutcome) -> Result<(), String> {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "model: family={} task={} profile_version={} sha256={}\n",
         outcome.model.family,
         outcome.task.as_str(),
         outcome.model.profile_version,
         outcome.model.sha256
-    );
+    ));
     for (file, item) in outcome.files.iter().zip(outcome.result.results.iter()) {
-        println!("{}:", file.display());
+        out.push_str(&format!("{}:\n", file.display()));
         if outcome.task == Task::Classification {
             if item.scores.is_empty() {
-                println!("  (no classes above threshold)");
+                out.push_str("  (no classes above threshold)\n");
             }
             for s in &item.scores {
-                println!("  [{}] {} score={:.4}", s.class_id, s.label, s.score);
+                out.push_str(&format!("  [{}] {} score={:.4}\n", s.class_id, s.label, s.score));
             }
             continue;
         }
         if item.detections.is_empty() {
-            println!("  (no detections)");
+            out.push_str("  (no detections)\n");
         }
         for d in &item.detections {
             let mut line = format!("  [{}] {} score={:.4}", d.class_id, d.label, d.score);
@@ -426,31 +486,32 @@ fn print_text(outcome: &InferOutcome) {
             if !d.mask_rle.is_empty() {
                 line.push_str(&format!(" mask_rle_bytes={}", d.mask_rle.len()));
             }
-            println!("{line}");
+            out.push_str(&line);
+            out.push('\n');
         }
     }
     if let Some(t) = &outcome.result.timing {
-        println!(
-            "timing: total={:.2}ms preprocess={:.2}ms infer={:.2}ms postprocess={:.2}ms",
+        out.push_str(&format!(
+            "timing: total={:.2}ms preprocess={:.2}ms infer={:.2}ms postprocess={:.2}ms\n",
             t.total_ns as f64 / 1e6,
             t.preprocess_ns as f64 / 1e6,
             t.infer_ns as f64 / 1e6,
             t.postprocess_ns as f64 / 1e6
-        );
+        ));
     }
+    write_stdout(&out)
 }
 
 /// Run the `predict` subcommand and return the process exit code.
 pub fn run_predict(args: &PredictArgs) -> i32 {
     match run_predict_inner(args) {
-        Ok(outcome) => {
-            if args.json {
-                print_json(&outcome);
-            } else {
-                print_text(&outcome);
+        Ok(outcome) => match if args.json { print_json(&outcome) } else { print_text(&outcome) } {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("dlengine: {e}");
+                1
             }
-            0
-        }
+        },
         Err(e) => {
             eprintln!("dlengine: {e}");
             1

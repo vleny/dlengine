@@ -1,6 +1,7 @@
 //! Shared-memory pool mapping and slot state (inference-protocol §3.5).
 
 use crate::err::{CErr, CResult, Code};
+use std::sync::atomic::Ordering;
 use std::collections::BTreeMap;
 
 #[cfg(windows)]
@@ -37,7 +38,20 @@ mod imp {
                 break;
             }
             if first_allocation_base.is_null() {
+                let base_addr = base as usize;
+                let region_start = mbi.BaseAddress as usize;
+                let region_end = region_start.saturating_add(mbi.RegionSize);
+                if base_addr < region_start || base_addr >= region_end {
+                    break;
+                }
                 first_allocation_base = mbi.AllocationBase;
+                // Only count the part of the first region that lies at/after the view base.
+                total = region_end.saturating_sub(base_addr);
+                if total as u64 >= want {
+                    break;
+                }
+                addr = region_end as *const u8;
+                continue;
             } else if mbi.AllocationBase != first_allocation_base {
                 // Do not walk past the mapped section into unrelated adjacent allocations.
                 break;
@@ -52,6 +66,9 @@ mod imp {
     }
 
     pub fn open_pool(name: &str, need_bytes: u64) -> Result<MappedPool, (bool, String)> {
+        if name.contains('\0') {
+            return Err((false, "invalid pool name".into()));
+        }
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
         if handle.is_null() {
@@ -61,7 +78,12 @@ mod imp {
         if view.Value.is_null() {
             let err = std::io::Error::last_os_error();
             unsafe { CloseHandle(handle) };
-            return Err((true, format!("MapViewOfFile failed: {err}")));
+            // Access/permission or bad-parameter failures are caller errors; other failures
+            // (e.g. out of memory / mapping quota) are transient resource shortages.
+            const ERROR_ACCESS_DENIED: i32 = 5;
+            const ERROR_INVALID_PARAMETER: i32 = 87;
+            let transient = !matches!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_INVALID_PARAMETER));
+            return Err((transient, format!("MapViewOfFile failed: {err}")));
         }
         let base = view.Value as *const u8;
         let len = region_total(base, need_bytes);
@@ -93,6 +115,7 @@ mod imp {
                 return None;
             }
             out.clear();
+            out.try_reserve_exact(len).ok()?;
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.base.add(start), len) });
             Some(())
         }
@@ -117,12 +140,18 @@ mod imp {
             if fd < 0 {
                 return Err((false, format!("shm_open failed for `{name}`")));
             }
+            // Do not leak the descriptor into child processes.
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             let mut st: libc::stat = std::mem::zeroed();
             if libc::fstat(fd, &mut st) != 0 {
                 libc::close(fd);
                 return Err((false, "fstat failed".into()));
             }
-            if (st.st_size as u64) < need_bytes {
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                libc::close(fd);
+                return Err((false, "shared memory object is not a regular file".into()));
+            }
+            if st.st_size < 0 || (st.st_size as u64) < need_bytes {
                 libc::close(fd);
                 return Err((false, "shared memory object smaller than requested size".into()));
             }
@@ -147,6 +176,7 @@ mod imp {
                 return None;
             }
             out.clear();
+            out.try_reserve_exact(len).ok()?;
             out.resize(len, 0);
             let mut done = 0usize;
             while done < len {
@@ -225,9 +255,11 @@ impl ShmRegistry {
     pub fn expire(&mut self) {
         let now = std::time::Instant::now();
         let timeout = self.session_timeout;
+        // Acquire pairs with the SeqCst release in ShmLease::drop so a slot released just
+        // before expiry is observed before deciding the session is idle.
         self.sessions.retain(|_, s| {
-            s.in_use.load(std::sync::atomic::Ordering::Relaxed) > 0
-                || now.duration_since(s.idle_since) < timeout
+            s.in_use.load(Ordering::Acquire) > 0
+                || now.saturating_duration_since(s.idle_since) < timeout
         });
     }
 }
@@ -256,7 +288,8 @@ pub fn register_pool(
         .ok_or_else(|| CErr::bad("slot_count * slot_size overflows"))?;
     reg.expire();
     if reg.sessions.len() >= MAX_SHM_SESSIONS {
-        return Err(CErr::new(Code::EngineUnavailable, "shm session capacity reached"));
+        // Protocol §3.5: exceeding an implementation capacity limit is BAD_INPUT.
+        return Err(CErr::bad("shm session capacity reached"));
     }
     let mapped = match imp::open_pool(pool_name, total) {
         Ok(m) => m,

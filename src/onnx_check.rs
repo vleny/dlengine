@@ -85,7 +85,9 @@ fn collect_graph(g: &onnx_pb::GraphProto, init: &mut BTreeSet<String>) {
 }
 
 fn has_external(t: &onnx_pb::TensorProto) -> bool {
-    t.data_location == Some(1)
+    // Reject both explicit EXTERNAL location and any non-default location value; a non-empty
+    // external_data list is rejected even when data_location was left unset.
+    t.data_location.is_some_and(|loc| loc != 0) || !t.external_data.is_empty()
 }
 
 fn sparse_external(s: &onnx_pb::SparseTensorProto) -> bool {
@@ -182,12 +184,18 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
     for op in &model.opset_import {
         let domain = op.domain.as_deref().unwrap_or("");
         if domain.is_empty() || domain == "ai.onnx" {
+            if default_opset.is_some() {
+                return Err(CErr::package(
+                    "model.onnx",
+                    "ONNX model has multiple default-domain opset_import entries",
+                ));
+            }
             default_opset = Some(op.version.unwrap_or(0));
         }
     }
     let opset = default_opset
         .ok_or_else(|| CErr::package("model.onnx", "ONNX model has no default opset_import"))?;
-    if !(1..=23).contains(&opset) {
+    if !(1..=21).contains(&opset) {
         return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {opset}")));
     }
 
@@ -284,7 +292,9 @@ fn validate_profile_tensors(
             format!("graph must have exactly one input tensor (excluding initializers), got {}", inputs.len()),
         ));
     }
-    let in_binding_idx = input_indices(manifest)[0];
+    let in_binding_idx = *input_indices(manifest)
+        .first()
+        .ok_or_else(|| CErr::package("bindings.inputs", "manifest has no image input binding"))?;
     let in_binding = &manifest.inputs[in_binding_idx];
 
     let pd = &manifest.profile_data;

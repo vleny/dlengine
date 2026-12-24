@@ -27,12 +27,18 @@ fn owner_path_for_state(state_dir: &Path) -> PathBuf {
     state_dir.join(".dlengine.owner.json")
 }
 
-fn lock_path_for_endpoint(endpoint: &Path) -> PathBuf {
+/// Derive the lock path next to the endpoint descriptor. Rejects paths without a usable
+/// file name instead of silently falling back to another file's lock.
+fn lock_path_for_endpoint(endpoint: &Path) -> Result<PathBuf, String> {
     let name = endpoint
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("engine-endpoint.json");
-    endpoint.with_file_name(format!("{name}.lock"))
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("invalid endpoint path `{}`: missing file name", endpoint.display()))?;
+    if name == "." || name == ".." {
+        return Err(format!("invalid endpoint path `{}`: missing file name", endpoint.display()));
+    }
+    Ok(endpoint.with_file_name(format!("{name}.lock")))
 }
 
 fn canonical_dir(dir: &Path) -> PathBuf {
@@ -43,13 +49,21 @@ fn canonical_dir(dir: &Path) -> PathBuf {
 /// `canonicalize` adds.
 fn display_path(p: &Path) -> String {
     let s = p.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.to_string()
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 fn open_lock_file(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Refuse to follow a planted symlink and keep the lock file private to the owner.
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -72,20 +86,35 @@ fn try_acquire(path: &Path) -> Result<Option<File>, String> {
     }
 }
 
+/// Maximum size of a descriptor/owner file we are willing to read for diagnostics.
+const MAX_DESCRIPTOR_BYTES: u64 = 64 * 1024;
+
+/// Read a small JSON file (bounded, so a huge or special file cannot exhaust memory).
+fn read_small_json(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_DESCRIPTOR_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_DESCRIPTOR_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 /// Read the `address` field from an endpoint descriptor, if it is readable and valid.
 fn read_endpoint_address(endpoint: &Path) -> Option<String> {
-    let txt = std::fs::read_to_string(endpoint).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let v = read_small_json(endpoint)?;
     v.get("address").and_then(|a| a.as_str()).map(|s| s.to_string())
 }
 
 /// Best-effort description of the instance holding the state directory lock: the owner file
 /// records the holder's pid and endpoint path, and the endpoint file gives its address.
 fn describe_state_holder(owner: &Path) -> String {
-    let txt = std::fs::read_to_string(owner).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&txt).unwrap_or(serde_json::Value::Null);
+    let v = read_small_json(owner).unwrap_or(serde_json::Value::Null);
     let pid = v.get("pid").and_then(|p| p.as_u64());
     let endpoint = v.get("endpoint").and_then(|e| e.as_str());
+    // The owner file is informational; reads of the cited descriptor are bounded to keep a
+    // corrupt or hostile entry from exhausting memory.
     let address = endpoint.and_then(|e| read_endpoint_address(Path::new(e)));
     match (pid, endpoint, address) {
         (Some(pid), Some(ep), Some(addr)) => {
@@ -109,11 +138,62 @@ fn describe_endpoint_holder(endpoint: &Path) -> String {
     "address not yet published".to_string()
 }
 
+/// Create `dir` (and parents) with mode 0700 on Unix for any directory this process creates.
+/// Existing directories are left untouched.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Create missing components with mode 0700 from the start (no permissive window).
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn write_owner_file(owner_path: &Path, info: &serde_json::Value) {
+    use std::io::Write;
+    let tmp = owner_path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(info.to_string().as_bytes())?;
+        f.sync_all()
+    })();
+    if written.is_ok() {
+        if std::fs::rename(&tmp, owner_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Acquire the process-wide locks. Fails when another live instance holds the state directory
 /// or the endpoint path; running multiple instances requires distinct `--endpoint` paths and
 /// distinct `VLENY_ENGINE_STATE_DIR` directories.
 pub fn acquire(state_dir: &Path, endpoint: &Path) -> Result<InstanceLock, String> {
-    if let Err(e) = std::fs::create_dir_all(state_dir) {
+    if let Err(e) = create_private_dir(state_dir) {
         return Err(format!("cannot create state directory `{}`: {e}", state_dir.display()));
     }
     let state_dir = canonical_dir(state_dir);
@@ -135,19 +215,19 @@ pub fn acquire(state_dir: &Path, endpoint: &Path) -> Result<InstanceLock, String
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let Err(e) = std::fs::create_dir_all(endpoint_parent) {
+    if let Err(e) = create_private_dir(endpoint_parent) {
         return Err(format!(
             "cannot create endpoint directory `{}`: {e}",
             endpoint_parent.display()
         ));
     }
-    let endpoint_abs = canonical_dir(endpoint_parent).join(
-        endpoint
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("engine-endpoint.json"),
-    );
-    let endpoint_lock_path = lock_path_for_endpoint(&endpoint_abs);
+    let endpoint_name = endpoint
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("invalid endpoint path `{}`: missing file name", endpoint.display()))?;
+    let endpoint_abs = canonical_dir(endpoint_parent).join(endpoint_name);
+    let endpoint_lock_path = lock_path_for_endpoint(&endpoint_abs)?;
     let endpoint_file = match try_acquire(&endpoint_lock_path)? {
         Some(f) => f,
         None => {
@@ -166,10 +246,7 @@ pub fn acquire(state_dir: &Path, endpoint: &Path) -> Result<InstanceLock, String
         "pid": std::process::id(),
         "endpoint": display_path(&endpoint_abs),
     });
-    let tmp = owner_path.with_extension(format!("tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, info.to_string().as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, &owner_path);
-    }
+    write_owner_file(&owner_path, &info);
 
     Ok(InstanceLock { _state: state, _endpoint: endpoint_file })
 }
