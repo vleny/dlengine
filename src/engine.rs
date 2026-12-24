@@ -1118,6 +1118,9 @@ pub struct Replica {
     /// When the replica last became idle (`None` while busy or never used). Non-primary replicas
     /// idle for longer than `VLENY_REPLICA_IDLE_TTL_MS` are released.
     pub idle_since: Mutex<Option<Instant>>,
+    /// Reusable inference input tensor buffer (f32 elements), filled completely by preprocessing
+    /// before each use. Bounded by `VLENY_TENSOR_SCRATCH_MAX_BYTES` (default 64 MiB).
+    scratch: Mutex<Vec<f32>>,
 }
 
 impl Replica {
@@ -1126,8 +1129,37 @@ impl Replica {
             backend: Mutex::new(backend),
             busy: std::sync::atomic::AtomicBool::new(false),
             idle_since: Mutex::new(None),
+            scratch: Mutex::new(Vec::new()),
         })
     }
+}
+
+/// Upper bound for the reusable per-replica tensor buffer (`VLENY_TENSOR_SCRATCH_MAX_BYTES`,
+/// default 64 MiB). Larger requests allocate a one-off buffer instead of retaining it.
+pub const DEFAULT_TENSOR_SCRATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn tensor_scratch_max_bytes() -> usize {
+    std::env::var("VLENY_TENSOR_SCRATCH_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TENSOR_SCRATCH_MAX_BYTES)
+}
+
+/// Run `f` with a slice of `len` f32 elements backed by the replica's reusable buffer when it
+/// fits the configured cap. Every element of the slice is written by the caller before it is
+/// read (preprocessing fills the whole tensor). When the scratch buffer grows, old elements are
+/// zeroed once so the retained capacity is bounded by the largest tensor actually used.
+fn with_scratch<R>(replica: &Replica, len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    let max_bytes = tensor_scratch_max_bytes();
+    if max_bytes == 0 || len > max_bytes / std::mem::size_of::<f32>() {
+        let mut one_off = vec![0f32; len];
+        return f(&mut one_off);
+    }
+    let mut guard = lock(&replica.scratch);
+    if guard.len() < len {
+        guard.resize(len, 0.0);
+    }
+    f(&mut guard[..len])
 }
 
 /// Holds a replica busy for the duration of one request and releases it on drop.
@@ -1138,6 +1170,9 @@ pub struct ReplicaGuard {
 impl ReplicaGuard {
     pub fn backend(&self) -> &Mutex<Backend> {
         &self.replica.backend
+    }
+    fn replica(&self) -> &Replica {
+        &self.replica
     }
 }
 
@@ -2842,88 +2877,93 @@ fn run_inference(
 
     if batchable {
         let per = per_item_elems.unwrap();
-        let mut buf = vec![0f32; per * n_items];
-        let t0 = Instant::now();
-        preprocess_batch(
-            &prepared.items,
-            &mut buf,
-            per,
-            target_w,
-            target_h,
-            dst_color,
-            task,
-            request_id,
-        )?;
-        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        let t0 = Instant::now();
-        let outs = run_session(guard.backend(), &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
-        infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        drop(buf);
-        let mapped = map_outputs(slot, &outs)?;
-        for (i, item) in prepared.items.iter().enumerate() {
+        with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
-            results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
-            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        }
+            preprocess_batch(
+                &prepared.items,
+                buf,
+                per,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                request_id,
+            )?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let t0 = Instant::now();
+            let outs = run_session(guard.backend(), buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let mapped = map_outputs(slot, &outs)?;
+            for (i, item) in prepared.items.iter().enumerate() {
+                let t0 = Instant::now();
+                results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
+            Ok::<(), CErr>(())
+        })?;
     } else if batch_fits && n_items > 1 && preprocess_workers(n_items) > 1 {
         // Not batch-inferable, but all per-item tensors fit the payload budget: preprocess
         // every item in parallel up front, then run single-item inference sequentially.
         let per = per_item_elems.unwrap();
-        let mut buf = vec![0f32; per * n_items];
-        let t0 = Instant::now();
-        preprocess_batch(
-            &prepared.items,
-            &mut buf,
-            per,
-            target_w,
-            target_h,
-            dst_color,
-            task,
-            request_id,
-        )?;
-        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        for (i, item) in prepared.items.iter().enumerate() {
-            let tensor = &buf[i * per..(i + 1) * per];
+        with_scratch(guard.replica(), per * n_items, |buf| {
             let t0 = Instant::now();
-            let outs = run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize])?;
-            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            let mapped = map_outputs(slot, &outs)?;
-            let t0 = Instant::now();
-            results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
-            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        }
+            preprocess_batch(
+                &prepared.items,
+                buf,
+                per,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                request_id,
+            )?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            for (i, item) in prepared.items.iter().enumerate() {
+                let tensor = &buf[i * per..(i + 1) * per];
+                let t0 = Instant::now();
+                let outs = run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize])?;
+                infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                let mapped = map_outputs(slot, &outs)?;
+                let t0 = Instant::now();
+                results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
+            Ok::<(), CErr>(())
+        })?;
     } else {
         // Reuse one tensor buffer across items instead of allocating per item. Apply the same
         // 512 MiB canvas guard as preprocessing before allocating it.
         let per = per_item_elems
             .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
             .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
-        let mut scratch = vec![0f32; per];
-        for (i, item) in prepared.items.iter().enumerate() {
-            let t0 = Instant::now();
-            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-            geom::preprocess_for_profile_into(
-                img,
-                target_w,
-                target_h,
-                dst_color,
-                task,
-                Some((request_id, i)),
-                &mut scratch,
-            )
-            .map_err(|mut e| {
-                e.item_index = Some(i as u32);
-                e
-            })?;
-            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            let t0 = Instant::now();
-            let outs = run_session(guard.backend(), &scratch, &[1, 3, target_h as usize, target_w as usize])?;
-            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            let mapped = map_outputs(slot, &outs)?;
-            let t0 = Instant::now();
-            results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
-            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-        }
+        with_scratch(guard.replica(), per, |scratch| {
+            for (i, item) in prepared.items.iter().enumerate() {
+                let t0 = Instant::now();
+                let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+                geom::preprocess_for_profile_into(
+                    img,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    Some((request_id, i)),
+                    scratch,
+                )
+                .map_err(|mut e| {
+                    e.item_index = Some(i as u32);
+                    e
+                })?;
+                preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                let t0 = Instant::now();
+                let outs = run_session(guard.backend(), scratch, &[1, 3, target_h as usize, target_w as usize])?;
+                infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                let mapped = map_outputs(slot, &outs)?;
+                let t0 = Instant::now();
+                results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
+            Ok::<(), CErr>(())
+        })?;
     }
     let total_ns = (start.elapsed().as_nanos() as u64)
         .max(preprocess_ns.saturating_add(infer_ns).saturating_add(postprocess_ns));
