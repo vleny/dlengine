@@ -50,7 +50,7 @@ just build
 
 ### ONNX 图约束
 
-- 默认域 opset 1–23；禁止 external data。
+- 默认域 opset 1–21；禁止 external data。
 - 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3、静态 H/W 必须等于 `profile_data.input`。
 - 输出：float32、静态 batch 只能为 1。
 - 绑定角色齐全且与任务匹配。
