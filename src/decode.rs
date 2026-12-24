@@ -187,37 +187,42 @@ fn decode_boxes(
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| out[base + ch * a + anchor];
+    let row = |ch: usize| &out[base + ch * a..base + (ch + 1) * a];
+    // Output is channel-major [C, A]: scan each class row sequentially to find the
+    // per-anchor best score, then scan the four box rows sequentially to emit candidates.
+    // The per-anchor class visit order is unchanged, so results are bit-identical.
+    let mut best_score = vec![f32::NEG_INFINITY; a];
+    let mut best_cls = vec![0u32; a];
+    for cl in 0..nc {
+        let scores = row(4 + cl);
+        for (anchor, &s) in scores.iter().enumerate() {
+            if s.is_nan() {
+                continue;
+            }
+            if s > best_score[anchor] {
+                best_score[anchor] = s;
+                best_cls[anchor] = cl as u32;
+            }
+        }
+    }
+    let (cx_row, cy_row, w_row, h_row) = (row(0), row(1), row(2), row(3));
     let mut cands = Vec::new();
     for anchor in 0..a {
-        let cx = at(0, anchor);
-        let cy = at(1, anchor);
-        let w = at(2, anchor);
-        let h = at(3, anchor);
+        let cx = cx_row[anchor];
+        let cy = cy_row[anchor];
+        let w = w_row[anchor];
+        let h = h_row[anchor];
         if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(w) || !is_finite_f32(h) {
             continue;
         }
         if w <= 0.0 || h <= 0.0 {
             continue;
         }
-        // scores in output layout [C, A]
-        let mut best = f32::NEG_INFINITY;
-        let mut best_cls = 0usize;
-        let mut any = false;
-        for cl in 0..nc {
-            let s = at(4 + cl, anchor);
-            if s.is_nan() {
-                continue;
-            }
-            if !any || s > best {
-                best = s;
-                best_cls = cl;
-                any = true;
-            }
-        }
-        if !any || !best.is_finite() || best <= conf {
+        let best = best_score[anchor];
+        if !best.is_finite() || best <= conf {
             continue;
         }
+        let best_cls = best_cls[anchor] as usize;
         // xywh -> xyxy in canvas, then restore to original
         let x1 = cx - w / 2.0;
         let y1 = cy - h / 2.0;
@@ -350,15 +355,41 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+    let row = |ch: usize| &data[base + ch * a..base + (ch + 1) * a];
+    // Scan class rows sequentially to get each anchor's best score, matching the original
+    // per-anchor class visit order.
+    let mut best_score = vec![f32::NEG_INFINITY; a];
+    let mut best_cls = vec![0u32; a];
+    for cl in 0..nc {
+        let scores = row(8 + cl);
+        for (anchor, &s) in scores.iter().enumerate() {
+            if s.is_nan() {
+                continue;
+            }
+            if s > best_score[anchor] {
+                best_score[anchor] = s;
+                best_cls[anchor] = cl as u32;
+            }
+        }
+    }
+    let coord_rows: [&[f32]; 8] = [
+        row(0),
+        row(1),
+        row(2),
+        row(3),
+        row(4),
+        row(5),
+        row(6),
+        row(7),
+    ];
     let mut cands = Vec::new();
     for anchor in 0..a {
         // corners in canvas
         let mut q: Quad = [(0.0, 0.0); 4];
         let mut ok = true;
         for (k, corner) in q.iter_mut().enumerate() {
-            let x = at(2 * k, anchor);
-            let y = at(2 * k + 1, anchor);
+            let x = coord_rows[2 * k][anchor];
+            let y = coord_rows[2 * k + 1][anchor];
             if !is_finite_f32(x) || !is_finite_f32(y) {
                 ok = false;
                 break;
@@ -371,23 +402,11 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
         if quad_area(&q) <= 0.0 {
             continue;
         }
-        let mut best = f32::NEG_INFINITY;
-        let mut best_cls = 0usize;
-        let mut any = false;
-        for cl in 0..nc {
-            let s = at(8 + cl, anchor);
-            if s.is_nan() {
-                continue;
-            }
-            if !any || s > best {
-                best = s;
-                best_cls = cl;
-                any = true;
-            }
-        }
-        if !any || !best.is_finite() || best <= conf {
+        let best = best_score[anchor];
+        if !best.is_finite() || best <= conf {
             continue;
         }
+        let best_cls = best_cls[anchor] as usize;
         // restore each corner + clamp; fill bbox as enclosing box for NMS bookkeeping (unused for OBB)
         let mut rq: Quad = [(0.0, 0.0); 4];
         for (k, corner) in rq.iter_mut().enumerate() {
