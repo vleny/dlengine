@@ -573,24 +573,16 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     // Sampling tables depend only on geometry, not on the detection: compute once and reuse.
     let to_canvas = BilinearTable::new(wm, hm, canvas_w, canvas_h, None);
     let to_orig = BilinearTable::new(canvas_w, canvas_h, ow, oh, crop);
-    // Reused per-detection buffers; only `mask` is sized `ow * oh`.
+    // Reused per-detection buffers; only the proto logits and the bbox window mask are sized to
+    // the detection rather than the full image.
     let mut logits = vec![0f32; hm * wm];
     let mut canvas_rows = vec![0f32; canvas_h * canvas_w];
     let mut canvas_row_ready = vec![false; canvas_h];
-    let mut mask = vec![0u8; ow * oh];
+    let mut window = Vec::new();
 
     let mut detections = Vec::with_capacity(keep.len());
     for &i in &keep {
         let cd = &cands[i];
-        // combine coefficients with prototypes -> logits Hm x Wm
-        logits.fill(0.0);
-        for j in 0..nm {
-            let coef = at(4 + nc + j, cd.anchor);
-            let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
-            for p in 0..hm * wm {
-                logits[p] += coef * plane[p];
-            }
-        }
         // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
         // Only pixels whose center lies in the bbox can be foreground; everything else stays 0.
         // Each original pixel is independent, so restricting to that window is bit-identical.
@@ -601,43 +593,90 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         let x_hi = (((b[2] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, ow as i64) as usize;
         let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
         let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
-        mask.fill(0);
-        if x_lo < x_hi && y_lo < y_hi {
-            // Upsample only the canvas rows the window needs, once per detection.
-            // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
-            canvas_row_ready.fill(false);
-            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
-                for r in [cy0, cy1] {
-                    if !canvas_row_ready[r] {
-                        let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
-                        to_canvas.row(&logits, wm, r, row);
-                        canvas_row_ready[r] = true;
-                    }
-                }
+        if x_lo >= x_hi || y_lo >= y_hi {
+            let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &[]);
+            detections.push(Detection {
+                class_id: cd.class_id as i32,
+                label: ctx.pd.labels[cd.class_id].clone(),
+                score: cd.score,
+                bbox: Some(b),
+                mask_rle: Some(rle),
+                ..Default::default()
+            });
+            continue;
+        }
+        // Proto grid cells needed by the window: map the window's original pixels to canvas
+        // coordinates and those to proto cells; only this sub-rectangle is combined with the
+        // detection coefficients. Same per-cell addition order, so results are bit-identical.
+        let (mut px_lo, mut px_hi, mut py_lo, mut py_hi) = (wm, 0usize, hm, 0usize);
+        for &(cx0, cx1, _, _) in &to_orig.xs[x_lo..x_hi] {
+            for c in [cx0, cx1] {
+                let (p0, p1, _, _) = to_canvas.xs[c];
+                px_lo = px_lo.min(p0).min(p1);
+                px_hi = px_hi.max(p0).max(p1);
             }
-            for y in y_lo..y_hi {
-                let (y0, y1, fy, omy) = to_orig.ys[y];
-                let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
-                let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
-                let cy = y as f32 + 0.5;
-                for x in x_lo..x_hi {
-                    let (x0, x1, fx, omx) = to_orig.xs[x];
-                    let p00 = row0[x0];
-                    let p10 = row0[x1];
-                    let p01 = row1[x0];
-                    let p11 = row1[x1];
-                    let t = p00 * omx + p10 * fx;
-                    let bb = p01 * omx + p11 * fx;
-                    let v = t * omy + bb * fy;
-                    let cx = x as f32 + 0.5;
-                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
-                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
-                        mask[y * ow + x] = 1;
-                    }
+        }
+        for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
+            for r in [cy0, cy1] {
+                let (p0, p1, _, _) = to_canvas.ys[r];
+                py_lo = py_lo.min(p0).min(p1);
+                py_hi = py_hi.max(p0).max(p1);
+            }
+        }
+        for py in py_lo..=py_hi {
+            logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
+        }
+        for j in 0..nm {
+            let coef = at(4 + nc + j, cd.anchor);
+            let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
+            for py in py_lo..=py_hi {
+                let row = py * wm;
+                let src = &plane[row + px_lo..row + px_hi + 1];
+                let dst = &mut logits[row + px_lo..row + px_hi + 1];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d += coef * s;
                 }
             }
         }
-        let rle = geom::rle_encode(ow, oh, &mask);
+        let win_w = x_hi - x_lo;
+        let win_h = y_hi - y_lo;
+        window.clear();
+        window.resize(win_w * win_h, 0);
+        // Upsample only the canvas rows the window needs, once per detection.
+        // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
+        canvas_row_ready.fill(false);
+        for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
+            for r in [cy0, cy1] {
+                if !canvas_row_ready[r] {
+                    let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
+                    to_canvas.row(&logits, wm, r, row);
+                    canvas_row_ready[r] = true;
+                }
+            }
+        }
+        for y in y_lo..y_hi {
+            let (y0, y1, fy, omy) = to_orig.ys[y];
+            let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
+            let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
+            let cy = y as f32 + 0.5;
+            let win_row = (y - y_lo) * win_w;
+            for x in x_lo..x_hi {
+                let (x0, x1, fx, omx) = to_orig.xs[x];
+                let p00 = row0[x0];
+                let p10 = row0[x1];
+                let p01 = row1[x0];
+                let p11 = row1[x1];
+                let t = p00 * omx + p10 * fx;
+                let bb = p01 * omx + p11 * fx;
+                let v = t * omy + bb * fy;
+                let cx = x as f32 + 0.5;
+                let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
+                    window[win_row + (x - x_lo)] = 1;
+                }
+            }
+        }
+        let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &window);
         detections.push(Detection {
             class_id: cd.class_id as i32,
             label: ctx.pd.labels[cd.class_id].clone(),
