@@ -70,6 +70,25 @@ fn request_deadline<T>(req: &Request<T>) -> Option<Instant> {
     Instant::now().checked_add(dur)
 }
 
+/// Default idle time allowed between two `package_chunk` messages of a streaming
+/// `LoadModel` / `InspectModel` upload (`VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS`).
+pub const DEFAULT_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+/// Idle timeout for streaming package uploads: `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS`,
+/// `0` disables the idle timeout (a `grpc-timeout` deadline is still honored), invalid values
+/// fall back to the default.
+fn package_upload_idle_timeout() -> Option<Duration> {
+    let ms = std::env::var("VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS);
+    if ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(ms))
+    }
+}
+
 /// Resolves once the engine has begun graceful shutdown.
 async fn shutdown_signal(engine: &Engine) {
     loop {
@@ -96,6 +115,8 @@ impl Drop for CancelOnDrop {
 async fn next_message_or_shutdown<T: prost::Message + Default>(
     engine: &Engine,
     stream: &mut Streaming<T>,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
 ) -> Result<Option<T>, Status> {
     let notified = engine.shutdown_notify.notified();
     tokio::pin!(notified);
@@ -103,10 +124,33 @@ async fn next_message_or_shutdown<T: prost::Message + Default>(
     if engine.is_shutting_down() {
         return Err(shutdown_status());
     }
+    let now = Instant::now();
+    if deadline.is_some_and(|d| now >= d) {
+        return Err(CErr::new(Code::EngineUnavailable, "request deadline exceeded during package upload").to_status(""));
+    }
+    // Wait budget: the idle timeout, bounded by the remaining `grpc-timeout` deadline.
+    let mut budget = idle;
+    if let Some(d) = deadline {
+        let rem = d.saturating_duration_since(now);
+        budget = Some(budget.map_or(rem, |b| b.min(rem)));
+    }
     tokio::select! {
         biased;
         _ = &mut notified => Err(shutdown_status()),
         r = stream.message() => r,
+        _ = async {
+            match budget {
+                Some(b) => tokio::time::sleep(b).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            let msg = if deadline.is_some_and(|d| Instant::now() >= d) {
+                "request deadline exceeded during package upload"
+            } else {
+                "package upload idle timeout"
+            };
+            Err(CErr::new(Code::EngineUnavailable, msg).to_status(""))
+        }
     }
 }
 
@@ -256,9 +300,11 @@ fn extend_package(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Status> {
 async fn read_source_load(
     mut stream: Streaming<pb::LoadModelRequest>,
     engine: &Engine,
+    deadline: Option<Instant>,
 ) -> Result<(String, StreamSource), Status> {
     use pb::load_model_request::Source;
-    let first = match next_message_or_shutdown(engine, &mut stream).await? {
+    let idle = package_upload_idle_timeout();
+    let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
         Some(m) => m,
         None => return Err(CErr::bad("empty LoadModel stream").to_status("")),
     };
@@ -278,7 +324,7 @@ async fn read_source_load(
                 return Err(CErr::bad("path must be non-empty").to_status(""));
             }
             // Only one request message allowed with path.
-            if next_message_or_shutdown(engine, &mut stream).await?.is_some() {
+            if next_message_or_shutdown(engine, &mut stream, deadline, idle).await?.is_some() {
                 return Err(CErr::bad("multiple messages with path source").to_status(""));
             }
             Ok((model_id, StreamSource::Path(p.clone())))
@@ -288,7 +334,7 @@ async fn read_source_load(
             let mut buf = Vec::with_capacity(c.data.len().min(engine::MAX_PACKAGE_CHUNK_BYTES));
             extend_package(&mut buf, &c.data)?;
             loop {
-                match next_message_or_shutdown(engine, &mut stream).await {
+                match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
                     Ok(Some(m)) => {
                         if m.model_id != model_id {
                             return Err(CErr::bad("model_id differs between stream messages").to_status(""));
@@ -313,9 +359,11 @@ async fn read_source_load(
 async fn read_source_inspect(
     engine: &Engine,
     mut stream: Streaming<pb::InspectModelRequest>,
+    deadline: Option<Instant>,
 ) -> Result<StreamSource, Status> {
     use pb::inspect_model_request::Source;
-    let first = match next_message_or_shutdown(engine, &mut stream).await? {
+    let idle = package_upload_idle_timeout();
+    let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
         Some(m) => m,
         None => return Err(CErr::bad("empty InspectModel stream").to_status("")),
     };
@@ -325,7 +373,7 @@ async fn read_source_inspect(
             if p.is_empty() {
                 return Err(CErr::bad("path must be non-empty").to_status(""));
             }
-            if next_message_or_shutdown(engine, &mut stream).await?.is_some() {
+            if next_message_or_shutdown(engine, &mut stream, deadline, idle).await?.is_some() {
                 return Err(CErr::bad("multiple messages with path source").to_status(""));
             }
             Ok(StreamSource::Path(p.clone()))
@@ -335,7 +383,7 @@ async fn read_source_inspect(
             let mut buf = Vec::with_capacity(c.data.len().min(engine::MAX_PACKAGE_CHUNK_BYTES));
             extend_package(&mut buf, &c.data)?;
             loop {
-                match next_message_or_shutdown(engine, &mut stream).await {
+                match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
                     Ok(Some(m)) => match m.source.as_ref() {
                         Some(Source::PackageChunk(c2)) => {
                             check_package_chunk(&c2.data)?;
@@ -361,10 +409,12 @@ impl InferenceService for DlService {
         if self.engine.is_shutting_down() {
             return Err(shutdown_status());
         }
-        let (model_id, source) = read_source_load(request.into_inner(), &self.engine).await?;
+        let deadline = request_deadline(&request);
+        // Count the upload phase as in-flight work so graceful shutdown drains it.
+        let work = self.engine.begin_work();
+        let (model_id, source) = read_source_load(request.into_inner(), &self.engine, deadline).await?;
         let engine = self.engine.clone();
         let mid = model_id.clone();
-        let work = engine.begin_work();
         let resp = tokio::task::spawn_blocking(move || {
             let _work = work;
             let src = match source {
@@ -395,9 +445,11 @@ impl InferenceService for DlService {
         if self.engine.is_shutting_down() {
             return Err(shutdown_status());
         }
-        let source = read_source_inspect(&self.engine, request.into_inner()).await?;
+        let deadline = request_deadline(&request);
+        // Count the upload phase as in-flight work so graceful shutdown drains it.
+        let work = self.engine.begin_work();
+        let source = read_source_inspect(&self.engine, request.into_inner(), deadline).await?;
         let engine = self.engine.clone();
-        let work = engine.begin_work();
         let r = tokio::task::spawn_blocking(move || {
             let _work = work;
             let bytes = match source {
