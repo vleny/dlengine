@@ -2359,6 +2359,13 @@ struct CheckedItem<'a> {
     data: ItemData<'a>,
 }
 
+/// An encoded payload that passed the cheap structural checks and still needs pixel decoding.
+struct EncodedJob<'a> {
+    idx: usize,
+    data: &'a [u8],
+    declared: Option<ImgFormat>,
+}
+
 /// Accumulate whole-request payload totals (`total`, `inline`, `decoded_raw`). Overflow is
 /// reported as `INPUT_MISMATCH` (§3.2 算术安全); exceeding a limit as `PAYLOAD_TOO_LARGE`
 /// without `item_index` (§3.2).
@@ -2413,6 +2420,45 @@ pub fn prepare_bound(
     same_machine: bool,
 ) -> CResult<(PreparedRequest, ShmLease)> {
     let target_color = slot.manifest.profile_data.input.color_format;
+
+    // Cheap structural pre-scan of encoded payloads. Pixel decoding happens in parallel
+    // windows during the ordered validation pass below, so the first failing item index and
+    // check precedence match serial order and at most `workers` images are decoded ahead.
+    let mut encoded_jobs: Vec<EncodedJob<'_>> = Vec::new();
+    let mut encoded_errors: BTreeMap<usize, CErr> = BTreeMap::new();
+    for (idx, item) in req.items.iter().enumerate() {
+        let Some(payload) = item.payload.as_ref() else { continue };
+        let Some(pb::pixel_payload::Storage::Encoded(enc)) = payload.storage.as_ref() else { continue };
+        let idx_u32 = idx as u32;
+        if item.frame.is_some() {
+            encoded_errors.insert(idx, CErr::input_item(idx_u32, "frame must not be set for encoded payload"));
+            continue;
+        }
+        if enc.data.is_empty() {
+            encoded_errors.insert(idx, CErr::input_item(idx_u32, "encoded.data must not be empty"));
+            continue;
+        }
+        let declared = match enc.format {
+            None => None,
+            Some(v) => match img_format_from_proto(v) {
+                Some(f) => Some(f),
+                None => {
+                    encoded_errors.insert(idx, CErr::input_item(idx_u32, "invalid encoded.format"));
+                    continue;
+                }
+            },
+        };
+        if (enc.data.len() as u64) > MAX_ITEM_PAYLOAD_BYTES {
+            encoded_errors.insert(
+                idx,
+                CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32),
+            );
+            continue;
+        }
+        encoded_jobs.push(EncodedJob { idx, data: enc.data.as_slice(), declared });
+    }
+    let mut encoded_decoded: BTreeMap<usize, CResult<imaging::DecodedImage>> = BTreeMap::new();
+    let mut next_encoded_job = 0usize;
 
     let mut checked: Vec<CheckedItem<'_>> = Vec::with_capacity(req.items.len());
     let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
@@ -2490,39 +2536,28 @@ pub fn prepare_bound(
                 });
             }
             pb::pixel_payload::Storage::Encoded(enc) => {
-                if item.frame.is_some() {
-                    return Err(CErr::input_item(idx_u32, "frame must not be set for encoded payload"));
+                if let Some(e) = encoded_errors.remove(&idx) {
+                    return Err(e);
                 }
-                if enc.data.is_empty() {
-                    return Err(CErr::input_item(idx_u32, "encoded.data must not be empty"));
+                if !encoded_decoded.contains_key(&idx) {
+                    // The ordered pass reached an encoded item not yet decoded: decode the
+                    // next window of jobs in parallel so decode work overlaps across items.
+                    let window_len = preprocess_workers(encoded_jobs.len());
+                    let end = (next_encoded_job + window_len).min(encoded_jobs.len());
+                    let window = &encoded_jobs[next_encoded_job..end];
+                    next_encoded_job = end;
+                    decode_encoded_window(window, preprocess_workers(window.len()), &mut encoded_decoded);
                 }
-                let declared = match enc.format {
-                    None => None,
-                    Some(v) => Some(
-                        img_format_from_proto(v)
-                            .ok_or_else(|| CErr::input_item(idx_u32, "invalid encoded.format"))?,
-                    ),
+                let decoded = match encoded_decoded.remove(&idx) {
+                    Some(Ok(d)) => d,
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(CErr::input_item(idx_u32, "encoded image: not decoded")),
                 };
                 let bytes = enc.data.len() as u64;
-                if bytes > MAX_ITEM_PAYLOAD_BYTES {
-                    return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
-                }
-                let decoded = imaging::decode_encoded(&enc.data, declared).map_err(|e| match e {
-                    imaging::ImgError::TooLarge(m) => {
-                        CErr::new(Code::PayloadTooLarge, format!("encoded image: {m}")).with_item(idx_u32)
-                    }
-                    other => CErr::input_item(idx_u32, format!("encoded image: {}", other.message())),
-                })?;
-                if decoded.width == 0 || decoded.height == 0 || decoded.width > 65536 || decoded.height > 65536 {
-                    return Err(CErr::input_item(idx_u32, "decoded image dimensions out of range"));
-                }
                 let decoded_bytes = (decoded.width as u64)
                     .checked_mul(decoded.height as u64)
                     .and_then(|v| v.checked_mul(decoded.color.channels() as u64))
                     .ok_or_else(|| CErr::input_item(idx_u32, "arithmetic overflow"))?;
-                if decoded_bytes > MAX_ITEM_PAYLOAD_BYTES {
-                    return Err(CErr::new(Code::PayloadTooLarge, "decoded image exceeds 128 MB").with_item(idx_u32));
-                }
                 check_color_compat(decoded.color, target_color, idx_u32)?;
                 let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, decoded_bytes);
                 checked.push(CheckedItem {
@@ -2662,6 +2697,78 @@ pub fn prepare_bound(
         PreparedRequest { model: slot.clone(), params, items: out_items },
         lease,
     ))
+}
+
+/// Decode a window of encoded jobs, across up to `workers` threads, and store the per-item
+/// results keyed by item index.
+fn decode_encoded_window(
+    window: &[EncodedJob<'_>],
+    workers: usize,
+    out: &mut BTreeMap<usize, CResult<imaging::DecodedImage>>,
+) {
+    let n = window.len();
+    let workers = workers.min(n).max(1);
+    if workers <= 1 {
+        for job in window {
+            out.insert(job.idx, decode_encoded_item(job.data, job.declared, job.idx as u32));
+        }
+        return;
+    }
+    let chunk_len = n.div_ceil(workers);
+    let mut slots: Vec<Option<(usize, CResult<imaging::DecodedImage>)>> = (0..n).map(|_| None).collect();
+    let mut panic_payload = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest: &mut [Option<(usize, CResult<imaging::DecodedImage>)>] = &mut slots;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk_len.min(n - start);
+            let (region, tail) = rest.split_at_mut(len);
+            rest = tail;
+            let jobs = &window[start..start + len];
+            handles.push(scope.spawn(move || {
+                for (k, job) in jobs.iter().enumerate() {
+                    region[k] = Some((job.idx, decode_encoded_item(job.data, job.declared, job.idx as u32)));
+                }
+            }));
+            start += len;
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
+        }
+    });
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+    for (idx, r) in slots.into_iter().flatten() {
+        out.insert(idx, r);
+    }
+}
+
+/// Decode one encoded item and run the post-decode checks, mapping errors to item-scoped
+/// errors. Used by the parallel pre-decode stage in `prepare_bound`.
+fn decode_encoded_item(data: &[u8], declared: Option<ImgFormat>, idx_u32: u32) -> CResult<imaging::DecodedImage> {
+    let decoded = imaging::decode_encoded(data, declared).map_err(|e| match e {
+        imaging::ImgError::TooLarge(m) => {
+            CErr::new(Code::PayloadTooLarge, format!("encoded image: {m}")).with_item(idx_u32)
+        }
+        other => CErr::input_item(idx_u32, format!("encoded image: {}", other.message())),
+    })?;
+    if decoded.width == 0 || decoded.height == 0 || decoded.width > 65536 || decoded.height > 65536 {
+        return Err(CErr::input_item(idx_u32, "decoded image dimensions out of range"));
+    }
+    let decoded_bytes = (decoded.width as u64)
+        .checked_mul(decoded.height as u64)
+        .and_then(|v| v.checked_mul(decoded.color.channels() as u64))
+        .ok_or_else(|| CErr::input_item(idx_u32, "arithmetic overflow"))?;
+    if decoded_bytes > MAX_ITEM_PAYLOAD_BYTES {
+        return Err(CErr::new(Code::PayloadTooLarge, "decoded image exceeds 128 MB").with_item(idx_u32));
+    }
+    Ok(decoded)
 }
 
 fn check_shm_static(reg: &ShmRegistry, s: &pb::ShmSlot, idx: u32) -> CResult<()> {

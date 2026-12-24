@@ -174,7 +174,7 @@ just build
 | TIFF | 单页；8-bit Gray/RGB；拒绝 16-bit、alpha、palette；压缩仅 None/LZW/Deflate/PackBits |
 | JPEG 2000 | 仅 `.jp2` 容器；推理仅 8-bit；Gray/RGB；拒绝 alpha |
 
-不应用 EXIF 方向。
+不应用 EXIF 方向。多图请求中的编码载荷按项并行解码，并发度与预处理一致；校验顺序、最低失败项下标与总量上限语义不变。
 
 ## 配置
 
