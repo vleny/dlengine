@@ -6,38 +6,80 @@ use dlengine::engine::{self, Engine};
 use dlengine::runtime;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const ENDPOINT_VERSION: u32 = 1;
 const PROTO_PACKAGE: &str = "dl.engine.v1";
 
-fn default_endpoint_path() -> PathBuf {
+/// Resolve the endpoint descriptor path: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform
+/// default. Every source must yield an absolute path; errors carry `ENDPOINT_PATH_INVALID(path)`.
+fn resolve_endpoint_path() -> Result<PathBuf, String> {
+    fn absolute(p: PathBuf) -> Result<PathBuf, String> {
+        if !p.is_absolute() {
+            return Err(format!(
+                "ENDPOINT_PATH_INVALID({}): endpoint path must be absolute",
+                p.display()
+            ));
+        }
+        Ok(p)
+    }
+    if let Ok(p) = std::env::var("DEPLOY_CONFIG_PATH") {
+        return absolute(PathBuf::from(p));
+    }
     if let Ok(p) = std::env::var("VLENY_ENDPOINT_PATH") {
-        return PathBuf::from(p);
+        return absolute(PathBuf::from(p));
     }
     #[cfg(windows)]
     {
-        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(lad).join("vleny").join("engine-endpoint.json");
+        let lad = std::env::var("LOCALAPPDATA").map_err(|_| {
+            "ENDPOINT_PATH_INVALID(path): LOCALAPPDATA is not set".to_string()
+        })?;
+        let base = PathBuf::from(lad);
+        if !base.is_absolute() {
+            return Err(format!(
+                "ENDPOINT_PATH_INVALID({}): LOCALAPPDATA must be absolute",
+                base.display()
+            ));
         }
+        return Ok(base.join("vleny").join("engine-endpoint.json"));
     }
     #[cfg(unix)]
     {
         if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("vleny").join("engine-endpoint.json");
+                let base = PathBuf::from(xdg);
+                if !base.is_absolute() {
+                    return Err(format!(
+                        "ENDPOINT_PATH_INVALID({}): XDG_RUNTIME_DIR must be absolute",
+                        base.display()
+                    ));
+                }
+                return Ok(base.join("vleny").join("engine-endpoint.json"));
             }
         }
-        return PathBuf::from(format!("/tmp/vleny-{}/engine-endpoint.json", unsafe { libc::getuid() }));
+        return Ok(PathBuf::from(format!(
+            "/tmp/vleny-{}/engine-endpoint.json",
+            unsafe { libc::getuid() }
+        )));
     }
     #[allow(unreachable_code)]
-    std::env::temp_dir().join("vleny").join("engine-endpoint.json")
+    absolute(std::env::temp_dir().join("vleny").join("engine-endpoint.json"))
 }
 
 fn validate_endpoint_path(p: &Path) -> Result<(), String> {
     if !p.is_absolute() {
-        return Err(format!("endpoint path `{}` must be absolute", p.display()));
+        return Err(format!("ENDPOINT_PATH_INVALID({}): endpoint path must be absolute", p.display()));
     }
     Ok(())
+}
+
+/// Only exact `127.0.0.1` / `::1` loopback is accepted; the rest of `127.0.0.0/8`, IPv4-mapped
+/// addresses, `localhost` names and wildcard binds are rejected.
+fn is_exact_loopback(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(127, 0, 0, 1),
+        std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+    }
 }
 
 fn endpoint_address(addr: SocketAddr) -> String {
@@ -50,11 +92,58 @@ fn endpoint_address(addr: SocketAddr) -> String {
 
 fn publish_endpoint(path: &Path, addr: SocketAddr) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let uid = unsafe { libc::geteuid() };
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("endpoint directory `{}` must be a real directory", parent.display()),
+                        ));
+                    }
+                    if meta.uid() != uid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("endpoint directory `{}` is not owned by the current user", parent.display()),
+                        ));
+                    }
+                    if meta.mode() & 0o777 != 0o700 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "endpoint directory `{}` must have mode 0700 (found {:o})",
+                                parent.display(),
+                                meta.mode() & 0o777
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                    let meta = std::fs::symlink_metadata(parent)?;
+                    if meta.file_type().is_symlink()
+                        || !meta.is_dir()
+                        || meta.uid() != uid
+                        || meta.mode() & 0o777 != 0o700
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("endpoint directory `{}` is not private", parent.display()),
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+            // Windows has no portable mode-0700 equivalent; the descriptor is written with
+            // default user-profile ACLs, matching the existing behavior.
         }
     }
     let doc = serde_json::json!({
@@ -75,13 +164,27 @@ fn publish_endpoint(path: &Path, addr: SocketAddr) -> std::io::Result<()> {
     ));
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(doc.to_string().as_bytes())?;
         f.sync_all()?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = f.metadata()?;
+            if meta.mode() & 0o777 != 0o600 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("endpoint temp file mode is {:o}, expected 0600", meta.mode() & 0o777),
+                ));
+            }
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     })();
@@ -136,7 +239,16 @@ fn main() {
     if let Some(Command::Predict(args)) = &cli.command {
         std::process::exit(cli::run_predict(args));
     }
-    let endpoint_path = cli.endpoint.clone().unwrap_or_else(default_endpoint_path);
+    let endpoint_path = match cli.endpoint.clone() {
+        Some(p) => p,
+        None => match resolve_endpoint_path() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("dlengine: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     if let Err(e) = validate_endpoint_path(&endpoint_path) {
         eprintln!("dlengine: {e}");
         std::process::exit(2);
@@ -177,8 +289,8 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     };
     let local_addr = listener.local_addr().unwrap_or(addr);
     // Same-machine only by default: refuse non-loopback plaintext unless deployment config allows.
-    if !local_addr.ip().is_loopback() {
-        eprintln!("dlengine: refusing to listen on non-loopback address {local_addr} without TLS");
+    if !is_exact_loopback(local_addr.ip()) {
+        eprintln!("dlengine: refusing to listen on non-loopback address {local_addr}");
         std::process::exit(1);
     }
     if let Err(e) = publish_endpoint(&endpoint_path, local_addr) {
@@ -199,6 +311,12 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         .add_service(service)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
+    // Bounded drain: wait for accepted blocking tasks until the shutdown grace deadline.
+    let remaining = engine
+        .shutdown_deadline()
+        .map(|d| d.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(engine::shutdown_grace);
+    let _ = engine.wait_work_idle(remaining).await;
     remove_endpoint(&endpoint_path, local_addr);
     if let Err(e) = result {
         eprintln!("dlengine: server error: {e}");
