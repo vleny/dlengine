@@ -8,6 +8,7 @@ use crate::manifest::{ColorFormat, Manifest, ParamValue, Task};
 use crate::pb;
 use crate::shm::ShmRegistry;
 use crate::vlenym;
+use ort::value::DynValue;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2619,7 +2620,7 @@ fn run_inference(
         let outs = run_session(guard.backend(), &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
         infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         drop(buf);
-        let mapped = map_outputs(slot, &outs);
+        let mapped = map_outputs(slot, &outs)?;
         for (i, item) in prepared.items.iter().enumerate() {
             let t0 = Instant::now();
             results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
@@ -2639,7 +2640,7 @@ fn run_inference(
             let outs = run_session(guard.backend(), &p.tensor, &[1, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             drop(p);
-            let mapped = map_outputs(slot, &outs);
+            let mapped = map_outputs(slot, &outs)?;
             let t0 = Instant::now();
             results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
             postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
@@ -2723,16 +2724,21 @@ fn run_session(
     }
 }
 
-type RawSessionOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
+type RawSessionOutputs = Vec<(String, DynValue)>;
 
-fn map_outputs<'a>(slot: &ModelSlot, outs: &'a [(String, Vec<usize>, Vec<f32>)]) -> RawOutputs<'a> {
+/// Borrow tensor data from the still-alive session outputs into `RawOutputs`.
+fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {
     let mut map = RawOutputs::new();
     for b in &slot.manifest.outputs {
-        if let Some((_, shape, data)) = outs.iter().find(|(name, _, _)| *name == b.name) {
-            map.insert(b.role.clone(), (shape.clone(), Cow::Borrowed(data.as_slice())));
+        if let Some((_, value)) = outs.iter().find(|(name, _)| *name == b.name) {
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name)))?;
+            let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+            map.insert(b.role.clone(), (shape, Cow::Borrowed(data)));
         }
     }
-    map
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------
