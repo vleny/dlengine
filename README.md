@@ -217,12 +217,14 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 
 | 变量 | 默认 / 取值 | 说明 |
 |---|---|---|
+| `DEPLOY_CONFIG_PATH` | – | 部署配置指定端点路径；优先级高于 `VLENY_ENDPOINT_PATH`，必须为绝对路径，空串同样报错 exit 2 |
 | `VLENY_ENDPOINT_PATH` | Windows `%LOCALAPPDATA%\vleny\engine-endpoint.json`（否则 `temp_dir()/vleny/engine-endpoint.json`）；Unix `$XDG_RUNTIME_DIR/vleny/engine-endpoint.json`（非空），否则 `/tmp/vleny-<uid>/engine-endpoint.json` | `--endpoint` 未指定时使用；必须为绝对路径，空串同样报错 exit 2 |
 | `VLENY_ENGINE_STATE_DIR` | Windows `%LOCALAPPDATA%\vleny\dlengine`；否则 `$XDG_STATE_HOME/vleny/dlengine`；否则 `$HOME/.local/state/vleny/dlengine`；否则 `temp_dir()/vleny-dlengine` | 模型持久化目录，模型置于其下 `models/`；同一目录同时只允许一个实例 |
 | `VLENY_MAX_RESIDENT_MODELS` | `0`（不限） | `READY` 模型数量上限；`0` 表示不限，解析失败按 0 |
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
+| `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
@@ -269,7 +271,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 |---|---|
 | 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（stderr `dlengine: ...`） |
-| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；单实例锁被占用；服务错误 |
+| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
 
 ### 错误码与 gRPC 状态
 
