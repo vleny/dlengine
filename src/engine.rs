@@ -2344,17 +2344,19 @@ pub fn color_from_proto(v: i32) -> Option<ColorFormat> {
     }
 }
 
-enum ItemData {
-    Pixels { frame: pb::Frame, pixels: Vec<u8> },
+/// Validated per-item payload. Inline `pixels` are borrowed from the request and only
+/// materialized after whole-request validation passes, so they are never cloned.
+enum ItemData<'a> {
+    Pixels { frame: pb::Frame, pixels: &'a [u8] },
     Shm { s: pb::ShmSlot, frame: pb::Frame },
     Other { color: ColorFormat, pixels: Vec<u8> },
 }
 
-struct CheckedItem {
+struct CheckedItem<'a> {
     orig_w: u32,
     orig_h: u32,
     color: ColorFormat,
-    data: ItemData,
+    data: ItemData<'a>,
 }
 
 /// Accumulate whole-request payload totals (`total`, `inline`, `decoded_raw`). Overflow is
@@ -2412,7 +2414,7 @@ pub fn prepare_bound(
 ) -> CResult<(PreparedRequest, ShmLease)> {
     let target_color = slot.manifest.profile_data.input.color_format;
 
-    let mut checked: Vec<CheckedItem> = Vec::with_capacity(req.items.len());
+    let mut checked: Vec<CheckedItem<'_>> = Vec::with_capacity(req.items.len());
     let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
@@ -2448,7 +2450,7 @@ pub fn prepare_bound(
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    data: ItemData::Pixels { frame, pixels: pix.clone() },
+                    data: ItemData::Pixels { frame, pixels: pix.as_slice() },
                 });
             }
             pb::pixel_payload::Storage::Shm(slot_ref) => {
@@ -2626,11 +2628,10 @@ pub fn prepare_bound(
         }
         drop(reg);
         let mut shm_iter = data_by_idx.into_iter();
-        for (idx, c) in checked.into_iter().enumerate() {
-            let _ = idx;
+        for c in checked {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = compact_rows(&pixels, c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = compact_rows_into_owned(pixels.to_owned(), c.orig_w, c.orig_h, c.color, frame.stride);
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
                 ItemData::Other { color: _, pixels } => {
@@ -2638,7 +2639,7 @@ pub fn prepare_bound(
                 }
                 ItemData::Shm { s: _, frame } => {
                     let (_, raw) = shm_iter.next().expect("shm data in item order");
-                    let compact = compact_rows(&raw, c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = compact_rows_into_owned(raw, c.orig_w, c.orig_h, c.color, frame.stride);
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
             }
@@ -2647,7 +2648,7 @@ pub fn prepare_bound(
         for c in checked {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = compact_rows(&pixels, c.orig_w, c.orig_h, c.color, frame.stride);
+                    let compact = compact_rows_into_owned(pixels.to_owned(), c.orig_w, c.orig_h, c.color, frame.stride);
                     out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
                 ItemData::Other { color: _, pixels } => {
@@ -2717,14 +2718,19 @@ fn validate_raw_pixels(w: u32, h: u32, cf: ColorFormat, stride: u32, bytes: u64,
     Ok(())
 }
 
-fn compact_rows(data: &[u8], w: u32, h: u32, cf: ColorFormat, stride: u32) -> Vec<u8> {
+/// Trim or compact a validated pixel buffer. When the row stride already equals the compact
+/// width (no padding) the owned buffer is truncated in place and returned without copying;
+/// padded rows are copied once into a new compact buffer.
+fn compact_rows_into_owned(mut data: Vec<u8>, w: u32, h: u32, cf: ColorFormat, stride: u32) -> Vec<u8> {
     let c = cf.channels();
     let row_bytes = w as usize * c;
     let s = if stride == 0 { row_bytes } else { stride as usize };
+    let needed = row_bytes * h as usize;
     if s == row_bytes {
-        return data[..row_bytes * h as usize].to_vec();
+        data.truncate(needed);
+        return data;
     }
-    let mut out = Vec::with_capacity(row_bytes * h as usize);
+    let mut out = Vec::with_capacity(needed);
     for y in 0..h as usize {
         let start = y * s;
         let end = start + row_bytes;
@@ -3372,6 +3378,22 @@ mod preprocess_parallel_tests {
         let err = preprocess_batch(&bad, &mut buf, per, 16, 16, ColorFormat::Gray, Task::Detection, "r")
             .unwrap_err();
         assert_eq!(err.item_index, Some(0));
+    }
+
+    #[test]
+    fn compact_rows_reuses_unpadded_buffer_and_strips_padding() {
+        // Stride equals width * channels: the owned buffer is reused (no copy) and trimmed.
+        let data = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let ptr = data.as_ptr();
+        let out = compact_rows_into_owned(data, 2, 2, ColorFormat::Rgb, 6);
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(out.as_ptr(), ptr);
+        // stride == 0 is treated as compact.
+        let out = compact_rows_into_owned(vec![1, 2, 3, 4, 5, 6, 99], 2, 1, ColorFormat::Rgb, 0);
+        assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
+        // Padded rows are copied into a compact buffer.
+        let padded = vec![1, 2, 3, 9, 9, 4, 5, 6, 9, 9];
+        assert_eq!(compact_rows_into_owned(padded, 2, 2, ColorFormat::Rgb, 5), vec![1, 2, 3, 4, 5, 6]);
     }
 }
 
