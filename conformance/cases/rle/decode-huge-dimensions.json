@@ -1,0 +1,17 @@
+{
+  "id": "decode-huge-dimensions",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 65537,
+    "height": 1,
+    "mask_rle_hex": "818004"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_INVALID_INPUT",
+      "field_path": "width/height"
+    }
+  }
+}

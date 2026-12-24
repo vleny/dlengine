@@ -645,7 +645,8 @@ fn check_string_list(obj: &Map<String, Value>, key: &str, required: bool) -> CRe
     }
 }
 
-fn check_profile_data(v: &Value, task: Task) -> CResult<ProfileData> {
+/// Validate a `profile_data` JSON value against a Profile's schema.
+pub fn check_profile_data(v: &Value, task: Task) -> CResult<ProfileData> {
     let obj = v
         .as_object()
         .ok_or_else(|| CErr::package("profile_data", "profile_data must be an object"))?;

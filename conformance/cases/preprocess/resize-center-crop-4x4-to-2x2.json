@@ -1,0 +1,22 @@
+{
+  "id": "resize-center-crop-4x4-to-2x2",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "resize_center_crop",
+    "width": 4,
+    "height": 4,
+    "color_format": "GRAY",
+    "pixels_hex": "00326496144678aa285a8cbe3c6ea0d2",
+    "target_width": 2,
+    "target_height": 2
+  },
+  "expect": {
+    "result": {
+      "width": 2,
+      "height": 2,
+      "color_format": "GRAY",
+      "pixels_hex": "328052a0"
+    }
+  }
+}

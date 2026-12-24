@@ -1,0 +1,22 @@
+{
+  "id": "resize-center-crop-nonsquare-direct",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "resize_center_crop",
+    "width": 4,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "00326496144678aa285a8cbe",
+    "target_width": 6,
+    "target_height": 5
+  },
+  "expect": {
+    "result": {
+      "width": 6,
+      "height": 5,
+      "color_format": "GRAY",
+      "pixels_hex": "00193a5c7d9608214264859e142d4e7091aa20395a7c9db628416284a5be"
+    }
+  }
+}

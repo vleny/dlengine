@@ -1,0 +1,24 @@
+{
+  "id": "unix-with-tls-rejected",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v1",
+      "transport": "unix",
+      "address": "/tmp/vleny.sock",
+      "tls": {
+        "enabled": true
+      }
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_TLS_INVALID",
+      "field_path": "tls"
+    }
+  }
+}

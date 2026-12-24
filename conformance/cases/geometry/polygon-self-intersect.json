@@ -1,0 +1,36 @@
+{
+  "id": "polygon-self-intersect",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "polygon",
+    "width": 10,
+    "height": 10,
+    "polygon": [
+      [
+        [
+          1,
+          1
+        ],
+        [
+          5,
+          5
+        ],
+        [
+          5,
+          1
+        ],
+        [
+          1,
+          5
+        ]
+      ]
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "POLYGON_INVALID",
+      "field_path": "polygon[0]"
+    }
+  }
+}

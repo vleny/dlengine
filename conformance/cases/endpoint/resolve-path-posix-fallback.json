@@ -1,0 +1,16 @@
+{
+  "id": "resolve-path-posix-fallback",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {}
+  },
+  "expect": {
+    "result": {
+      "path": "/tmp/vleny-1000/engine-endpoint.json"
+    }
+  }
+}

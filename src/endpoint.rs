@@ -1,0 +1,388 @@
+//! Endpoint descriptor, path resolution and permission validation (inference-protocol §1.2).
+//!
+//! All functions are pure: platform behaviour (POSIX / Windows) is selected by `Platform`
+//! rather than the host OS, and filesystem state is passed in as plain data.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const ENDPOINT_VERSION: u32 = 1;
+pub const PROTO_PACKAGE: &str = "dl.engine.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Posix,
+    Windows,
+}
+
+/// Conformance error code + field path (inference-protocol §1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointError {
+    pub code: &'static str,
+    pub field_path: &'static str,
+    pub message: String,
+}
+
+impl EndpointError {
+    fn new(code: &'static str, field_path: &'static str, message: impl Into<String>) -> Self {
+        Self { code, field_path, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
+/// Validated endpoint descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedDescriptor {
+    Tcp {
+        host: String,
+        port: u16,
+        tls_enabled: bool,
+        server_name: Option<String>,
+        ca_cert_path: Option<String>,
+    },
+    Unix {
+        socket_path: String,
+    },
+}
+
+/// Descriptor file / parent directory metadata used by `validate_file_stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileStat {
+    pub is_regular: bool,
+    pub is_symlink: bool,
+    pub is_dir: bool,
+    pub mode: Option<u32>,
+    pub owner_uid: Option<u64>,
+    pub parent_is_real_dir: Option<bool>,
+    pub parent_owner_uid: Option<u64>,
+    pub parent_mode: Option<u32>,
+}
+
+/// CA certificate file metadata used by `validate_ca_cert_stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaCertStat {
+    pub is_regular: bool,
+    pub is_symlink: bool,
+    pub mode: Option<u32>,
+    pub owner_uid: Option<u64>,
+}
+
+fn is_absolute_path(platform: Platform, path: &str) -> bool {
+    match platform {
+        Platform::Posix => path.starts_with('/'),
+        Platform::Windows => {
+            let b = path.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+                return true;
+            }
+            path.starts_with("\\\\") || path.starts_with("//")
+        }
+    }
+}
+
+/// Parse a loopback TCP address: `127.0.0.1:port` or `[::1]:port`, port in `1..=65535`.
+fn parse_loopback_address(addr: &str) -> Option<(String, u16)> {
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let port = rest[end + 1..].strip_prefix(':')?;
+        if host != "::1" {
+            return None;
+        }
+        (host, port)
+    } else {
+        let (host, port) = addr.split_once(':')?;
+        if port.contains(':') || host != "127.0.0.1" {
+            return None;
+        }
+        (host, port)
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Validate a descriptor JSON object (unknown fields are ignored).
+pub fn validate_descriptor(
+    descriptor: &Value,
+    platform: Platform,
+) -> Result<ValidatedDescriptor, EndpointError> {
+    let obj = descriptor.as_object().ok_or_else(|| {
+        EndpointError::new("ENDPOINT_INVALID", "endpoint_version", "descriptor must be a JSON object")
+    })?;
+
+    match obj.get("endpoint_version") {
+        Some(Value::Number(n)) => {
+            if n.as_f64() != Some(ENDPOINT_VERSION as f64) {
+                return Err(EndpointError::new(
+                    "ENDPOINT_VERSION_UNSUPPORTED",
+                    "endpoint_version",
+                    format!("unsupported endpoint_version {n}"),
+                ));
+            }
+        }
+        _ => {
+            return Err(EndpointError::new(
+                "ENDPOINT_INVALID",
+                "endpoint_version",
+                "endpoint_version must be a number",
+            ))
+        }
+    }
+
+    match obj.get("proto_package") {
+        Some(Value::String(s)) => {
+            if s != PROTO_PACKAGE {
+                return Err(EndpointError::new(
+                    "ENDPOINT_PROTO_MISMATCH",
+                    "proto_package",
+                    format!("unsupported proto_package `{s}`"),
+                ));
+            }
+        }
+        _ => {
+            return Err(EndpointError::new(
+                "ENDPOINT_INVALID",
+                "proto_package",
+                "proto_package must be a string",
+            ))
+        }
+    }
+
+    let transport = match obj.get("transport") {
+        Some(Value::String(s)) if s == "tcp" || s == "unix" => s.as_str(),
+        _ => {
+            return Err(EndpointError::new(
+                "ENDPOINT_INVALID",
+                "transport",
+                "transport must be \"tcp\" or \"unix\"",
+            ))
+        }
+    };
+    if transport == "unix" && platform == Platform::Windows {
+        return Err(EndpointError::new(
+            "ENDPOINT_INVALID",
+            "transport",
+            "unix transport is not supported on Windows",
+        ));
+    }
+
+    let address = match obj.get("address") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => {
+            return Err(EndpointError::new(
+                "ENDPOINT_ADDRESS_INVALID",
+                "address",
+                "address must be a string",
+            ))
+        }
+    };
+
+    if transport == "unix" {
+        if !is_absolute_path(platform, address) {
+            return Err(EndpointError::new(
+                "ENDPOINT_ADDRESS_INVALID",
+                "address",
+                "unix address must be an absolute socket path",
+            ));
+        }
+        if obj.contains_key("tls") {
+            return Err(EndpointError::new(
+                "ENDPOINT_TLS_INVALID",
+                "tls",
+                "tls is not allowed with unix transport",
+            ));
+        }
+        return Ok(ValidatedDescriptor::Unix { socket_path: address.to_string() });
+    }
+
+    let (host, port) = parse_loopback_address(address).ok_or_else(|| {
+        EndpointError::new(
+            "ENDPOINT_ADDRESS_INVALID",
+            "address",
+            "tcp address must be a loopback literal host:port",
+        )
+    })?;
+
+    let mut tls_enabled = false;
+    let mut server_name = None;
+    let mut ca_cert_path = None;
+    if let Some(tls) = obj.get("tls") {
+        let tls_obj = tls.as_object().ok_or_else(|| {
+            EndpointError::new("ENDPOINT_TLS_INVALID", "tls", "tls must be an object")
+        })?;
+        let enabled = match tls_obj.get("enabled") {
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                return Err(EndpointError::new(
+                    "ENDPOINT_TLS_INVALID",
+                    "tls.enabled",
+                    "tls.enabled must be a boolean",
+                ))
+            }
+        };
+        if enabled {
+            if let Some(sn) = tls_obj.get("server_name") {
+                match sn {
+                    Value::String(s) => server_name = Some(s.clone()),
+                    _ => {
+                        return Err(EndpointError::new(
+                            "ENDPOINT_TLS_INVALID",
+                            "tls.server_name",
+                            "tls.server_name must be a string",
+                        ))
+                    }
+                }
+            }
+            if let Some(ca) = tls_obj.get("ca_cert_path") {
+                match ca {
+                    Value::String(s) if is_absolute_path(platform, s) => ca_cert_path = Some(s.clone()),
+                    _ => {
+                        return Err(EndpointError::new(
+                            "ENDPOINT_TLS_INVALID",
+                            "tls.ca_cert_path",
+                            "tls.ca_cert_path must be an absolute path",
+                        ))
+                    }
+                }
+            }
+            tls_enabled = true;
+        }
+    }
+
+    Ok(ValidatedDescriptor::Tcp { host, port, tls_enabled, server_name, ca_cert_path })
+}
+
+fn path_error(message: impl Into<String>) -> EndpointError {
+    EndpointError::new("ENDPOINT_PATH_INVALID", "path", message)
+}
+
+/// Resolve the endpoint descriptor path from deployment config / environment / defaults.
+/// Priority: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform default.
+pub fn resolve_path(
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    uid: Option<u32>,
+) -> Result<String, EndpointError> {
+    for key in ["DEPLOY_CONFIG_PATH", "VLENY_ENDPOINT_PATH"] {
+        if let Some(value) = env.get(key) {
+            if !is_absolute_path(platform, value) {
+                return Err(path_error(format!("{key} must be an absolute path")));
+            }
+            return Ok(value.clone());
+        }
+    }
+    match platform {
+        Platform::Posix => {
+            if let Some(xdg) = env.get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+                if !is_absolute_path(platform, xdg) {
+                    return Err(path_error("XDG_RUNTIME_DIR must be an absolute path"));
+                }
+                return Ok(format!("{}/vleny/engine-endpoint.json", xdg.trim_end_matches('/')));
+            }
+            let uid = uid.ok_or_else(|| path_error("uid is required for the POSIX default path"))?;
+            Ok(format!("/tmp/vleny-{uid}/engine-endpoint.json"))
+        }
+        Platform::Windows => {
+            let local = env
+                .get("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| path_error("LOCALAPPDATA is not set"))?;
+            if !is_absolute_path(platform, local) {
+                return Err(path_error("LOCALAPPDATA must be an absolute path"));
+            }
+            let base = local.trim_end_matches(['\\', '/']);
+            Ok(format!("{base}\\vleny\\engine-endpoint.json"))
+        }
+    }
+}
+
+/// Validate descriptor file and parent directory permissions.
+/// POSIX: regular non-symlink file, owner == expected_uid, mode 0600; real parent directory,
+/// owner == expected_uid, mode 0700. Windows: regular non-symlink file (ACL enforced by OS).
+pub fn validate_file_stat(
+    platform: Platform,
+    expected_uid: u64,
+    stat: &FileStat,
+) -> Result<(), EndpointError> {
+    let file_err = |message: &str| EndpointError::new("ENDPOINT_PERMISSION_INVALID", "file", message);
+    let parent_err =
+        |message: &str| EndpointError::new("ENDPOINT_PERMISSION_INVALID", "parent", message);
+    if !stat.is_regular || stat.is_symlink || stat.is_dir {
+        return Err(file_err("descriptor must be a regular file (not a symlink or directory)"));
+    }
+    match platform {
+        Platform::Windows => Ok(()),
+        Platform::Posix => {
+            if stat.mode != Some(0o600) {
+                return Err(file_err("descriptor file mode must be 0600"));
+            }
+            if stat.owner_uid != Some(expected_uid) {
+                return Err(file_err("descriptor file owner does not match expected uid"));
+            }
+            if stat.parent_is_real_dir != Some(true) {
+                return Err(parent_err("parent must be a real directory (not a symlink)"));
+            }
+            if stat.parent_mode != Some(0o700) {
+                return Err(parent_err("parent directory mode must be 0700"));
+            }
+            if stat.parent_owner_uid != Some(expected_uid) {
+                return Err(parent_err("parent directory owner does not match expected uid"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ca_cert_err(message: &str) -> EndpointError {
+    EndpointError::new("ENDPOINT_TLS_INVALID", "ca_cert_path", message)
+}
+
+/// Validate a CA certificate path and file state (independent of descriptor `tls` object).
+pub fn validate_ca_cert_stat(
+    platform: Platform,
+    ca_cert_path: &str,
+    expected_uid: u64,
+    stat: &CaCertStat,
+) -> Result<(), EndpointError> {
+    if !is_absolute_path(platform, ca_cert_path) {
+        return Err(ca_cert_err("ca_cert_path must be an absolute path"));
+    }
+    if !stat.is_regular || stat.is_symlink {
+        return Err(ca_cert_err("ca_cert_path must be a regular file (not a symlink)"));
+    }
+    let mode_ok = |mode: u32| mode & 0o022 == 0;
+    match platform {
+        Platform::Posix => {
+            let mode = stat.mode.ok_or_else(|| ca_cert_err("ca_cert_path mode is missing"))?;
+            if !mode_ok(mode) {
+                return Err(ca_cert_err("ca_cert_path must not be writable by group or others"));
+            }
+            if stat.owner_uid != Some(expected_uid) {
+                return Err(ca_cert_err("ca_cert_path owner does not match expected uid"));
+            }
+            Ok(())
+        }
+        Platform::Windows => {
+            if stat.mode.is_some_and(|m| !mode_ok(m)) {
+                return Err(ca_cert_err("ca_cert_path must not be writable by group or others"));
+            }
+            if stat.owner_uid.is_some_and(|o| o != expected_uid) {
+                return Err(ca_cert_err("ca_cert_path owner does not match expected uid"));
+            }
+            Ok(())
+        }
+    }
+}

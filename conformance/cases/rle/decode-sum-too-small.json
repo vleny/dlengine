@@ -1,0 +1,17 @@
+{
+  "id": "decode-sum-too-small",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "03"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_LENGTH_MISMATCH",
+      "field_path": "mask_rle"
+    }
+  }
+}

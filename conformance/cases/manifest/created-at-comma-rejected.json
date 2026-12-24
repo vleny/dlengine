@@ -1,0 +1,59 @@
+{
+  "id": "created-at-comma-rejected",
+  "category": "manifest",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "detection",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "detections",
+            "name": "output0"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 1024,
+          "width": 1024,
+          "color_format": "RGB"
+        },
+        "labels": [
+          "scratch",
+          "dent",
+          "stain"
+        ]
+      },
+      "inference": {
+        "params": {
+          "conf_threshold": 0.5,
+          "iou_threshold": 0.45,
+          "max_det": 300
+        }
+      },
+      "created_at": "2026-01-01T00:00:00,5Z"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "created_at"
+    }
+  }
+}

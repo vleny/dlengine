@@ -1,0 +1,23 @@
+{
+  "id": "obb-angle-135",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "obb",
+    "width": 20,
+    "height": 20,
+    "obb": {
+      "cx": 10,
+      "cy": 10,
+      "w": 8,
+      "h": 4,
+      "angle": 135
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "OBB_INVALID",
+      "field_path": "obb"
+    }
+  }
+}

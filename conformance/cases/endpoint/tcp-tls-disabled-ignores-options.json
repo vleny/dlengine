@@ -1,0 +1,28 @@
+{
+  "id": "tcp-tls-disabled-ignores-options",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v1",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051",
+      "tls": {
+        "enabled": false,
+        "server_name": 123,
+        "ca_cert_path": "relative.pem"
+      }
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "result": {
+      "transport": "tcp",
+      "host": "127.0.0.1",
+      "port": 50051,
+      "tls_enabled": false
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "resolve-path-posix-relative-xdg",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {
+      "XDG_RUNTIME_DIR": "relative/xdg"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PATH_INVALID",
+      "field_path": "path"
+    }
+  }
+}

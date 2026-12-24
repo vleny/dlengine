@@ -1,0 +1,83 @@
+{
+  "id": "detection-sort-and-max-det",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 640,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          3
+        ],
+        "data": [
+          100,
+          300,
+          500,
+          100,
+          300,
+          500,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          0.7,
+          0.9,
+          0.8,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "params": {
+      "conf_threshold": 0.5,
+      "max_det": 2
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "a",
+          "score": 0.9,
+          "bbox": {
+            "x1": 280,
+            "y1": 280,
+            "x2": 320,
+            "y2": 320
+          }
+        },
+        {
+          "class_id": 0,
+          "label": "a",
+          "score": 0.8,
+          "bbox": {
+            "x1": 480,
+            "y1": 480,
+            "x2": 520,
+            "y2": 520
+          }
+        }
+      ]
+    }
+  }
+}

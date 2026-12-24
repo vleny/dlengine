@@ -1,0 +1,22 @@
+{
+  "id": "ca-cert-stat-valid",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_ca_cert_stat",
+    "platform": "posix",
+    "ca_cert_path": "/etc/ssl/ca.pem",
+    "expected_uid": 1000,
+    "stat": {
+      "is_regular": true,
+      "is_symlink": false,
+      "mode": 420,
+      "owner_uid": 1000
+    }
+  },
+  "expect": {
+    "result": {
+      "ok": true
+    }
+  }
+}

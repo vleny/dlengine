@@ -1,0 +1,38 @@
+{
+  "id": "profile-preprocess-classification-gray-to-rgb",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "profile_preprocess",
+    "family": "yolov8",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 2,
+        "width": 2,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a"
+      ]
+    },
+    "width": 2,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "000102030405"
+  },
+  "expect": {
+    "result": {
+      "width": 2,
+      "height": 2,
+      "color_format": "RGB",
+      "pixels_hex": "000000010101020202030303",
+      "orig_width": 2,
+      "orig_height": 3,
+      "content_width": 2,
+      "content_height": 2,
+      "left": 0,
+      "top": 0
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "decode-truncated-varint",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "80"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_TRUNCATED_VARINT",
+      "field_path": "mask_rle"
+    }
+  }
+}

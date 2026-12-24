@@ -1,0 +1,37 @@
+{
+  "id": "obb-corners-angle90",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "obb_corners",
+    "obb": {
+      "cx": 10,
+      "cy": 15,
+      "w": 20,
+      "h": 10,
+      "angle": 90
+    }
+  },
+  "expect": {
+    "result": {
+      "corners": [
+        [
+          5,
+          5
+        ],
+        [
+          15,
+          5
+        ],
+        [
+          15,
+          25
+        ],
+        [
+          5,
+          25
+        ]
+      ]
+    }
+  }
+}

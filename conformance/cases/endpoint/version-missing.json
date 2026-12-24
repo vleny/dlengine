@@ -1,0 +1,20 @@
+{
+  "id": "version-missing",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "proto_package": "dl.engine.v1",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051"
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_INVALID",
+      "field_path": "endpoint_version"
+    }
+  }
+}

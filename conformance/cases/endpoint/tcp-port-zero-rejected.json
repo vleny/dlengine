@@ -1,0 +1,21 @@
+{
+  "id": "tcp-port-zero-rejected",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v1",
+      "transport": "tcp",
+      "address": "127.0.0.1:0"
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_ADDRESS_INVALID",
+      "field_path": "address"
+    }
+  }
+}

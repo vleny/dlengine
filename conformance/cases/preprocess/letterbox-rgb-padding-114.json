@@ -1,0 +1,26 @@
+{
+  "id": "letterbox-rgb-padding-114",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "letterbox",
+    "width": 2,
+    "height": 1,
+    "color_format": "RGB",
+    "pixels_hex": "000000646464",
+    "target_width": 4,
+    "target_height": 4
+  },
+  "expect": {
+    "result": {
+      "width": 4,
+      "height": 4,
+      "color_format": "RGB",
+      "pixels_hex": "7272727272727272727272720000001919194b4b4b6464640000001919194b4b4b646464727272727272727272727272",
+      "left": 0,
+      "top": 1,
+      "content_width": 4,
+      "content_height": 2
+    }
+  }
+}

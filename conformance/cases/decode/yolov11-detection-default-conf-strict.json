@@ -1,0 +1,62 @@
+{
+  "id": "yolov11-detection-default-conf-strict",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov11",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 640,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          2
+        ],
+        "data": [
+          100,
+          300,
+          100,
+          100,
+          80,
+          80,
+          40,
+          40,
+          0.25,
+          0.26,
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "a",
+          "score": 0.26,
+          "bbox": {
+            "x1": 260,
+            "y1": 80,
+            "x2": 340,
+            "y2": 120
+          }
+        }
+      ]
+    }
+  }
+}

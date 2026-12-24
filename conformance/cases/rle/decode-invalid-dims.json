@@ -1,0 +1,17 @@
+{
+  "id": "decode-invalid-dims",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 0,
+    "height": 2,
+    "mask_rle_hex": "00"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_INVALID_INPUT",
+      "field_path": "width/height"
+    }
+  }
+}

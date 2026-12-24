@@ -1,0 +1,21 @@
+{
+  "id": "bbox-edge-bounds",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "bbox",
+    "width": 10,
+    "height": 10,
+    "bbox": [
+      0,
+      0,
+      10,
+      10
+    ]
+  },
+  "expect": {
+    "result": {
+      "valid": true
+    }
+  }
+}

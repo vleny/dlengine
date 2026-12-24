@@ -1,0 +1,43 @@
+{
+  "id": "yolov8-classification-invalid-param",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 224,
+        "width": 224,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 224,
+    "height": 224,
+    "params": {
+      "conf_threshold": 1.5
+    },
+    "outputs": {
+      "scores": {
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          0.6,
+          0.4
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "params.conf_threshold"
+    }
+  }
+}

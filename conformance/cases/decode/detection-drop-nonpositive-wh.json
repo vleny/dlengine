@@ -1,0 +1,65 @@
+{
+  "id": "detection-drop-nonpositive-wh",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 640,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          2
+        ],
+        "data": [
+          100,
+          100,
+          100,
+          100,
+          0,
+          80,
+          40,
+          40,
+          0.99,
+          0.6,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "params": {
+      "conf_threshold": 0.5
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "a",
+          "score": 0.6,
+          "bbox": {
+            "x1": 60,
+            "y1": 80,
+            "x2": 140,
+            "y2": 120
+          }
+        }
+      ]
+    }
+  }
+}

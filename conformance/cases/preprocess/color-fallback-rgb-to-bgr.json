@@ -1,0 +1,22 @@
+{
+  "id": "color-fallback-rgb-to-bgr",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "color_fallback",
+    "width": 1,
+    "height": 1,
+    "color_format": "RGB",
+    "pixels_hex": "010203",
+    "dst_color_format": "BGR"
+  },
+  "expect": {
+    "result": {
+      "width": 1,
+      "height": 1,
+      "color_format": "BGR",
+      "pixels_hex": "030201",
+      "converted": true
+    }
+  }
+}

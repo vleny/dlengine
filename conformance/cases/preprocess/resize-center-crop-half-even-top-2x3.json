@@ -1,0 +1,22 @@
+{
+  "id": "resize-center-crop-half-even-top-2x3",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "resize_center_crop",
+    "width": 2,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "000102030405",
+    "target_width": 2,
+    "target_height": 2
+  },
+  "expect": {
+    "result": {
+      "width": 2,
+      "height": 2,
+      "color_format": "GRAY",
+      "pixels_hex": "00010203"
+    }
+  }
+}

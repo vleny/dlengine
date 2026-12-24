@@ -1,0 +1,17 @@
+{
+  "id": "keypoints-empty-valid",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "keypoints",
+    "width": 10,
+    "height": 10,
+    "keypoints": [],
+    "keypoint_names": []
+  },
+  "expect": {
+    "result": {
+      "valid": true
+    }
+  }
+}

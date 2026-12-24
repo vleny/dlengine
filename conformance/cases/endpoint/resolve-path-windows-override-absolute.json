@@ -1,0 +1,17 @@
+{
+  "id": "resolve-path-windows-override-absolute",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "windows",
+    "env": {
+      "VLENY_ENDPOINT_PATH": "C:\\vleny\\engine-endpoint.json"
+    }
+  },
+  "expect": {
+    "result": {
+      "path": "C:\\vleny\\engine-endpoint.json"
+    }
+  }
+}

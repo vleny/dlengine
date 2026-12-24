@@ -1,0 +1,17 @@
+{
+  "id": "decode-max-uint64-length-mismatch",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "ffffffffffffffffff01"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_LENGTH_MISMATCH",
+      "field_path": "mask_rle"
+    }
+  }
+}

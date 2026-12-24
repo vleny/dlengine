@@ -51,17 +51,99 @@ fn append_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
+/// Maximum mask elements the decoder will materialize (resource guard; the protocol allows
+/// dimensions up to 65536 x 65536, which cannot be allocated in memory).
+pub const MAX_RLE_PIXELS: u64 = 134_217_728;
+
+/// Structured mask RLE errors (inference-protocol §4.2 conformance taxonomy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RleError {
+    /// `width`/`height` outside `1..=65536` (field path `width/height`).
+    InvalidDims,
+    /// Encode mask contains a value other than `0`/`1` (field path `mask`).
+    InvalidMaskValue,
+    /// Encode mask length differs from `width * height` (field path `mask`).
+    InvalidMaskLength,
+    /// Valid dimensions whose pixel count exceeds the decoder's resource guard.
+    TooLarge,
+    Empty,
+    TruncatedVarint,
+    OverlongVarint,
+    VarintOverflow,
+    ZeroRun,
+    LengthMismatch,
+}
+
+impl RleError {
+    pub fn code(self) -> &'static str {
+        match self {
+            RleError::InvalidDims | RleError::InvalidMaskValue | RleError::TooLarge => "RLE_INVALID_INPUT",
+            RleError::InvalidMaskLength | RleError::LengthMismatch => "RLE_LENGTH_MISMATCH",
+            RleError::Empty => "RLE_EMPTY",
+            RleError::TruncatedVarint => "RLE_TRUNCATED_VARINT",
+            RleError::OverlongVarint => "RLE_OVERLONG_VARINT",
+            RleError::VarintOverflow => "RLE_VARINT_OVERFLOW",
+            RleError::ZeroRun => "RLE_ZERO_RUN",
+        }
+    }
+
+    pub fn field_path(self) -> &'static str {
+        match self {
+            RleError::InvalidDims | RleError::TooLarge => "width/height",
+            RleError::InvalidMaskValue | RleError::InvalidMaskLength => "mask",
+            RleError::Empty
+            | RleError::TruncatedVarint
+            | RleError::OverlongVarint
+            | RleError::VarintOverflow
+            | RleError::ZeroRun
+            | RleError::LengthMismatch => "mask_rle",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            RleError::InvalidDims => "width and height must be in 1..65536",
+            RleError::InvalidMaskValue => "mask values must be 0 or 1",
+            RleError::InvalidMaskLength => "mask length does not match width * height",
+            RleError::TooLarge => "mask dimensions exceed the decoder resource limit",
+            RleError::Empty => "mask_rle is empty",
+            RleError::TruncatedVarint => "truncated varint in mask_rle",
+            RleError::OverlongVarint => "overlong varint in mask_rle",
+            RleError::VarintOverflow => "varint in mask_rle exceeds uint64",
+            RleError::ZeroRun => "zero run in the middle of mask_rle",
+            RleError::LengthMismatch => "mask_rle run sum does not match width * height",
+        }
+    }
+}
+
+fn check_rle_dims(width: usize, height: usize) -> Result<(), RleError> {
+    if width == 0 || height == 0 || width > 65536 || height > 65536 {
+        return Err(RleError::InvalidDims);
+    }
+    Ok(())
+}
+
+/// Validate encode input (dimensions, mask values, mask length) and encode column-major RLE.
+/// Check order: dimensions, mask values, mask length (inference-protocol §4.2).
+pub fn rle_encode_checked(width: usize, height: usize, mask: &[u8]) -> Result<Vec<u8>, RleError> {
+    check_rle_dims(width, height)?;
+    if mask.iter().any(|&v| v > 1) {
+        return Err(RleError::InvalidMaskValue);
+    }
+    let total = width as u64 * height as u64;
+    if mask.len() as u64 != total {
+        return Err(RleError::InvalidMaskLength);
+    }
+    Ok(rle_encode(width, height, mask))
+}
+
 /// Column-major mask RLE decode returning row-major 0/1 mask.
-pub fn rle_decode(width: usize, height: usize, data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if width == 0 || height == 0 {
-        return Err("invalid dims");
-    }
-    let total = (width as u64).checked_mul(height as u64).ok_or("overflow")?;
-    if total > 134_217_728 {
-        return Err("too large");
-    }
+/// Check order: dimensions, empty input, varints (overlong/overflow/truncated), zero runs, sum.
+pub fn rle_decode(width: usize, height: usize, data: &[u8]) -> Result<Vec<u8>, RleError> {
+    check_rle_dims(width, height)?;
+    let total = width as u64 * height as u64;
     if data.is_empty() {
-        return Err("empty");
+        return Err(RleError::Empty);
     }
     let mut sum: u64 = 0;
     let mut pos = 0usize;
@@ -70,16 +152,19 @@ pub fn rle_decode(width: usize, height: usize, data: &[u8]) -> Result<Vec<u8>, &
         let (value, n) = read_varint(&data[pos..])?;
         pos += n;
         if run_index > 0 && value == 0 {
-            return Err("zero run");
+            return Err(RleError::ZeroRun);
         }
         if value > total - sum {
-            return Err("length mismatch");
+            return Err(RleError::LengthMismatch);
         }
         sum += value;
         run_index += 1;
     }
     if sum != total {
-        return Err("length mismatch");
+        return Err(RleError::LengthMismatch);
+    }
+    if total > MAX_RLE_PIXELS {
+        return Err(RleError::TooLarge);
     }
     let mut mask = vec![0u8; total as usize];
     pos = 0;
@@ -117,9 +202,9 @@ fn fill_column_major(mask: &mut [u8], width: usize, height: usize, start: usize,
     }
 }
 
-fn read_varint(data: &[u8]) -> Result<(u64, usize), &'static str> {
+fn read_varint(data: &[u8]) -> Result<(u64, usize), RleError> {
     if data.is_empty() {
-        return Err("truncated");
+        return Err(RleError::TruncatedVarint);
     }
     if data[0] < 0x80 {
         return Ok((data[0] as u64, 1));
@@ -129,17 +214,17 @@ fn read_varint(data: &[u8]) -> Result<(u64, usize), &'static str> {
     let mut i = 0usize;
     loop {
         if i >= data.len() {
-            return Err("truncated");
+            return Err(RleError::TruncatedVarint);
         }
         let b = data[i];
         i += 1;
         if i > 10 || (i == 10 && b > 1) {
-            return Err("overflow");
+            return Err(RleError::VarintOverflow);
         }
         value |= ((b & 0x7f) as u64) << shift;
         if b & 0x80 == 0 {
             if i > 1 && b == 0 {
-                return Err("overlong");
+                return Err(RleError::OverlongVarint);
             }
             return Ok((value, i));
         }
@@ -252,6 +337,346 @@ fn convex_intersection_area(subject: &[(f64, f64)], clip: &[(f64, f64)], clip_po
         std::mem::swap(&mut cur, &mut next);
     }
     polygon_signed_area(&cur).abs()
+}
+
+// ---------------- Geometry channel validation (annotation-export §4.4) ----------------
+
+/// Geometry validation error (conformance error code + field path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeomError {
+    pub code: &'static str,
+    pub field_path: String,
+    pub message: String,
+}
+
+impl GeomError {
+    fn new(code: &'static str, field_path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { code, field_path: field_path.into(), message: message.into() }
+    }
+}
+
+fn geom_err(code: &'static str, field_path: &str, message: &str) -> GeomError {
+    GeomError::new(code, field_path, message)
+}
+
+/// Validate a bbox `[x1, y1, x2, y2]` against image bounds (annotation-export §4.4).
+pub fn validate_bbox(width: f64, height: f64, bbox: [f64; 4]) -> Result<(), GeomError> {
+    let [x1, y1, x2, y2] = bbox;
+    if !bbox.iter().all(|v| v.is_finite()) || x1 >= x2 || y1 >= y2 {
+        return Err(geom_err("GEOMETRY_INVALID", "bbox", "bbox must be finite and non-degenerate"));
+    }
+    if x1 < 0.0 || y1 < 0.0 || x2 > width || y2 > height {
+        return Err(geom_err("COORDINATE_OUT_OF_BOUNDS", "bbox", "bbox is outside the image bounds"));
+    }
+    Ok(())
+}
+
+fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn on_segment(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    let min_x = a[0].min(b[0]);
+    let max_x = a[0].max(b[0]);
+    let min_y = a[1].min(b[1]);
+    let max_y = a[1].max(b[1]);
+    orient(a, b, p) == 0.0
+        && p[0] >= min_x
+        && p[0] <= max_x
+        && p[1] >= min_y
+        && p[1] <= max_y
+}
+
+fn sign(v: f64) -> i32 {
+    if v > 0.0 {
+        1
+    } else if v < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Whether closed segments `ab` and `cd` intersect or touch (including collinear overlap).
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let s1 = sign(orient(a, b, c));
+    let s2 = sign(orient(a, b, d));
+    let s3 = sign(orient(c, d, a));
+    let s4 = sign(orient(c, d, b));
+    if s1 * s2 < 0 && s3 * s4 < 0 {
+        return true;
+    }
+    if s1 == 0 && on_segment(a, b, c) {
+        return true;
+    }
+    if s2 == 0 && on_segment(a, b, d) {
+        return true;
+    }
+    if s3 == 0 && on_segment(c, d, a) {
+        return true;
+    }
+    if s4 == 0 && on_segment(c, d, b) {
+        return true;
+    }
+    false
+}
+
+/// Two adjacent edges `prev -> shared` and `shared -> next` fold back over each other.
+fn adjacent_fold(prev: [f64; 2], shared: [f64; 2], next: [f64; 2]) -> bool {
+    let u = [shared[0] - prev[0], shared[1] - prev[1]];
+    let v = [next[0] - shared[0], next[1] - shared[1]];
+    let cross = u[0] * v[1] - u[1] * v[0];
+    let dot = u[0] * v[0] + u[1] * v[1];
+    cross == 0.0 && dot < 0.0
+}
+
+fn polygon_edges_intersect(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    let na = a.len();
+    let nb = b.len();
+    for i in 0..na {
+        let a1 = a[i];
+        let a2 = a[(i + 1) % na];
+        for j in 0..nb {
+            let b1 = b[j];
+            let b2 = b[(j + 1) % nb];
+            if segments_intersect(a1, a2, b1, b2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn point_on_boundary(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    for i in 0..n {
+        if on_segment(poly[i], poly[(i + 1) % n], p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn point_in_polygon_strict(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    if point_on_boundary(p, poly) {
+        return false;
+    }
+    let n = poly.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn validate_polygon_segment(seg: &[[f64; 2]], path: &str, width: f64, height: f64) -> Result<(), GeomError> {
+    let n = seg.len();
+    if n < 3 {
+        return Err(geom_err("POLYGON_INVALID", path, "polygon segment needs at least 3 vertices"));
+    }
+    if !seg.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return Err(geom_err("POLYGON_INVALID", path, "polygon vertex must be finite"));
+    }
+    if seg[0] == seg[n - 1] {
+        return Err(geom_err("POLYGON_INVALID", path, "first and last vertex must not repeat"));
+    }
+    for i in 0..n {
+        if seg[i] == seg[(i + 1) % n] {
+            return Err(geom_err("POLYGON_INVALID", path, "duplicate consecutive vertices"));
+        }
+    }
+    for i in 0..n {
+        let a1 = seg[i];
+        let a2 = seg[(i + 1) % n];
+        for j in (i + 1)..n {
+            let b1 = seg[j];
+            let b2 = seg[(j + 1) % n];
+            if j == i + 1 {
+                let next = seg[(j + 1) % n];
+                if adjacent_fold(a1, a2, next) {
+                    return Err(geom_err("POLYGON_INVALID", path, "polygon edges overlap"));
+                }
+                continue;
+            }
+            if i == 0 && j == n - 1 {
+                // edges (seg[0], seg[1]) and (seg[n-1], seg[0]) share seg[0]
+                if adjacent_fold(b1, a1, a2) {
+                    return Err(geom_err("POLYGON_INVALID", path, "polygon edges overlap"));
+                }
+                continue;
+            }
+            if segments_intersect(a1, a2, b1, b2) {
+                return Err(geom_err("POLYGON_INVALID", path, "polygon edges self-intersect"));
+            }
+        }
+    }
+    let pts: Vec<(f64, f64)> = seg.iter().map(|p| (p[0], p[1])).collect();
+    if polygon_signed_area(&pts) == 0.0 {
+        return Err(geom_err("POLYGON_INVALID", path, "polygon area must be positive"));
+    }
+    if seg.iter().any(|p| p[0] < 0.0 || p[1] < 0.0 || p[0] > width || p[1] > height) {
+        return Err(geom_err("COORDINATE_OUT_OF_BOUNDS", path, "polygon vertex is outside the image bounds"));
+    }
+    Ok(())
+}
+
+/// Validate a polygon channel (list of segments: outer contour first, then holes).
+pub fn validate_polygon(width: f64, height: f64, polygon: &[Vec<[f64; 2]>]) -> Result<(), GeomError> {
+    let mut segs: Vec<&[[f64; 2]]> = Vec::with_capacity(polygon.len());
+    for (i, seg) in polygon.iter().enumerate() {
+        let path = format!("polygon[{i}]");
+        validate_polygon_segment(seg, &path, width, height)?;
+        segs.push(seg.as_slice());
+    }
+    let Some(outer) = segs.first().copied() else {
+        return Ok(());
+    };
+    for (j, hole) in segs.iter().enumerate().skip(1) {
+        let path = format!("polygon[{j}]");
+        if polygon_edges_intersect(hole, outer) {
+            return Err(geom_err("POLYGON_INVALID", &path, "hole touches or intersects the outer contour"));
+        }
+        if !hole.iter().all(|&p| point_in_polygon_strict(p, outer)) {
+            return Err(geom_err("POLYGON_INVALID", &path, "hole is not inside the outer contour"));
+        }
+        if outer.iter().any(|&p| point_on_boundary(p, hole) || point_in_polygon_strict(p, hole)) {
+            return Err(geom_err("POLYGON_INVALID", &path, "hole contains the outer contour"));
+        }
+        for other in segs.iter().take(j).skip(1) {
+            if polygon_edges_intersect(hole, other)
+                || hole.iter().any(|&p| point_on_boundary(p, other) || point_in_polygon_strict(p, other))
+                || other.iter().any(|&p| point_on_boundary(p, hole) || point_in_polygon_strict(p, hole))
+            {
+                return Err(geom_err("POLYGON_INVALID", &path, "holes intersect, overlap, or are nested"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Four corners of an OBB in TL→TR→BR→BL order (min-y corner first, clockwise in y-down coords).
+pub fn obb_corners(cx: f64, cy: f64, w: f64, h: f64, angle_deg: f64) -> Quad {
+    let rad = angle_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    // Long axis direction (cos, sin), short axis perpendicular (-sin, cos).
+    let signs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let mut pts: Quad = [(0.0, 0.0); 4];
+    for (i, (a, b)) in signs.iter().enumerate() {
+        let dx = a * hw * cos - b * hh * sin;
+        let dy = a * hw * sin + b * hh * cos;
+        pts[i] = (cx + dx, cy + dy);
+    }
+    let eps = 1e-9 * (1.0 + cx.abs().max(cy.abs()) + w.abs() + h.abs());
+    let mut best = 0usize;
+    for i in 1..4 {
+        let (xi, yi) = pts[i];
+        let (xb, yb) = pts[best];
+        if yi < yb - eps || ((yi - yb).abs() <= eps && xi < xb) {
+            best = i;
+        }
+    }
+    let mut out: Quad = [(0.0, 0.0); 4];
+    for k in 0..4 {
+        out[k] = pts[(best + k) % 4];
+    }
+    out
+}
+
+/// Validate OBB parameters and that all four derived corners are inside the image bounds.
+pub fn validate_obb(width: f64, height: f64, cx: f64, cy: f64, w: f64, h: f64, angle: f64) -> Result<(), GeomError> {
+    let finite = cx.is_finite() && cy.is_finite() && w.is_finite() && h.is_finite() && angle.is_finite();
+    if !finite
+        || w <= 0.0
+        || h <= 0.0
+        || w < h
+        || angle < -45.0
+        || angle >= 135.0
+        || (w == h && angle >= 45.0)
+    {
+        return Err(geom_err("OBB_INVALID", "obb", "invalid OBB parameters"));
+    }
+    let corners = obb_corners(cx, cy, w, h, angle);
+    let eps = 1e-9 * (1.0 + width.abs().max(height.abs()));
+    for (x, y) in corners {
+        if x < -eps || y < -eps || x > width + eps || y > height + eps {
+            return Err(geom_err("COORDINATE_OUT_OF_BOUNDS", "obb", "OBB corner is outside the image bounds"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate keypoints `[x, y, v]` and their names against image bounds.
+pub fn validate_keypoints(
+    width: f64,
+    height: f64,
+    keypoints: &[[f64; 3]],
+    keypoint_names: &[String],
+) -> Result<(), GeomError> {
+    if keypoint_names.len() != keypoints.len() {
+        return Err(geom_err("KEYPOINT_INVALID", "keypoint_names", "keypoint_names must match keypoints length"));
+    }
+    if keypoints.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in keypoint_names {
+        if name.is_empty() || !seen.insert(name.as_str()) {
+            return Err(geom_err(
+                "KEYPOINT_INVALID",
+                "keypoint_names",
+                "keypoint_names must be non-empty and unique",
+            ));
+        }
+    }
+    let mut any_visible = false;
+    for &[x, y, v] in keypoints {
+        if !x.is_finite() || !y.is_finite() || !v.is_finite() || (v != 0.0 && v != 1.0 && v != 2.0) {
+            return Err(geom_err("KEYPOINT_INVALID", "keypoints", "keypoint visibility must be 0, 1, or 2"));
+        }
+        if v != 0.0 {
+            any_visible = true;
+        }
+    }
+    if !any_visible {
+        return Err(geom_err("KEYPOINT_INVALID", "keypoints", "keypoints must contain at least one v=1/2 point"));
+    }
+    for &[x, y, v] in keypoints {
+        if v != 0.0 && (x < 0.0 || y < 0.0 || x > width || y > height) {
+            return Err(geom_err("COORDINATE_OUT_OF_BOUNDS", "keypoints", "keypoint is outside the image bounds"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that `bbox` contains every polygon vertex (holes included; boundary counts as inside).
+pub fn bbox_contains_polygon(bbox: [f64; 4], polygon: &[Vec<[f64; 2]>]) -> Result<(), GeomError> {
+    let [x1, y1, x2, y2] = bbox;
+    if !bbox.iter().all(|v| v.is_finite()) || x1 >= x2 || y1 >= y2 {
+        return Err(geom_err("GEOMETRY_INVALID", "bbox", "bbox must be finite and non-degenerate"));
+    }
+    for seg in polygon {
+        for p in seg {
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || p[0] < x1
+                || p[0] > x2
+                || p[1] < y1
+                || p[1] > y2
+            {
+                return Err(geom_err("GEOMETRY_INVALID", "bbox", "bbox does not contain every polygon vertex"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------- Preprocessing primitives ----------------
@@ -490,10 +915,17 @@ pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
     cur
 }
 
-/// Classification Resize + CenterCrop.
-pub fn resize_center_crop(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Image {
+/// Result of classification Resize + CenterCrop, including the crop offsets.
+pub struct CenterCrop {
+    pub image: Image,
+    pub crop_left: u32,
+    pub crop_top: u32,
+}
+
+/// Classification Resize + CenterCrop with the applied crop offsets (half-to-even rounding).
+pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> CenterCrop {
     if target_w != target_h {
-        return resize_pil(src, target_w, target_h);
+        return CenterCrop { image: resize_pil(src, target_w, target_h), crop_left: 0, crop_top: 0 };
     }
     let s = target_w;
     let (mut rw, mut rh);
@@ -526,7 +958,12 @@ pub fn resize_center_crop(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Im
             out.pix[di..di + ch].copy_from_slice(&resized.pix[si..si + ch]);
         }
     }
-    out
+    CenterCrop { image: out, crop_left: left, crop_top: top }
+}
+
+/// Classification Resize + CenterCrop.
+pub fn resize_center_crop(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Image {
+    resize_center_crop_with_offset(src, target_w, target_h).image
 }
 
 /// Borrowed view of a pixel buffer; lets preprocessing avoid cloning large inputs.
@@ -574,6 +1011,54 @@ pub fn convert_color(src: ImageRef<'_>, dst: ColorFormat) -> Result<(std::borrow
     }
 }
 
+/// Preprocessing failure categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreprocessError {
+    /// RGB/BGR -> GRAY reduction is not allowed (`INPUT_MISMATCH`, field `color_format`).
+    ColorReduction,
+    /// Target canvas exceeds the engine tensor guard.
+    CanvasTooLarge,
+}
+
+/// Target canvas after color fallback and task-specific resize/crop/letterbox.
+pub struct Canvas {
+    pub image: Image,
+    pub geom: LetterboxGeom,
+    pub converted: bool,
+}
+
+/// Color fallback + Profile resize/crop/letterbox to the target canvas (no tensor wrapping).
+pub fn preprocess_canvas(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    task: Task,
+) -> Result<Canvas, PreprocessError> {
+    let (converted, changed) =
+        convert_color(src, dst_color).map_err(|_| PreprocessError::ColorReduction)?;
+    // Validate the profile canvas before allocating: a manifest may declare up to 65536x65536,
+    // which would otherwise try to allocate tens of GiB for one tensor.
+    let canvas_bytes = (target_w as u64)
+        .checked_mul(target_h as u64)
+        .and_then(|v| v.checked_mul(12))
+        .ok_or(PreprocessError::CanvasTooLarge)?;
+    if canvas_bytes > 512 * 1024 * 1024 {
+        return Err(PreprocessError::CanvasTooLarge);
+    }
+    let converted_ref = ImageRef::new(src.width, src.height, dst_color, &converted);
+    let (image, geom) = if task == Task::Classification {
+        let cc = resize_center_crop_with_offset(converted_ref, target_w, target_h);
+        (
+            cc.image,
+            LetterboxGeom { content_w: target_w, content_h: target_h, left: cc.crop_left, top: cc.crop_top },
+        )
+    } else {
+        letterbox(converted_ref, target_w, target_h)
+    };
+    Ok(Canvas { image, geom, converted: changed })
+}
+
 /// Full profile preprocessing: returns NCHW f32 tensor data (1,3,H,W), plus geometry info.
 pub struct Prepared {
     pub tensor: Vec<f32>,
@@ -592,10 +1077,18 @@ pub fn preprocess_for_profile(
     task: Task,
     log_path: Option<(&str, usize)>,
 ) -> CResult<Prepared> {
-    let (converted, changed) = convert_color(src, dst_color).map_err(|e| {
-        CErr::input_item(log_path.map(|x| x.1 as u32).unwrap_or(0), e)
+    let orig_w = src.width;
+    let orig_h = src.height;
+    let canvas = preprocess_canvas(src, target_w, target_h, dst_color, task).map_err(|e| match e {
+        PreprocessError::ColorReduction => CErr::input_item(
+            log_path.map(|x| x.1 as u32).unwrap_or(0),
+            "color reduction not allowed",
+        ),
+        PreprocessError::CanvasTooLarge => {
+            CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB")
+        }
     })?;
-    if changed {
+    if canvas.converted {
         if let Some((rid, idx)) = log_path {
             eprintln!(
                 "dlengine: color fallback {} -> {} request_id={:?} item_index={}",
@@ -606,32 +1099,15 @@ pub fn preprocess_for_profile(
             );
         }
     }
-    let orig_w = src.width;
-    let orig_h = src.height;
-    // Validate the profile canvas before allocating: a manifest may declare up to 65536x65536,
-    // which would otherwise try to allocate tens of GiB for one tensor.
-    let canvas_bytes = (target_w as u64)
-        .checked_mul(target_h as u64)
-        .and_then(|v| v.checked_mul(12))
-        .ok_or_else(|| CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor size overflow"))?;
-    if canvas_bytes > 512 * 1024 * 1024 {
-        return Err(CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"));
-    }
-    let converted = ImageRef::new(orig_w, orig_h, dst_color, &converted);
-    let (canvas, geom) = if task == Task::Classification {
-        let img = resize_center_crop(converted, target_w, target_h);
-        (img, LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 })
-    } else {
-        letterbox(converted, target_w, target_h)
-    };
     // Convert to NCHW f32 normalized /255. Canvas is always 3-channel at this point.
+    let canvas_img = canvas.image;
     let hw = target_h as usize * target_w as usize;
     let mut tensor = vec![0f32; 3 * hw];
-    debug_assert_eq!(canvas.pix.len(), hw * 3);
+    debug_assert_eq!(canvas_img.pix.len(), hw * 3);
     for i in 0..hw {
-        let r = canvas.pix[i * 3];
-        let g = canvas.pix[i * 3 + 1];
-        let b = canvas.pix[i * 3 + 2];
+        let r = canvas_img.pix[i * 3];
+        let g = canvas_img.pix[i * 3 + 1];
+        let b = canvas_img.pix[i * 3 + 2];
         tensor[i] = r as f32 / 255.0;
         tensor[hw + i] = g as f32 / 255.0;
         tensor[2 * hw + i] = b as f32 / 255.0;
@@ -642,6 +1118,6 @@ pub fn preprocess_for_profile(
         w: target_w as usize,
         orig_w,
         orig_h,
-        geom,
+        geom: canvas.geom,
     })
 }

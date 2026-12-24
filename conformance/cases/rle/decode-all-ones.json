@@ -1,0 +1,21 @@
+{
+  "id": "decode-all-ones",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "0004"
+  },
+  "expect": {
+    "result": {
+      "mask": [
+        1,
+        1,
+        1,
+        1
+      ]
+    }
+  }
+}

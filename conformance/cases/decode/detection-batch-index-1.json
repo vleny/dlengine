@@ -1,0 +1,66 @@
+{
+  "id": "detection-batch-index-1",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 640,
+    "batch_index": 1,
+    "outputs": {
+      "detections": {
+        "shape": [
+          2,
+          6,
+          1
+        ],
+        "data": [
+          100,
+          100,
+          80,
+          40,
+          0.1,
+          0.0,
+          200,
+          200,
+          80,
+          40,
+          0.9,
+          0.0
+        ]
+      }
+    },
+    "params": {
+      "conf_threshold": 0.5
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "a",
+          "score": 0.9,
+          "bbox": {
+            "x1": 160,
+            "y1": 180,
+            "x2": 240,
+            "y2": 220
+          }
+        }
+      ]
+    }
+  }
+}

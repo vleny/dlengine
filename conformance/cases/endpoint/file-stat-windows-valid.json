@@ -1,0 +1,19 @@
+{
+  "id": "file-stat-windows-valid",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_file_stat",
+    "platform": "windows",
+    "expected_uid": 0,
+    "stat": {
+      "is_regular": true,
+      "is_symlink": false
+    }
+  },
+  "expect": {
+    "result": {
+      "ok": true
+    }
+  }
+}

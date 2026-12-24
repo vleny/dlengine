@@ -1,0 +1,18 @@
+{
+  "id": "resolve-path-env-override",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {
+      "VLENY_ENDPOINT_PATH": "/opt/vleny/ep.json"
+    }
+  },
+  "expect": {
+    "result": {
+      "path": "/opt/vleny/ep.json"
+    }
+  }
+}

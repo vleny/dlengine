@@ -1,0 +1,62 @@
+{
+  "id": "bindings-role-duplicate",
+  "category": "manifest",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "detection",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          },
+          {
+            "role": "image",
+            "name": "second"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "detections",
+            "name": "output0"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 1024,
+          "width": 1024,
+          "color_format": "RGB"
+        },
+        "labels": [
+          "scratch",
+          "dent",
+          "stain"
+        ]
+      },
+      "inference": {
+        "params": {
+          "conf_threshold": 0.5,
+          "iou_threshold": 0.45,
+          "max_det": 300
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "bindings.inputs[1].role"
+    }
+  }
+}
