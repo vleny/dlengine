@@ -1142,6 +1142,120 @@ pub struct CenterCrop {
     pub crop_top: u32,
 }
 
+/// Two-pass PIL bilinear resize producing only the crop window `[left, left + target_w)` ×
+/// `[top, top + target_h)` of the `dst_w`×`dst_h` resized image. Same arithmetic and sample
+/// plans as [`resize_pil`]; out-of-range crop pixels stay zero.
+fn resize_pil_crop(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    left: u32,
+    top: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Image {
+    let ch = src.color.channels();
+    let mut out = Image::new(target_w, target_h, src.color);
+    if dst_w == src.width && dst_h == src.height {
+        for y in 0..target_h {
+            let sy = top + y;
+            if sy >= src.height {
+                continue;
+            }
+            for x in 0..target_w {
+                let sx = left + x;
+                if sx >= src.width {
+                    continue;
+                }
+                let di = ((y * target_w + x) as usize) * ch;
+                let si = ((sy * src.width + sx) as usize) * ch;
+                out.pix[di..di + ch].copy_from_slice(&src.pix[si..si + ch]);
+            }
+        }
+        return out;
+    }
+    // Horizontal pass: only the crop columns are produced when the width changes.
+    let inter: Option<Image> = if dst_w != src.width {
+        let plan = pil_plan(src.width as usize, dst_w as usize, ch);
+        let sw = src.width as usize;
+        let dw = dst_w as usize;
+        let tw = target_w as usize;
+        let mut inter = Image::new(target_w, src.height, src.color);
+        for y in 0..src.height as usize {
+            let src_row = &src.pix[y * sw * ch..(y + 1) * sw * ch];
+            let dst_row = &mut inter.pix[y * tw * ch..(y + 1) * tw * ch];
+            for i in 0..tw {
+                let x = left as usize + i;
+                if x >= dw {
+                    break;
+                }
+                let mut sums = [1i64 << 21; 3];
+                for t in &plan.taps[plan.offsets[x]..plan.offsets[x + 1]] {
+                    for c in 0..ch {
+                        sums[c] += src_row[t.off + c] as i64 * t.w as i64;
+                    }
+                }
+                for c in 0..ch {
+                    dst_row[i * ch + c] = clip8_fixed(sums[c]);
+                }
+            }
+        }
+        Some(inter)
+    } else {
+        None
+    };
+    if dst_h != src.height {
+        let (cur_w, cur_pix): (u32, &[u8]) = match &inter {
+            Some(im) => (im.width, im.pix.as_slice()),
+            None => (src.width, src.pix),
+        };
+        let cur_w = cur_w as usize;
+        let tw = target_w as usize;
+        let row_stride = cur_w * ch;
+        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride);
+        for y in 0..target_h as usize {
+            let sy = top as usize + y;
+            if sy >= dst_h as usize {
+                continue;
+            }
+            let dst_row = &mut out.pix[y * tw * ch..(y + 1) * tw * ch];
+            for i in 0..tw {
+                // With a horizontal intermediate its columns are already the crop columns;
+                // otherwise the source is full-width and the crop offset applies here.
+                let x = if inter.is_some() { i } else { left as usize + i };
+                if x >= cur_w {
+                    break;
+                }
+                let mut sums = [1i64 << 21; 3];
+                for t in &plan.taps[plan.offsets[sy]..plan.offsets[sy + 1]] {
+                    let p = t.off + x * ch;
+                    for c in 0..ch {
+                        sums[c] += cur_pix[p + c] as i64 * t.w as i64;
+                    }
+                }
+                for c in 0..ch {
+                    dst_row[i * ch + c] = clip8_fixed(sums[c]);
+                }
+            }
+        }
+        return out;
+    }
+    // Height unchanged: the horizontal intermediate already has the crop columns; copy the
+    // crop rows.
+    let inter = inter.expect("width differs when height is unchanged");
+    let row_stride = target_w as usize * ch;
+    for y in 0..target_h {
+        let sy = top + y;
+        if sy >= inter.height {
+            continue;
+        }
+        let d = y as usize * row_stride;
+        let s = sy as usize * row_stride;
+        out.pix[d..d + row_stride].copy_from_slice(&inter.pix[s..s + row_stride]);
+    }
+    out
+}
+
 /// Classification Resize + CenterCrop with the applied crop offsets (half-to-even rounding).
 pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> CenterCrop {
     if target_w != target_h {
@@ -1158,27 +1272,10 @@ pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h
     }
     rw = rw.max(s);
     rh = rh.max(s);
-    let resized = resize_pil(src, rw, rh);
     let left = round_half_even((rw - s) as f64 / 2.0) as u32;
     let top = round_half_even((rh - s) as f64 / 2.0) as u32;
-    let ch = src.color.channels();
-    let mut out = Image::new(target_w, target_h, src.color);
-    for y in 0..target_h {
-        let sy = top + y;
-        if sy >= resized.height {
-            continue;
-        }
-        for x in 0..target_w {
-            let sx = left + x;
-            if sx >= resized.width {
-                continue;
-            }
-            let di = ((y * target_w + x) as usize) * ch;
-            let si = ((sy * resized.width + sx) as usize) * ch;
-            out.pix[di..di + ch].copy_from_slice(&resized.pix[si..si + ch]);
-        }
-    }
-    CenterCrop { image: out, crop_left: left, crop_top: top }
+    let image = resize_pil_crop(src, rw, rh, left, top, target_w, target_h);
+    CenterCrop { image, crop_left: left, crop_top: top }
 }
 
 /// Classification Resize + CenterCrop.
