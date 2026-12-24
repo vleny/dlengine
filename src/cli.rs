@@ -21,7 +21,7 @@ const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", 
     disable_version_flag = true,
     about = "Vleny inference engine (gRPC server) and one-shot inference CLI",
     args_conflicts_with_subcommands = true,
-    after_help = "Run `dlengine predict --help` for one-shot inference options."
+    after_help = "Run `dlengine predict --help` for one-shot inference options, or `dlengine inspect --help` to validate a model package."
 )]
 pub struct Cli {
     /// Server listen address `host:port` (loopback only).
@@ -47,6 +47,19 @@ pub struct Cli {
 pub enum Command {
     /// Run one-shot inference on images with a local .vlenym model
     Predict(PredictArgs),
+    /// Validate a local .vlenym model package offline (no ONNX Runtime, no network)
+    Inspect(InspectArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InspectArgs {
+    /// Path to a local .vlenym model package.
+    #[arg(short, long, value_name = "PATH")]
+    pub model: PathBuf,
+
+    /// Output structured JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 fn parse_device(s: &str) -> Result<DeviceRequest, String> {

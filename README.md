@@ -213,6 +213,20 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 - 默认文本输出：模型信息、逐图结果（`bbox`/`quad`/`keypoints`，`mask_rle` 只显示字节数）与总耗时（ms）。
 - 退出码：0 成功；1 模型/图像/推理错误（stderr `dlengine: ...`）；2 参数错误。
 
+**Inspect 子命令**（离线模型包体检）：对本地 `.vlenym` 做与 `LoadModel` 相同的完整校验——ZIP 结构与条目规则、manifest 与 Profile、`model.onnx` 压缩方式与解压大小上限、SHA-256、ONNX 图约束（输入/输出形状与类型、opset 范围、禁止 external data）——不加载 ONNX Runtime、不需要 GPU、不联网。
+
+```bash
+dlengine inspect -m /path/model.vlenym --json
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `-m`、`--model PATH` | 必填 | 本地 `.vlenym` 模型包 |
+| `--json` | 关 | 输出 JSON：`ok`、`path`，成功时含 `model`（family/task/profile_version/sha256/opset/inputs/outputs/labels/keypoint_names/params），失败时含 `error`（`code`、`message`、`field_path`） |
+
+- 默认文本输出：成功时打印模型摘要（family/task/profile_version/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
+- 退出码：0 校验通过；1 校验失败（stderr 或 JSON 的 `error` 给出原因）；2 参数错误。
+
 ### 环境变量
 
 | 变量 | 默认 / 取值 | 说明 |
@@ -269,9 +283,9 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功 |
+| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（stderr `dlengine: ...`） |
-| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
+| 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
 
 ### 错误码与 gRPC 状态
 
