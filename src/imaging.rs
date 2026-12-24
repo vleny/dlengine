@@ -756,27 +756,21 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, ImgError> {
     if out.color_type != out_color || out.bit_depth != png::BitDepth::Eight {
         return Err(decode_failed("png output format mismatch"));
     }
-    if out.buffer_size() > buf.len() {
+    let len = out.buffer_size();
+    if len > buf.len() {
         return Err(decode_failed("png pixel buffer overflow"));
     }
-    let data = &buf[..out.buffer_size()];
     let pixels = match out.color_type {
-        png::ColorType::Rgb => {
-            let expected = expected_len(w, h, 3)?;
-            if data.len() != expected {
+        png::ColorType::Rgb | png::ColorType::Grayscale => {
+            let channels = if out.color_type == png::ColorType::Rgb { 3 } else { 1 };
+            if len != expected_len(w, h, channels)? {
                 return Err(decode_failed("png pixel buffer size mismatch"));
             }
-            data.to_vec()
+            buf.truncate(len);
+            buf
         }
-        png::ColorType::Rgba => strip_alpha(data, 4, 3, w, h)?,
-        png::ColorType::Grayscale => {
-            let expected = expected_len(w, h, 1)?;
-            if data.len() != expected {
-                return Err(decode_failed("png pixel buffer size mismatch"));
-            }
-            data.to_vec()
-        }
-        png::ColorType::GrayscaleAlpha => strip_alpha(data, 2, 1, w, h)?,
+        png::ColorType::Rgba => strip_alpha(&buf[..len], 4, 3, w, h)?,
+        png::ColorType::GrayscaleAlpha => strip_alpha(&buf[..len], 2, 1, w, h)?,
         png::ColorType::Indexed => return Err(decode_failed("indexed png not expanded")),
     };
     Ok(DecodedImage {
