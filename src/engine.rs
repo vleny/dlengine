@@ -164,6 +164,76 @@ pub struct SlotInner {
     pub unloaded: bool,
     /// Set once deferred resource cleanup for an unloaded slot has run.
     pub cleaned: bool,
+    /// Requests currently waiting for a free replica of this model, ordered by priority
+    /// (see [`waiter_precedes`]).
+    pub waiters: Vec<Waiter>,
+}
+
+/// A request waiting for a free replica; priority is derived from its gRPC deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiter {
+    pub seq: u64,
+    pub arrived: Instant,
+    pub deadline: Option<Instant>,
+}
+
+/// Waiters that have waited at least this long are aged into the highest priority class
+/// (served FIFO) so deadline-bearing requests cannot starve them indefinitely.
+pub const WAITER_AGING_MS: u64 = 1_000;
+
+fn next_waiter_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Priority class: 0 = aged (starving, FIFO), 1 = has a deadline (EDF), 2 = no deadline (FIFO).
+fn waiter_class(w: &Waiter, now: Instant) -> u8 {
+    if now.saturating_duration_since(w.arrived) >= Duration::from_millis(WAITER_AGING_MS) {
+        0
+    } else if w.deadline.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+/// True when `a` should be served before `b`. Aged waiters first (FIFO), then deadline-bearing
+/// waiters by earliest deadline (ties and no-deadline waiters by arrival order).
+pub fn waiter_precedes(a: &Waiter, b: &Waiter, now: Instant) -> bool {
+    let (ca, cb) = (waiter_class(a, now), waiter_class(b, now));
+    if ca != cb {
+        return ca < cb;
+    }
+    if ca == 1 {
+        if let (Some(da), Some(db)) = (a.deadline, b.deadline) {
+            if da != db {
+                return da < db;
+            }
+        }
+    }
+    a.seq < b.seq
+}
+
+/// True when `me` is the highest-priority waiter in `waiters` (or the only one).
+pub fn is_queue_head(waiters: &[Waiter], me: &Waiter, now: Instant) -> bool {
+    waiters.iter().all(|w| w.seq == me.seq || !waiter_precedes(w, me, now))
+}
+
+/// Removes the waiter from the slot queue when its request stops waiting (success, timeout,
+/// cancellation or error) and wakes the next waiter.
+struct WaiterGuard {
+    slot: Arc<ModelSlot>,
+    seq: u64,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        {
+            let mut inner = lock(&self.slot.inner);
+            inner.waiters.retain(|w| w.seq != self.seq);
+        }
+        self.slot.cv.notify_all();
+    }
 }
 
 pub struct ModelSlot {
@@ -614,6 +684,7 @@ impl Engine {
                         generation: 0,
                         unloaded: false,
                         cleaned: false,
+                        waiters: Vec::new(),
                     }),
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
@@ -692,6 +763,7 @@ impl Engine {
                     generation: 0,
                     unloaded: false,
                     cleaned: false,
+                    waiters: Vec::new(),
                 }),
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
@@ -1006,6 +1078,7 @@ impl Engine {
                 generation: 0,
                 unloaded: false,
                 cleaned: false,
+                waiters: Vec::new(),
             }),
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
@@ -1299,25 +1372,42 @@ impl Engine {
         cancel: Option<&CancelToken>,
         deadline: Option<Instant>,
     ) -> CResult<ReplicaGuard> {
+        // Register in the slot's waiter queue once so priority ordering (EDF by deadline,
+        // FIFO for requests without one, aging for long waiters) is stable across wakeups.
+        let me = Waiter { seq: next_waiter_seq(), arrived: Instant::now(), deadline };
+        {
+            let mut inner = lock(&slot.inner);
+            inner.waiters.push(me);
+        }
+        let _queued = WaiterGuard { slot: slot.clone(), seq: me.seq };
         loop {
             check_wait_abort(self, cancel, deadline)?;
             // Ensure the model is resident (handles Idle/Loading/Warming/Error).
             self.ensure_ready_inner(slot, cancel, deadline)?;
             // Cancellation may have arrived during the load; do not hand out a replica.
             check_wait_abort(self, cancel, deadline)?;
-            // Try to claim an idle replica.
-            {
+            // Only the highest-priority waiter may claim an idle replica or expand the pool.
+            let (is_head, claimed) = {
                 let inner = lock(&slot.inner);
-                for r in &inner.replicas {
-                    if r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                        *lock(&r.idle_since) = None;
-                        return Ok(ReplicaGuard { slot: slot.clone(), replica: r.clone() });
-                    }
-                }
+                let head = is_queue_head(&inner.waiters, &me, Instant::now());
+                let claimed = if head {
+                    inner
+                        .replicas
+                        .iter()
+                        .find(|r| r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+                        .cloned()
+                } else {
+                    None
+                };
+                (head, claimed)
+            };
+            if let Some(replica) = claimed {
+                *lock(&replica.idle_since) = None;
+                return Ok(ReplicaGuard { slot: slot.clone(), replica });
             }
-            // Every replica is busy: expand on demand if allowed. Idle non-primary replicas
-            // (older than the TTL) are reclaimed first so the freed budget can be reused.
-            if self.can_add_replica(slot) {
+            // Every replica is busy: expand on demand if allowed. Idle non-primary replicas are
+            // reclaimed by the background reclaimer (server loop), not on this request path.
+            if is_head && self.can_add_replica(slot) {
                 match self.add_replica(slot, cancel, deadline) {
                     Ok(Some(replica)) => {
                         *lock(&replica.idle_since) = None;
@@ -3290,5 +3380,66 @@ mod replica_tests {
         assert!(!replica_idle_expired(Some(now), now, ttl));
         assert!(replica_idle_expired(Some(now - ttl), now, ttl));
         assert!(replica_idle_expired(Some(now - Duration::from_millis(80)), now, ttl));
+    }
+}
+
+#[cfg(test)]
+mod waiter_tests {
+    use super::*;
+
+    fn w(seq: u64, arrived: Instant, deadline: Option<Instant>) -> Waiter {
+        Waiter { seq, arrived, deadline }
+    }
+
+    #[test]
+    fn earlier_deadline_precedes_later_deadline() {
+        let now = Instant::now();
+        let late = w(1, now, Some(now + Duration::from_secs(10)));
+        let soon = w(2, now, Some(now + Duration::from_secs(2)));
+        assert!(waiter_precedes(&soon, &late, now));
+        assert!(!waiter_precedes(&late, &soon, now));
+    }
+
+    #[test]
+    fn deadline_bearing_precedes_no_deadline() {
+        let now = Instant::now();
+        let plain = w(1, now, None);
+        let urgent = w(2, now, Some(now + Duration::from_secs(5)));
+        assert!(waiter_precedes(&urgent, &plain, now));
+        assert!(!waiter_precedes(&plain, &urgent, now));
+    }
+
+    #[test]
+    fn same_priority_is_fifo_and_deadline_ties_are_fifo() {
+        let now = Instant::now();
+        let a = w(1, now, None);
+        let b = w(2, now, None);
+        assert!(waiter_precedes(&a, &b, now));
+        let c = w(3, now, Some(now + Duration::from_secs(5)));
+        let d = w(4, now, Some(now + Duration::from_secs(5)));
+        assert!(waiter_precedes(&c, &d, now));
+    }
+
+    #[test]
+    fn aged_waiter_promoted_above_deadline_waiters() {
+        let now = Instant::now();
+        let old_arrived = now - Duration::from_millis(WAITER_AGING_MS + 1);
+        let aged = w(1, old_arrived, None);
+        let urgent = w(2, now, Some(now + Duration::from_secs(1)));
+        assert!(waiter_precedes(&aged, &urgent, now));
+        // Two aged waiters stay FIFO among themselves.
+        let aged2 = w(3, old_arrived, Some(now + Duration::from_secs(1)));
+        assert!(waiter_precedes(&aged, &aged2, now));
+    }
+
+    #[test]
+    fn queue_head_only_for_best_waiter() {
+        let now = Instant::now();
+        let plain = w(1, now, None);
+        let urgent = w(2, now, Some(now + Duration::from_secs(1)));
+        let queue = vec![plain, urgent];
+        assert!(is_queue_head(&queue, &urgent, now));
+        assert!(!is_queue_head(&queue, &plain, now));
+        assert!(is_queue_head(&[plain], &plain, now));
     }
 }
