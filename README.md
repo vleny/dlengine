@@ -100,7 +100,7 @@ just build
 - **淘汰**：加载新模型前，显存预算不足或达到模型个数上限时，按 LRU 淘汰对应卡上/全局中无 in-flight 的 `READY` 模型（置 `IDLE` 并释放会话，随后 `cuCtxSynchronize` 等 GPU 内存归还）。
   - 预算不足且无可淘汰模型时回退 CPU 加载（stderr 记 `no CUDA device can hold model ...; falling back to CPU`）。
   - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
-- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。
+- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。
 - **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
 - `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 
@@ -288,6 +288,7 @@ dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/mo
 | `VLENY_ENGINE_STATE_DIR` | Windows `%LOCALAPPDATA%\vleny\dlengine`；否则 `$XDG_STATE_HOME/vleny/dlengine`；否则 `$HOME/.local/state/vleny/dlengine`；否则 `temp_dir()/vleny-dlengine` | 模型持久化目录，模型置于其下 `models/`；同一目录同时只允许一个实例 |
 | `VLENY_MAX_RESIDENT_MODELS` | `0`（不限） | `READY` 模型数量上限；`0` 表示不限，解析失败按 0 |
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
+| `VLENY_REPLICA_IDLE_TTL_MS` | `60000` | 非主副本空闲存活时间（毫秒），超时后自动释放；`0` 禁用，解析失败按 60000 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
 | `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认 |

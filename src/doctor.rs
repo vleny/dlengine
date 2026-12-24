@@ -112,6 +112,9 @@ fn check_env() -> Vec<Check> {
     if let Some(c) = check_positive_usize("VLENY_MODEL_REPLICAS", "2", false) {
         checks.push(c);
     }
+    if let Some(c) = check_positive_usize("VLENY_REPLICA_IDLE_TTL_MS", "60000", true) {
+        checks.push(c);
+    }
     if let Some(c) = check_positive_usize("VLENY_CPU_THREADS", "CPU core count", false) {
         checks.push(c);
     }

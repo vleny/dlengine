@@ -44,6 +44,39 @@ pub const MAX_STREAM_FRAMES: usize = 64;
 pub const MAX_GLOBAL_STREAM_FRAMES: usize = 1024;
 /// Default graceful shutdown drain budget in milliseconds (`VLENY_SHUTDOWN_GRACE_MS`).
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
+/// Default idle lifetime of non-primary replicas (`VLENY_REPLICA_IDLE_TTL_MS`, 0 = disabled).
+pub const DEFAULT_REPLICA_IDLE_TTL_MS: u64 = 60_000;
+/// First retry delay after a failed on-demand replica expansion; doubles per consecutive
+/// failure up to [`MAX_REPLICA_BACKOFF_MS`].
+pub const BASE_REPLICA_BACKOFF_MS: u64 = 1_000;
+/// Upper bound of the replica expansion backoff delay.
+pub const MAX_REPLICA_BACKOFF_MS: u64 = 30_000;
+
+/// Parse `VLENY_REPLICA_IDLE_TTL_MS`: unset/invalid uses the default (60 s), `0` disables
+/// idle replica reclamation.
+pub fn parse_replica_idle_ttl(raw: Option<&str>) -> Option<Duration> {
+    let ms = match raw.map(str::trim) {
+        None => DEFAULT_REPLICA_IDLE_TTL_MS,
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(ms) => ms,
+            Err(_) => DEFAULT_REPLICA_IDLE_TTL_MS,
+        },
+    };
+    Some(Duration::from_millis(ms))
+}
+
+/// Exponential backoff after `failures` consecutive failed replica expansions:
+/// 1 s, 2 s, 4 s, ... capped at 30 s.
+pub fn replica_backoff_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    let ms = BASE_REPLICA_BACKOFF_MS.saturating_mul(1u64 << shift).min(MAX_REPLICA_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+fn replica_idle_expired(idle_since: Option<Instant>, now: Instant, ttl: Duration) -> bool {
+    idle_since.is_some_and(|t| now.saturating_duration_since(t) >= ttl)
+}
 
 /// Lock a std mutex, recovering the guard if an earlier holder panicked so one panic cannot
 /// poison every later request.
@@ -118,8 +151,10 @@ pub struct SlotInner {
     pub replicas_loading: usize,
     /// Last transient load failure; cleared when a load starts again.
     pub load_error: Option<String>,
-    /// Set when an on-demand replica expansion failed; prevents retrying on every request.
-    pub replica_failed: bool,
+    /// Consecutive on-demand replica expansion failures.
+    pub replica_failures: u32,
+    /// Earliest time another expansion may be attempted after failures (backoff).
+    pub replica_retry_at: Option<Instant>,
     /// Monotonic id of the current/last primary load attempt (bumped when an attempt starts).
     /// Waiters capture it so requests arriving during a failed attempt report `ENGINE_UNAVAILABLE`
     /// while later requests may trigger a new attempt.
@@ -206,6 +241,9 @@ pub struct ResidencyPolicy {
     pub max_replicas: usize,
     /// Fraction of device VRAM used as the budget (`VLENY_VRAM_BUDGET_FRACTION`, default 0.85).
     pub vram_budget_fraction: f64,
+    /// Idle lifetime of non-primary replicas before release (`VLENY_REPLICA_IDLE_TTL_MS`,
+    /// default 60 s, 0 = disabled).
+    pub replica_idle_ttl: Option<Duration>,
 }
 
 impl ResidencyPolicy {
@@ -224,7 +262,8 @@ impl ResidencyPolicy {
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
             .unwrap_or(0.85);
-        Self { max_resident_models, max_replicas, vram_budget_fraction }
+        let replica_idle_ttl = parse_replica_idle_ttl(std::env::var("VLENY_REPLICA_IDLE_TTL_MS").ok().as_deref());
+        Self { max_resident_models, max_replicas, vram_budget_fraction, replica_idle_ttl }
     }
 
     /// VRAM budget for a device with `total` bytes.
@@ -570,7 +609,8 @@ impl Engine {
                         last_used: Instant::now(),
                         replicas_loading: 0,
                         load_error: None,
-                        replica_failed: false,
+                        replica_failures: 0,
+                        replica_retry_at: None,
                         generation: 0,
                         unloaded: false,
                         cleaned: false,
@@ -647,7 +687,8 @@ impl Engine {
                     last_used: Instant::now(),
                     replicas_loading: 0,
                     load_error: None,
-                    replica_failed: false,
+                    replica_failures: 0,
+                    replica_retry_at: None,
                     generation: 0,
                     unloaded: false,
                     cleaned: false,
@@ -960,7 +1001,8 @@ impl Engine {
                 last_used: Instant::now(),
                 replicas_loading: 0,
                 load_error: None,
-                replica_failed: false,
+                replica_failures: 0,
+                replica_retry_at: None,
                 generation: 0,
                 unloaded: false,
                 cleaned: false,
@@ -1000,11 +1042,18 @@ impl Engine {
 pub struct Replica {
     pub backend: Mutex<Backend>,
     pub busy: std::sync::atomic::AtomicBool,
+    /// When the replica last became idle (`None` while busy or never used). Non-primary replicas
+    /// idle for longer than `VLENY_REPLICA_IDLE_TTL_MS` are released.
+    pub idle_since: Mutex<Option<Instant>>,
 }
 
 impl Replica {
     fn new(backend: Backend) -> Arc<Self> {
-        Arc::new(Self { backend: Mutex::new(backend), busy: std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Self {
+            backend: Mutex::new(backend),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            idle_since: Mutex::new(None),
+        })
     }
 }
 
@@ -1021,6 +1070,7 @@ impl ReplicaGuard {
 
 impl Drop for ReplicaGuard {
     fn drop(&mut self) {
+        *lock(&self.replica.idle_since) = Some(Instant::now());
         self.replica.busy.store(false, Ordering::SeqCst);
         self.slot.cv.notify_all();
     }
@@ -1220,7 +1270,8 @@ impl Engine {
                         inner.state = ModelState::Loading;
                         inner.generation = inner.generation.wrapping_add(1);
                         inner.load_error = None;
-                        inner.replica_failed = false;
+                        inner.replica_failures = 0;
+                        inner.replica_retry_at = None;
                         observed_generation = Some(inner.generation);
                         Some(inner.generation)
                     }
@@ -1259,14 +1310,17 @@ impl Engine {
                 let inner = lock(&slot.inner);
                 for r in &inner.replicas {
                     if r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        *lock(&r.idle_since) = None;
                         return Ok(ReplicaGuard { slot: slot.clone(), replica: r.clone() });
                     }
                 }
             }
-            // Every replica is busy: expand on demand if allowed.
+            // Every replica is busy: expand on demand if allowed. Idle non-primary replicas
+            // (older than the TTL) are reclaimed first so the freed budget can be reused.
             if self.can_add_replica(slot) {
                 match self.add_replica(slot, cancel, deadline) {
                     Ok(Some(replica)) => {
+                        *lock(&replica.idle_since) = None;
                         replica.busy.store(true, Ordering::SeqCst);
                         return Ok(ReplicaGuard { slot: slot.clone(), replica });
                     }
@@ -1287,10 +1341,82 @@ impl Engine {
         }
     }
 
+    /// Release non-primary replicas of `slot` that have been idle for at least
+    /// `policy.replica_idle_ttl`. The primary replica (`replicas[0]`) is never reclaimed so the
+    /// model stays `Ready`; busy replicas and replicas held by a guard are skipped. The VRAM
+    /// accounting is released after the backend sessions are dropped.
+    pub fn reclaim_idle_replicas(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
+        let Some(ttl) = self.policy.replica_idle_ttl else { return };
+        // Never block a request on a residency change in progress; the next tick retries.
+        let _residency = match self.residency_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let now = Instant::now();
+        let (ordinal, vram_each, removed) = {
+            let mut inner = lock(&slot.inner);
+            if !inner.state.is_ready() || inner.unloaded || inner.replicas.len() <= 1 {
+                return;
+            }
+            let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
+            let mut keep: Vec<Arc<Replica>> = Vec::with_capacity(inner.replicas.len());
+            let mut removed: Vec<Arc<Replica>> = Vec::new();
+            for (i, r) in inner.replicas.drain(..).enumerate() {
+                let idle = *lock(&r.idle_since);
+                if i > 0
+                    && !r.busy.load(Ordering::SeqCst)
+                    && Arc::strong_count(&r) == 1
+                    && replica_idle_expired(idle, now, ttl)
+                {
+                    removed.push(r);
+                } else {
+                    keep.push(r);
+                }
+            }
+            inner.replicas = keep;
+            let vram_each = inner.vram_bytes;
+            (ordinal, vram_each, removed)
+        };
+        if removed.is_empty() {
+            return;
+        }
+        let count = removed.len() as u64;
+        let total = vram_each.saturating_mul(count);
+        drop(removed);
+        if let Some(ord) = ordinal {
+            if total > 0 {
+                let mut committed = lock(&self.device_committed);
+                let e = committed.entry(ord).or_insert(0);
+                *e = e.saturating_sub(total);
+            }
+            crate::runtime::cuda_synchronize(ord);
+        }
+        eprintln!(
+            "dlengine: reclaimed {count} idle replica(s) for model `{}`",
+            slot.model_id
+        );
+        slot.cv.notify_all();
+    }
+
+    /// Reclaim idle replicas for every registered model; used by the background reclaimer.
+    pub fn reclaim_all_idle_replicas(self: &Arc<Self>) {
+        if self.policy.replica_idle_ttl.is_none() {
+            return;
+        }
+        let slots: Vec<Arc<ModelSlot>> = lock(&self.models).values().cloned().collect();
+        for slot in slots {
+            self.reclaim_idle_replicas(&slot);
+        }
+    }
+
     /// Whether another replica may be added for `slot` (count limit and VRAM budget).
     fn can_add_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> bool {
         let inner = lock(&slot.inner);
-        if !inner.state.is_ready() || inner.replicas_loading > 0 || inner.replica_failed {
+        if !inner.state.is_ready() || inner.replicas_loading > 0 {
+            return false;
+        }
+        if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
             return false;
         }
         if inner.replicas.len() >= self.policy.max_replicas {
@@ -1322,6 +1448,9 @@ impl Engine {
                 return Ok(None);
             }
             if inner.replicas.len() >= self.policy.max_replicas || inner.replicas_loading > 0 {
+                return Ok(None);
+            }
+            if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
                 return Ok(None);
             }
             let Some(device) = inner.device.clone() else { return Ok(None) };
@@ -1362,6 +1491,8 @@ impl Engine {
                     *committed.entry(ord).or_insert(0) += vram;
                 }
                 inner.vram_bytes = vram;
+                inner.replica_failures = 0;
+                inner.replica_retry_at = None;
                 let replica = Replica::new(backend);
                 inner.replicas.push(replica.clone());
                 slot.cv.notify_all();
@@ -1369,9 +1500,18 @@ impl Engine {
             }
             Err(e) => {
                 // Expansion failed (e.g. out of memory): keep the existing replicas serving and
-                // let this request wait for one of them instead of failing.
-                eprintln!("dlengine: cannot add replica for model `{}`: {}", slot.model_id, e.message);
-                inner.replica_failed = true;
+                // let this request wait for one of them instead of failing. Retry after an
+                // exponential backoff (capped) rather than giving up permanently.
+                let failures = inner.replica_failures.saturating_add(1);
+                let delay = replica_backoff_delay(failures);
+                inner.replica_failures = failures;
+                inner.replica_retry_at = Some(Instant::now() + delay);
+                eprintln!(
+                    "dlengine: cannot add replica for model `{}`: {} (retry in {} ms)",
+                    slot.model_id,
+                    e.message,
+                    delay.as_millis()
+                );
                 slot.cv.notify_all();
                 Ok(None)
             }
@@ -1478,7 +1618,8 @@ impl Engine {
                 inner.state = ModelState::Ready;
                 inner.last_used = Instant::now();
                 inner.load_error = None;
-                inner.replica_failed = false;
+                inner.replica_failures = 0;
+                inner.replica_retry_at = None;
                 {
                     let mut active = lock(&self.active_device);
                     if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
@@ -1517,7 +1658,8 @@ impl Engine {
                 inner.vram_bytes = 0;
                 inner.device = None;
                 inner.load_error = Some(msg.clone());
-                inner.replica_failed = false;
+                inner.replica_failures = 0;
+                inner.replica_retry_at = None;
                 inner.generation = generation;
                 slot.cv.notify_all();
                 drop(inner);
@@ -3113,5 +3255,40 @@ mod preprocess_parallel_tests {
         let err = preprocess_batch(&bad, &mut buf, per, 16, 16, ColorFormat::Gray, Task::Detection, "r")
             .unwrap_err();
         assert_eq!(err.item_index, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod replica_tests {
+    use super::*;
+
+    #[test]
+    fn idle_ttl_parsing() {
+        assert_eq!(parse_replica_idle_ttl(None), Some(Duration::from_millis(DEFAULT_REPLICA_IDLE_TTL_MS)));
+        assert_eq!(parse_replica_idle_ttl(Some("0")), None);
+        assert_eq!(parse_replica_idle_ttl(Some(" 250 ")), Some(Duration::from_millis(250)));
+        assert_eq!(parse_replica_idle_ttl(Some("bogus")), Some(Duration::from_millis(DEFAULT_REPLICA_IDLE_TTL_MS)));
+        assert_eq!(parse_replica_idle_ttl(Some("-1")), Some(Duration::from_millis(DEFAULT_REPLICA_IDLE_TTL_MS)));
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(replica_backoff_delay(1), Duration::from_millis(1_000));
+        assert_eq!(replica_backoff_delay(2), Duration::from_millis(2_000));
+        assert_eq!(replica_backoff_delay(3), Duration::from_millis(4_000));
+        assert_eq!(replica_backoff_delay(5), Duration::from_millis(16_000));
+        assert_eq!(replica_backoff_delay(6), Duration::from_millis(30_000));
+        assert_eq!(replica_backoff_delay(100), Duration::from_millis(MAX_REPLICA_BACKOFF_MS));
+        assert_eq!(replica_backoff_delay(0), Duration::from_millis(1_000));
+    }
+
+    #[test]
+    fn idle_expiry_check() {
+        let now = Instant::now();
+        let ttl = Duration::from_millis(50);
+        assert!(!replica_idle_expired(None, now, ttl));
+        assert!(!replica_idle_expired(Some(now), now, ttl));
+        assert!(replica_idle_expired(Some(now - ttl), now, ttl));
+        assert!(replica_idle_expired(Some(now - Duration::from_millis(80)), now, ttl));
     }
 }
