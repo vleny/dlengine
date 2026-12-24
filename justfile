@@ -37,7 +37,7 @@ build cuda=default_cuda: (_ort_dlls "target/release" cuda)
 [group('build')]
 [script('sh', '-eu')]
 run *args: (_ort_dlls "target/debug" default_cuda)
-    cargo run --locked -- "$@"
+    cargo run --locked --bin dlengine -- "$@"
 
 # Remove Cargo output and dist/; the shared ONNX Runtime cache is kept.
 [group('build')]
