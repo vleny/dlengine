@@ -2605,17 +2605,18 @@ fn run_inference(
     if batchable {
         let per = per_item_elems.unwrap();
         let mut buf = vec![0f32; per * n_items];
-        for (i, item) in prepared.items.iter().enumerate() {
-            let t0 = Instant::now();
-            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
-                .map_err(|mut e| {
-                    e.item_index = Some(i as u32);
-                    e
-                })?;
-            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            buf[i * per..(i + 1) * per].copy_from_slice(&p.tensor);
-        }
+        let t0 = Instant::now();
+        preprocess_batch(
+            &prepared.items,
+            &mut buf,
+            per,
+            target_w,
+            target_h,
+            dst_color,
+            task,
+            request_id,
+        )?;
+        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         let t0 = Instant::now();
         let outs = run_session(guard.backend(), &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
         infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
@@ -2624,6 +2625,33 @@ fn run_inference(
         for (i, item) in prepared.items.iter().enumerate() {
             let t0 = Instant::now();
             results.push(decode_item(slot, &prepared.params, &mapped, i, item)?);
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+    } else if batch_fits && n_items > 1 && preprocess_workers(n_items) > 1 {
+        // Not batch-inferable, but all per-item tensors fit the payload budget: preprocess
+        // every item in parallel up front, then run single-item inference sequentially.
+        let per = per_item_elems.unwrap();
+        let mut buf = vec![0f32; per * n_items];
+        let t0 = Instant::now();
+        preprocess_batch(
+            &prepared.items,
+            &mut buf,
+            per,
+            target_w,
+            target_h,
+            dst_color,
+            task,
+            request_id,
+        )?;
+        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        for (i, item) in prepared.items.iter().enumerate() {
+            let tensor = &buf[i * per..(i + 1) * per];
+            let t0 = Instant::now();
+            let outs = run_session(guard.backend(), tensor, &[1, 3, target_h as usize, target_w as usize])?;
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let mapped = map_outputs(slot, &outs)?;
+            let t0 = Instant::now();
+            results.push(decode_item(slot, &prepared.params, &mapped, 0, item)?);
             postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         }
     } else {
@@ -2664,6 +2692,91 @@ fn run_inference(
         return Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit"));
     }
     Ok(result)
+}
+
+/// Worker count for request-local preprocessing (`VLENY_PREPROCESS_THREADS`, default
+/// `min(available_parallelism, 4)`), clamped to `[1, n_items]`.
+fn preprocess_workers(n_items: usize) -> usize {
+    let configured = std::env::var("VLENY_PREPROCESS_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0);
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    preprocess_worker_count(n_items, configured, parallelism)
+}
+
+fn preprocess_worker_count(n_items: usize, configured: Option<usize>, parallelism: usize) -> usize {
+    let default = parallelism.clamp(1, 4);
+    let wanted = configured.unwrap_or(default).max(1);
+    wanted.min(n_items.max(1))
+}
+
+/// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
+/// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
+/// failing item index is returned, matching serial item order.
+#[allow(clippy::too_many_arguments)]
+fn preprocess_batch(
+    items: &[PreparedItem],
+    buf: &mut [f32],
+    per: usize,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    task: Task,
+    request_id: &str,
+) -> CResult<()> {
+    let n = items.len();
+    let workers = preprocess_workers(n);
+    if workers <= 1 {
+        for (i, item) in items.iter().enumerate() {
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
+                .map_err(|mut e| {
+                    e.item_index = Some(i as u32);
+                    e
+                })?;
+            buf[i * per..(i + 1) * per].copy_from_slice(&p.tensor);
+        }
+        return Ok(());
+    }
+    let chunk_len = n.div_ceil(workers);
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest: &mut [f32] = buf;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk_len.min(n - start);
+            let (region, tail) = rest.split_at_mut(len * per);
+            rest = tail;
+            let items = &items[start..start + len];
+            handles.push(scope.spawn(move || -> Result<(), (usize, CErr)> {
+                for (k, item) in items.iter().enumerate() {
+                    let i = start + k;
+                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+                    let p = geom::preprocess_for_profile(img, target_w, target_h, dst_color, task, Some((request_id, i)))
+                        .map_err(|mut e| {
+                            e.item_index = Some(i as u32);
+                            (i, e)
+                        })?;
+                    region[k * per..(k + 1) * per].copy_from_slice(&p.tensor);
+                }
+                Ok(())
+            }));
+            start += len;
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push((usize::MAX, CErr::new(Code::EngineUnavailable, "preprocessing panicked"))),
+            }
+        }
+    });
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn decode_item(
@@ -2958,4 +3071,47 @@ pub fn snapshot_to_request(
         },
         rejections,
     )
+}
+
+#[cfg(test)]
+mod preprocess_parallel_tests {
+    use super::*;
+
+    #[test]
+    fn worker_count_defaults_and_clamps() {
+        assert_eq!(preprocess_worker_count(1, None, 8), 1);
+        assert_eq!(preprocess_worker_count(64, None, 1), 1);
+        assert_eq!(preprocess_worker_count(64, None, 8), 4);
+        assert_eq!(preprocess_worker_count(2, None, 8), 2);
+        assert_eq!(preprocess_worker_count(64, Some(3), 8), 3);
+        assert_eq!(preprocess_worker_count(64, Some(16), 8), 16);
+    }
+
+    #[test]
+    fn parallel_preprocess_preserves_order_and_error_index() {
+        let make = |w: u32, h: u32, v: u8| PreparedItem {
+            orig_w: w,
+            orig_h: h,
+            color: ColorFormat::Rgb,
+            pixels: vec![v; (w * h * 3) as usize],
+        };
+        let items = vec![make(8, 8, 10), make(8, 8, 20), make(8, 8, 30), make(8, 8, 40), make(8, 8, 50)];
+        let per = 3 * 16 * 16;
+        let mut buf = vec![0f32; per * items.len()];
+        preprocess_batch(&items, &mut buf, per, 16, 16, ColorFormat::Rgb, Task::Detection, "r").unwrap();
+        // Uniform source pixels give distinct, order-preserving tensors.
+        for (i, item) in items.iter().enumerate() {
+            let expected = item.pixels[0] as f32 / 255.0;
+            let slot = &buf[i * per..(i + 1) * per];
+            assert!(slot.iter().all(|&v| (v - expected).abs() < 1e-6), "item {i}");
+        }
+        // RGB source with a GRAY profile target fails color reduction for every item; the
+        // reported error index must be the lowest failing one.
+        let mut bad = vec![make(8, 8, 10), make(8, 8, 20)];
+        bad[1].orig_w = 8;
+        let mut buf = vec![0f32; per * bad.len()];
+        let err = preprocess_batch(&bad, &mut buf, per, 16, 16, ColorFormat::Gray, Task::Detection, "r")
+            .unwrap_err();
+        assert_eq!(err.item_index, Some(0));
+    }
 }
