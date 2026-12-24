@@ -215,10 +215,6 @@ impl Container {
         Ok(buf)
     }
 
-    /// Consume the container and return the archive's raw bytes.
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.archive.into_inner().into_inner()
-    }
 }
 
 /// Reject entries whose declared uncompressed size exceeds the per-kind limits.
@@ -265,7 +261,6 @@ pub struct LoadedPackage {
     pub manifest: Manifest,
     pub graph: GraphInfo,
     pub model_onnx: Vec<u8>,
-    pub package_bytes: Vec<u8>,
     pub model_sha256: String,
 }
 
@@ -305,8 +300,8 @@ pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
     }
 
     let graph = onnx_check::parse_onnx(&model_onnx, &manifest)?;
-    // Hand the original archive bytes back without an extra copy of the whole package.
-    let package_bytes = c.into_bytes();
-    Ok(LoadedPackage { manifest, graph, model_onnx, package_bytes, model_sha256: digest })
+    // The archive bytes are no longer needed once `model.onnx` is extracted and verified.
+    drop(c);
+    Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
 }
 

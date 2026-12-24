@@ -52,7 +52,6 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         key_semantics: serde_json::json!({}),
         manifest,
         graph,
-        package_path: Default::default(),
         onnx_path: Default::default(),
         persist_dir: Default::default(),
         inner: Mutex::new(SlotInner {

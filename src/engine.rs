@@ -261,7 +261,6 @@ pub struct ModelSlot {
     pub key_semantics: Value,
     pub manifest: Manifest,
     pub graph: crate::onnx_check::GraphInfo,
-    pub package_path: PathBuf,
     pub onnx_path: PathBuf,
     pub persist_dir: PathBuf,
     pub inner: Mutex<SlotInner>,
@@ -686,8 +685,9 @@ impl Engine {
             let sha = meta["sha256"].as_str().unwrap_or("").to_string();
             let manifest_v = meta.get("manifest").cloned().unwrap_or(Value::Null);
             let key_sem = meta.get("key_semantics").cloned().unwrap_or(Value::Null);
-            let pkg_path = d.join("package.vlenym");
             let onnx_path = d.join("model.onnx");
+            // Older stores also kept an unused copy of the original archive; drop it on restore.
+            let _ = std::fs::remove_file(d.join("package.vlenym"));
 
             let build_error = |reason: pb::ModelFailureReason, message: String, manifest: Option<Manifest>, graph: Option<crate::onnx_check::GraphInfo>| -> Arc<ModelSlot> {
                 let manifest = manifest.unwrap_or_else(|| placeholder_manifest(&meta));
@@ -698,7 +698,6 @@ impl Engine {
                     key_semantics: key_sem.clone(),
                     manifest,
                     graph,
-                    package_path: pkg_path.clone(),
                     onnx_path: onnx_path.clone(),
                     persist_dir: d.clone(),
                     inner: Mutex::new(SlotInner {
@@ -797,7 +796,6 @@ impl Engine {
                 key_semantics: key_sem.clone(),
                 manifest,
                 graph,
-                package_path: pkg_path,
                 onnx_path,
                 persist_dir: d,
                 inner: Mutex::new(SlotInner {
@@ -1028,7 +1026,6 @@ impl Engine {
             }
         };
         let loaded = vlenym::load_package(bytes)?;
-        let bytes = loaded.package_bytes;
         let key_sem = crate::manifest::key_semantics(&loaded.manifest);
         let sha = loaded.model_sha256.clone();
 
@@ -1064,13 +1061,11 @@ impl Engine {
             std::process::id(),
             REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let tmp_pkg = tmp_dir.join("package.vlenym");
         let tmp_onnx = tmp_dir.join("model.onnx");
         let tmp_meta = tmp_dir.join("meta.json");
         let persist = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(&tmp_dir)?;
             write_atomic(&tmp_onnx, &loaded.model_onnx)?;
-            write_atomic(&tmp_pkg, &bytes)?;
             let meta = serde_json::json!({
                 "model_id": model_id,
                 "sha256": sha,
@@ -1105,7 +1100,6 @@ impl Engine {
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
         let dir = final_dir;
-        let pkg_path = dir.join("package.vlenym");
         let onnx_path = dir.join("model.onnx");
 
         let slot = Arc::new(ModelSlot {
@@ -1114,7 +1108,6 @@ impl Engine {
             key_semantics: key_sem.clone(),
             manifest: loaded.manifest,
             graph: loaded.graph,
-            package_path: pkg_path,
             onnx_path,
             persist_dir: dir,
             inner: Mutex::new(SlotInner {
