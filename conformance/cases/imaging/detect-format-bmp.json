@@ -1,0 +1,14 @@
+{
+  "id": "detect-format-bmp",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "detect_format",
+    "data_hex": "424d460000000000000036000000280000000200000002000000010018000000000010000000c40e0000c40e00000000000000000000ff00001e140a00000000ff00ff000000"
+  },
+  "expect": {
+    "result": {
+      "format": "bmp"
+    }
+  }
+}

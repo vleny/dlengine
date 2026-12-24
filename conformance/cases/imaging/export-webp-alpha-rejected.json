@@ -1,0 +1,16 @@
+{
+  "id": "export-webp-alpha-rejected",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_export_image",
+    "data_hex": "5249464632000000574542505650384c250000002f014000101f3014428284eeffbd0a040846fc5f120810d69d3913006f5de1020d11fd0f0100",
+    "ext": "webp"
+  },
+  "expect": {
+    "error": {
+      "code": "IMAGE_UNSUPPORTED",
+      "field_path": "data"
+    }
+  }
+}

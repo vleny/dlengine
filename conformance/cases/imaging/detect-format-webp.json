@@ -1,0 +1,14 @@
+{
+  "id": "detect-format-webp",
+  "category": "imaging",
+  "spec_version": "1",
+  "input": {
+    "op": "detect_format",
+    "data_hex": "5249464632000000574542505650384c260000002f014000001f20102078f0bf6a434890d0fdbf578100c188ff4bf31ff8e4a8e0060c11fd0f01"
+  },
+  "expect": {
+    "result": {
+      "format": "webp"
+    }
+  }
+}
