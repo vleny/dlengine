@@ -233,6 +233,13 @@ fn environment() -> Result<Environment, String> {
     // PATH must already be prepared by the caller before any threads are spawned
     // (`std::env::set_var` is not thread-safe); see `prepare_cuda_environment`.
     let lib = ort_library_path();
+    // Load ONNX Runtime from the resolved library path before building any other `ort` value:
+    // `GlobalThreadPoolOptions::default()` (and other builders) touch the global `ort::api()`,
+    // which would otherwise lazily load the bare library name and ignore `VLENY_ORT_DYLIB_PATH`.
+    let builder = ort::init_from(&lib)
+        .map_err(|e| format!("Failed to load ONNX Runtime from `{}`: {e}", lib.display()))?
+        .with_name("dlengine")
+        .with_telemetry(false);
     // One shared global intra-op thread pool sized to the machine, so multiple CPU sessions
     // (model replicas) do not each spawn a full set of threads. Sessions created with
     // `with_independent_thread_pool` (CUDA sessions) ignore it.
@@ -240,10 +247,7 @@ fn environment() -> Result<Environment, String> {
         .with_intra_threads(cpu_thread_count())
         .and_then(|p| p.with_spin_control(false))
         .map_err(|e| format!("Failed to configure the ONNX Runtime thread pool: {e}"))?;
-    let built = ort::init_from(&lib)
-        .map_err(|e| format!("Failed to load ONNX Runtime from `{}`: {e}", lib.display()))?
-        .with_name("dlengine")
-        .with_telemetry(false)
+    let built = builder
         .with_global_thread_pool(pool)
         .build()
         .map_err(|e| format!("Failed to create the ONNX Runtime environment: {e}"))?;
