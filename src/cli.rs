@@ -269,9 +269,12 @@ fn has_image_extension(p: &Path) -> bool {
 
 struct InferOutcome {
     model: engine::ModelResponse,
-    model_path: PathBuf,
     task: Task,
     files: Vec<PathBuf>,
+    /// Image dimensions parsed from the bytes read for inference (populated for `--format`).
+    dims: Vec<Result<export::ImageDims, String>>,
+    /// Original encoded image bytes recovered after inference (populated for `--render`).
+    images: Vec<Vec<u8>>,
     result: pb::InferResult,
 }
 
@@ -328,11 +331,18 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         }
     }
     let mut items = Vec::with_capacity(files.len());
+    let mut dims = Vec::new();
+    if args.format.is_some() {
+        dims.reserve(files.len());
+    }
     for path in &files {
         let data = std::fs::read(path)
             .map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
         if data.len() as u64 > engine::MAX_ITEM_PAYLOAD_BYTES {
             return Err(format!("image `{}` exceeds the 128 MiB payload limit", path.display()));
+        }
+        if args.format.is_some() {
+            dims.push(export::image_dims(path, &data));
         }
         items.push(pb::InferItem {
             frame: None,
@@ -341,16 +351,17 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
             }),
         });
     }
-    let req = pb::InferRequest {
+    let req = std::sync::Arc::new(pb::InferRequest {
         model_id: MODEL_ID.to_string(),
         sha256: None,
         request_id: None,
         params: build_params(args),
         items,
-    };
+    });
 
     let result = {
         let engine = engine.clone();
+        let req = std::sync::Arc::clone(&req);
         tokio::task::spawn_blocking(move || {
             engine::execute_prepared(&engine, &req, "", false, false, Instant::now())
                 .map(|(result, _lease)| result)
@@ -359,7 +370,20 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         .map_err(|e| format!("task join error: {e}"))?
         .map_err(|e| describe_error(&e))?
     };
-    Ok(InferOutcome { model, model_path: args.model.clone(), task, files, result })
+    let images = if args.render {
+        let req = std::sync::Arc::try_unwrap(req)
+            .map_err(|_| "internal error: inference request still shared".to_string())?;
+        req.items
+            .into_iter()
+            .filter_map(|item| match item.payload {
+                Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Encoded(enc)) }) => Some(enc.data),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(InferOutcome { model, task, files, dims, images, result })
 }
 
 fn describe_error(e: &CErr) -> String {
@@ -562,11 +586,7 @@ fn print_text(outcome: &InferOutcome) -> Result<(), String> {
 
 /// Export results in the selected `--format`, if any.
 fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), String> {
-    let dims: Vec<export::ImageDims> = outcome
-        .files
-        .iter()
-        .map(|f| export::image_dims(f))
-        .collect::<Result<_, _>>()?;
+    let dims: Vec<export::ImageDims> = outcome.dims.iter().cloned().collect::<Result<_, _>>()?;
     match format {
         ExportFormat::Jsonl => {
             let mut out = String::new();
@@ -577,8 +597,7 @@ fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), Stri
             write_stdout(&out)
         }
         ExportFormat::Coco => {
-            let labels = export::read_labels(&outcome.model_path);
-            let doc = export::coco_document(&outcome.files, &dims, &outcome.result.results, &labels);
+            let doc = export::coco_document(&outcome.files, &dims, &outcome.result.results, &outcome.model.labels);
             let s = serde_json::to_string_pretty(&doc)
                 .map_err(|e| format!("cannot serialize COCO output: {e}"))?;
             write_stdout(&format!("{s}\n"))
@@ -601,10 +620,8 @@ fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), Stri
 /// Render overlays for every input image, writing `<stem>.render.png` next to each source.
 fn print_render(outcome: &InferOutcome) -> Result<(), String> {
     let mut out = String::new();
-    for (file, item) in outcome.files.iter().zip(&outcome.result.results) {
-        let data = std::fs::read(file)
-            .map_err(|e| format!("cannot read image `{}`: {e}", file.display()))?;
-        let png = export::render_png(&data, item)
+    for ((file, item), data) in outcome.files.iter().zip(&outcome.result.results).zip(&outcome.images) {
+        let png = export::render_png(data, item)
             .map_err(|e| format!("cannot render `{}`: {e}", file.display()))?;
         let path = export::render_output_path(file);
         std::fs::write(&path, &png)

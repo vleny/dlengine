@@ -3,7 +3,6 @@
 use crate::imaging;
 use crate::manifest::Task;
 use crate::pb;
-use crate::vlenym;
 use crate::geom;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -33,27 +32,10 @@ pub struct ImageDims {
     pub height: u32,
 }
 
-/// Read the model's class label list from the `.vlenym` manifest (`profile_data.labels`).
-/// Returns an empty list when the manifest cannot be read; callers fall back to labels seen
-/// in detections.
-pub fn read_labels(model_path: &Path) -> Vec<String> {
-    let Ok(data) = std::fs::read(model_path) else { return Vec::new() };
-    let Ok(mut c) = vlenym::Container::open_inspect(data) else { return Vec::new() };
-    let Ok(bytes) = c.read_entry_limited("manifest.json", Some(vlenym::MAX_MANIFEST_BYTES)) else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Vec::new() };
-    v.get("profile_data")
-        .and_then(|p| p.get("labels"))
-        .and_then(|l| l.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
-/// Read original image dimensions without decoding pixels.
-pub fn image_dims(path: &Path) -> Result<ImageDims, String> {
-    let data = std::fs::read(path).map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
-    let info = imaging::decode_info(&data, None)
+/// Read original image dimensions from already-loaded bytes without decoding pixels.
+/// `path` is only used to format error messages.
+pub fn image_dims(path: &Path, data: &[u8]) -> Result<ImageDims, String> {
+    let info = imaging::decode_info(data, None)
         .map_err(|e| format!("cannot inspect image `{}`: {}: {}", path.display(), e.code(), e.message()))?;
     Ok(ImageDims { width: info.width, height: info.height })
 }

@@ -295,6 +295,7 @@ pub struct ModelResponse {
     pub task_type: Task,
     pub profile_version: String,
     pub params: BTreeMap<String, ParamValue>,
+    pub labels: Vec<String>,
 }
 
 pub struct AcceptResponse {
@@ -2298,6 +2299,7 @@ fn make_model_response(slot: &ModelSlot) -> ModelResponse {
         task_type: slot.manifest.task,
         profile_version: slot.manifest.profile_version.clone(),
         params: slot.manifest.inference_params.clone(),
+        labels: slot.manifest.profile_data.labels.clone(),
     }
 }
 
