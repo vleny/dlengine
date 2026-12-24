@@ -111,12 +111,12 @@ fn path_key(p: &Path) -> String {
 /// Prepend CUDA/cuDNN runtime directories to `PATH` so ONNX Runtime can resolve
 /// `cudart64_*`, `cublas64_*` and `cudnn64_9` without manual system PATH changes.
 ///
-/// CUDA 12 keeps runtime DLLs in `<CUDA_PATH>\bin`; CUDA 13 moved them to
-/// `<CUDA_PATH>\bin\x64`. Both layouts are added when present. cuDNN 9 keeps its DLLs in
-/// `<CUDNN_HOME>\bin`.
+/// CUDA 12 keeps runtime DLLs in `<VLENY_CUDA_PATH>\bin`; CUDA 13 moved them to
+/// `<VLENY_CUDA_PATH>\bin\x64`. Both layouts are added when present. cuDNN 9 keeps its DLLs in
+/// `<VLENY_CUDNN_HOME>\bin`.
 pub fn prepare_cuda_environment() {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(root) = non_empty_env_path("CUDA_PATH") {
+    if let Some(root) = non_empty_env_path("VLENY_CUDA_PATH") {
         // CUDA 13 layout first, then the CUDA 12 layout.
         for rel in ["bin/x64", "bin"] {
             let dir = root.join(rel);
@@ -125,8 +125,8 @@ pub fn prepare_cuda_environment() {
             }
         }
     }
-    if let Some(root) = non_empty_env_path("CUDNN_HOME") {
-        // CUDNN_HOME normally points at the cuDNN root (bin/, include/, lib/), but accept a
+    if let Some(root) = non_empty_env_path("VLENY_CUDNN_HOME") {
+        // VLENY_CUDNN_HOME normally points at the cuDNN root (bin/, include/, lib/), but accept a
         // direct bin directory too.
         if root.join("cudnn64_9.dll").is_file() {
             dirs.push(root);
