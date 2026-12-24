@@ -50,6 +50,8 @@ pub enum Command {
     Predict(PredictArgs),
     /// Validate a local .vlenym model package offline (no ONNX Runtime, no network)
     Inspect(InspectArgs),
+    /// Check the local environment (env vars, ONNX Runtime, CUDA, endpoint, locks) before startup
+    Doctor(DoctorArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -61,6 +63,17 @@ pub struct InspectArgs {
     /// Output structured JSON instead of text.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DoctorArgs {
+    /// Output structured JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Also validate this local .vlenym model package (same checks as `dlengine inspect`).
+    #[arg(short, long, value_name = "PATH")]
+    pub model: Option<PathBuf>,
 }
 
 fn parse_device(s: &str) -> Result<DeviceRequest, String> {

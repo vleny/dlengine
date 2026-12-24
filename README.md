@@ -230,6 +230,21 @@ dlengine inspect -m /path/model.vlenym --json
 - 默认文本输出：成功时打印模型摘要（family/task/profile_version/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
 - 退出码：0 校验通过；1 校验失败（stderr 或 JSON 的 `error` 给出原因）；2 参数错误。
 
+**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；传入 `--model` 时复用 `inspect` 校验模型包。不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
+
+```bash
+dlengine doctor
+dlengine doctor --json --model /path/model.vlenym
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--json` | 关 | 输出 JSON：`ok` 与 `checks[]`（`name`、`status` = `ok`/`warn`/`fail`、`detail`，非 `ok` 时含 `advice`，部分检查含 `data`） |
+| `-m`、`--model PATH` | – | 可选；额外校验该 `.vlenym` 模型包 |
+
+- 默认文本输出：每项一行 `[status] name: detail`，非 `ok` 时附 `advice:`，末尾输出 `summary: N ok, N warn, N fail`。
+- 退出码：0 无失败项（允许有警告，例如无 CUDA 设备）；1 存在失败项（参数/环境变量非法、ORT 无法加载、端点路径非法、单例锁被占用、模型包校验失败等）；2 参数错误。
+
 ### 环境变量
 
 | 变量 | 默认 / 取值 | 说明 |
@@ -286,9 +301,9 @@ dlengine inspect -m /path/model.vlenym --json
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过 |
+| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过；`doctor` 无失败项 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（stderr `dlengine: ...`） |
-| 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
+| 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；`doctor` 发现失败项；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
 
 ### 错误码与 gRPC 状态
 

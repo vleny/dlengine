@@ -239,6 +239,7 @@ fn main() {
     match &cli.command {
         Some(Command::Predict(args)) => std::process::exit(cli::run_predict(args)),
         Some(Command::Inspect(args)) => std::process::exit(dlengine::inspect::run(args)),
+        Some(Command::Doctor(args)) => std::process::exit(dlengine::doctor::run(args)),
         None => {}
     }
     let endpoint_path = match cli.endpoint.clone() {

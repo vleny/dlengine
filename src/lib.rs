@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod decode;
+pub mod doctor;
 pub mod endpoint;
 pub mod engine;
 pub mod err;
