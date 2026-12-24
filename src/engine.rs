@@ -3382,18 +3382,22 @@ mod preprocess_parallel_tests {
 
     #[test]
     fn compact_rows_reuses_unpadded_buffer_and_strips_padding() {
-        // Stride equals width * channels: the owned buffer is reused (no copy) and trimmed.
-        let data = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        // Stride equals width * channels: the owned buffer is reused (no copy) as-is.
+        let data: Vec<u8> = (1..=12).collect();
         let ptr = data.as_ptr();
         let out = compact_rows_into_owned(data, 2, 2, ColorFormat::Rgb, 6);
+        assert_eq!(out, (1..=12).collect::<Vec<u8>>());
+        assert_eq!(out.as_ptr(), ptr);
+        // stride == 0 is treated as compact and also reuses the buffer.
+        let data = vec![1u8, 2, 3, 4, 5, 6];
+        let ptr = data.as_ptr();
+        let out = compact_rows_into_owned(data, 2, 1, ColorFormat::Rgb, 0);
         assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(out.as_ptr(), ptr);
-        // stride == 0 is treated as compact.
-        let out = compact_rows_into_owned(vec![1, 2, 3, 4, 5, 6, 99], 2, 1, ColorFormat::Rgb, 0);
-        assert_eq!(out, vec![1, 2, 3, 4, 5, 6]);
         // Padded rows are copied into a compact buffer.
-        let padded = vec![1, 2, 3, 9, 9, 4, 5, 6, 9, 9];
-        assert_eq!(compact_rows_into_owned(padded, 2, 2, ColorFormat::Rgb, 5), vec![1, 2, 3, 4, 5, 6]);
+        let padded = vec![1, 2, 3, 4, 5, 6, 9, 9, 7, 8, 9, 10, 11, 12, 9, 9];
+        let out = compact_rows_into_owned(padded, 2, 2, ColorFormat::Rgb, 8);
+        assert_eq!(out, (1..=12).collect::<Vec<u8>>());
     }
 }
 
