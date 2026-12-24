@@ -3,7 +3,7 @@ use crate::manifest::{Manifest, Shell};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 use zip::CompressionMethod;
 
 /// Upper bound for `model.onnx` after decompression (matches the README contract).
@@ -13,9 +13,9 @@ pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound for the declared uncompressed total of `extra/*` entries.
 pub const MAX_EXTRA_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-pub struct Container {
+pub struct Container<R: Read + Seek = Cursor<Vec<u8>>> {
     pub entries: BTreeMap<String, EntryMeta>,
-    archive: zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: zip::ZipArchive<R>,
 }
 
 pub struct EntryMeta {
@@ -65,14 +65,12 @@ struct RawEntry {
     size: u64,
 }
 
-type ZipCursor = zip::ZipArchive<Cursor<Vec<u8>>>;
-
 /// Shared entry-list validation for `open` (LoadModel) and `open_inspect` (InspectModel):
 /// duplicate names, UTF-8 names, §2 path rules, top-level whitelist and required entries.
 /// Directory entries are validated for naming and then ignored.
-fn read_entry_list(data: Vec<u8>) -> CResult<(ZipCursor, Vec<RawEntry>)> {
-    let archive = zip::ZipArchive::new(Cursor::new(data))
-        .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))?;
+fn read_entry_list<R: Read + Seek>(
+    archive: zip::ZipArchive<R>,
+) -> CResult<(zip::ZipArchive<R>, Vec<RawEntry>)> {
     if archive.has_duplicate_names() {
         return Err(CErr::package("package", "archive contains duplicate entry names"));
     }
@@ -132,11 +130,31 @@ fn method_id(method: CompressionMethod) -> Option<u16> {
     }
 }
 
-impl Container {
+impl Container<Cursor<Vec<u8>>> {
     /// LoadModel path: strict container validation (entry list, methods, encryption, symlink,
     /// declared sizes, `model.onnx` must be ZSTD).
     pub fn open(data: Vec<u8>) -> CResult<Self> {
-        let (archive, raw_entries) = read_entry_list(data)?;
+        Self::open_archive(open_zip(Cursor::new(data))?)
+    }
+
+    /// InspectModel path (§2.8 upper bound): entry list and §2 path rules only. Compression
+    /// methods, encryption, symlinks and declared sizes of `model.onnx` / `extra/*` are not
+    /// checked; `manifest.json` readability, CRC and JSON are checked by `inspect_package`.
+    pub fn open_inspect(data: Vec<u8>) -> CResult<Self> {
+        Self::open_inspect_archive(open_zip(Cursor::new(data))?)
+    }
+}
+
+fn open_zip<R: Read + Seek>(reader: R) -> CResult<zip::ZipArchive<R>> {
+    zip::ZipArchive::new(reader)
+        .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))
+}
+
+impl<R: Read + Seek> Container<R> {
+    /// LoadModel path over an already-opened archive: strict container validation (entry list,
+    /// methods, encryption, symlink, declared sizes, `model.onnx` must be ZSTD).
+    fn open_archive(archive: zip::ZipArchive<R>) -> CResult<Self> {
+        let (archive, raw_entries) = read_entry_list(archive)?;
         let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
         for r in raw_entries {
             if r.is_symlink {
@@ -169,11 +187,12 @@ impl Container {
         Ok(Self { entries, archive })
     }
 
-    /// InspectModel path (§2.8 upper bound): entry list and §2 path rules only. Compression
-    /// methods, encryption, symlinks and declared sizes of `model.onnx` / `extra/*` are not
-    /// checked; `manifest.json` readability, CRC and JSON are checked by `inspect_package`.
-    pub fn open_inspect(data: Vec<u8>) -> CResult<Self> {
-        let (archive, raw_entries) = read_entry_list(data)?;
+    /// InspectModel path over an already-opened archive (§2.8 upper bound): entry list and §2
+    /// path rules only. Compression methods, encryption, symlinks and declared sizes of
+    /// `model.onnx` / `extra/*` are not checked; `manifest.json` readability, CRC and JSON are
+    /// checked by `inspect_package`.
+    fn open_inspect_archive(archive: zip::ZipArchive<R>) -> CResult<Self> {
+        let (archive, raw_entries) = read_entry_list(archive)?;
         let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
         for r in raw_entries {
             entries.insert(
@@ -189,7 +208,9 @@ impl Container {
         }
         Ok(Self { entries, archive })
     }
+}
 
+impl<R: Read + Seek> Container<R> {
     /// Read one entry fully, refusing entries whose declared uncompressed size exceeds `max`.
     /// The zip reader itself stops decompression at the declared size, so `max` bounds memory
     /// even for a forged archive (a mismatch fails with an IO/CRC error).
@@ -214,7 +235,6 @@ impl Container {
         f.read_to_end(&mut buf)?;
         Ok(buf)
     }
-
 }
 
 /// Reject entries whose declared uncompressed size exceeds the per-kind limits.
@@ -267,7 +287,21 @@ pub struct LoadedPackage {
 /// LoadModel synchronous validation: container, manifest, profile resolution, profile data,
 /// model.sha256, ONNX graph structure and cross-validation.
 pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
-    let mut c = Container::open(data)?;
+    load_package_impl(open_zip(Cursor::new(data))?, None)
+}
+
+/// Run the same validation as [`load_package`] over borrowed archive bytes, trusting a
+/// caller-computed `model.onnx` SHA-256 (used by the packer, which hashed the source model and
+/// produced the archive itself), so the caller keeps ownership of its archive buffer.
+pub fn validate_package_with_sha(data: &[u8], onnx_sha256: &str) -> CResult<()> {
+    load_package_impl(open_zip(Cursor::new(data))?, Some(onnx_sha256)).map(|_| ())
+}
+
+fn load_package_impl<R: Read + Seek>(
+    archive: zip::ZipArchive<R>,
+    known_onnx_sha256: Option<&str>,
+) -> CResult<LoadedPackage> {
+    let mut c = Container::open_archive(archive)?;
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| CErr::package("package", format!("cannot read manifest.json: {e}")))?;
@@ -289,9 +323,14 @@ pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
         return Err(CErr::package("package", "model.onnx is too large"));
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(&model_onnx);
-    let digest = hex::encode(hasher.finalize());
+    let digest = match known_onnx_sha256 {
+        Some(sha) => sha.to_string(),
+        None => {
+            let mut hasher = Sha256::new();
+            hasher.update(&model_onnx);
+            hex::encode(hasher.finalize())
+        }
+    };
     if digest != manifest.model_sha256 {
         return Err(CErr::package(
             "model.sha256",
