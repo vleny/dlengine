@@ -1,4 +1,4 @@
-use crate::engine::{self, Engine};
+use crate::engine::{self, CancelToken, Engine, ModelBinding, SlotLease};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::proto::dl::engine::v1::inference_service_server::{InferenceService, InferenceServiceServer};
@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::Arc as StdArc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
@@ -49,6 +50,49 @@ fn shutdown_status() -> Status {
     Status::unavailable("server shutting down")
 }
 
+/// Parse the `grpc-timeout` header into an absolute deadline (None when absent/invalid).
+fn request_deadline<T>(req: &Request<T>) -> Option<Instant> {
+    let raw = req.metadata().get("grpc-timeout")?.to_str().ok()?;
+    if raw.len() < 2 {
+        return None;
+    }
+    let (digits, unit) = raw.split_at(raw.len() - 1);
+    let n: u64 = digits.parse().ok()?;
+    let dur = match unit {
+        "H" => Duration::from_secs(n.saturating_mul(3600)),
+        "M" => Duration::from_secs(n.saturating_mul(60)),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        _ => return None,
+    };
+    Instant::now().checked_add(dur)
+}
+
+/// Resolves once the engine has begun graceful shutdown.
+async fn shutdown_signal(engine: &Engine) {
+    loop {
+        let notified = engine.shutdown_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if engine.is_shutting_down() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Cancels the shared token when the owning handler future is dropped (client cancel, timeout or
+/// transport failure).
+struct CancelOnDrop(StdArc<CancelToken>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn next_message_or_shutdown<T: prost::Message + Default>(
     engine: &Engine,
     stream: &mut Streaming<T>,
@@ -66,20 +110,42 @@ async fn next_message_or_shutdown<T: prost::Message + Default>(
     }
 }
 
-/// Run one inference request on the blocking pool, converting panics into a terminal error.
-fn execute_guarded(
+/// Run one inference request against a bound registration snapshot on the blocking pool,
+/// converting panics into a terminal error.
+#[allow(clippy::too_many_arguments)]
+fn execute_guarded_bound(
     engine: &Arc<Engine>,
+    lease: &SlotLease,
     req: &pb::InferRequest,
     request_id: &str,
     same_machine: bool,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
     start: Instant,
 ) -> CResult<(pb::InferResult, engine::ShmLease)> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        engine::execute_prepared(engine, req, request_id, same_machine, true, start)
+        engine::execute_bound(
+            engine,
+            lease,
+            req,
+            request_id,
+            same_machine,
+            true,
+            cancel,
+            deadline,
+            start,
+        )
     })) {
         Ok(r) => r,
         Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
     }
+}
+
+struct DoneFrame {
+    out: Result<pb::InferResponse, Status>,
+    _lease: Option<SlotLease>,
+    _stream_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 fn request_response(rid: &str, res: CResult<(pb::InferResult, engine::ShmLease)>) -> pb::InferResponse {
@@ -298,7 +364,9 @@ impl InferenceService for DlService {
         let (model_id, source) = read_source_load(request.into_inner(), &self.engine).await?;
         let engine = self.engine.clone();
         let mid = model_id.clone();
+        let work = engine.begin_work();
         let resp = tokio::task::spawn_blocking(move || {
+            let _work = work;
             let src = match source {
                 StreamSource::Path(p) => engine::SourceInput::Path(p),
                 StreamSource::Bytes(b) => engine::SourceInput::Bytes(b),
@@ -324,9 +392,14 @@ impl InferenceService for DlService {
         &self,
         request: Request<Streaming<pb::InspectModelRequest>>,
     ) -> Result<Response<pb::InspectModelResponse>, Status> {
+        if self.engine.is_shutting_down() {
+            return Err(shutdown_status());
+        }
         let source = read_source_inspect(&self.engine, request.into_inner()).await?;
         let engine = self.engine.clone();
+        let work = engine.begin_work();
         let r = tokio::task::spawn_blocking(move || {
+            let _work = work;
             let bytes = match source {
                 StreamSource::Path(p) => engine::read_package_file(&p)?,
                 StreamSource::Bytes(b) => b,
@@ -347,12 +420,19 @@ impl InferenceService for DlService {
         &self,
         request: Request<pb::UnloadModelRequest>,
     ) -> Result<Response<pb::UnloadModelResponse>, Status> {
+        if self.engine.is_shutting_down() {
+            return Err(shutdown_status());
+        }
         let req = request.into_inner();
         let engine = self.engine.clone();
-        tokio::task::spawn_blocking(move || engine.unload_model(&req.model_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {e}")))?
-            .map_err(|e| e.to_status(""))?;
+        let work = engine.begin_work();
+        tokio::task::spawn_blocking(move || {
+            let _work = work;
+            engine.unload_model(&req.model_id)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join error: {e}")))?
+        .map_err(|e| e.to_status(""))?;
         Ok(Response::new(pb::UnloadModelResponse {}))
     }
 
@@ -363,20 +443,38 @@ impl InferenceService for DlService {
         if self.engine.is_shutting_down() {
             return Err(shutdown_status());
         }
+        let deadline = request_deadline(&request);
         let sm = same_machine(&request);
         let req = request.into_inner();
         let request_id = echo_request_id(&req);
         let start = Instant::now();
+        // Bind the registration snapshot at receipt so a later UnloadModel does not affect this
+        // request and the model stays in-flight until the terminal response is produced.
+        let lease = match engine::bind_model(&self.engine, &req.model_id) {
+            ModelBinding::Lease(l) => l,
+            ModelBinding::Rejected(e) => return Err(map_err(e, &request_id)),
+        };
+        let cancel = CancelToken::new();
+        let _cancel_guard = CancelOnDrop(cancel.clone());
         let engine = self.engine.clone();
         let rid = request_id.clone();
+        let work = engine.begin_work();
+        let task_cancel = cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
-            execute_guarded(&engine, &req, &rid, sm, start)
+            let _work = work;
+            execute_guarded_bound(&engine, &lease, &req, &rid, sm, Some(&task_cancel), deadline, start)
         })
-        .await
-        .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+        .await;
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => {
+                cancel.cancel();
+                return Err(Status::internal(format!("task join error: {e}")));
+            }
+        };
         match res {
-            Ok((result, lease)) => {
-                drop(lease);
+            Ok((result, shm_lease)) => {
+                drop(shm_lease);
                 Ok(Response::new(pb::InferResponse {
                     request_id,
                     result: Some(pb::infer_response::Result::Success(result)),
@@ -395,67 +493,101 @@ impl InferenceService for DlService {
         if self.engine.is_shutting_down() {
             return Err(shutdown_status());
         }
+        let deadline = request_deadline(&request);
         let sm = same_machine(&request);
         let mut inbound = request.into_inner();
         let engine = self.engine.clone();
+        let cancel = CancelToken::new();
         let (tx, rx) = mpsc::channel::<Result<pb::InferResponse, Status>>(16);
-        let inflight: Arc<tokio::sync::Mutex<BTreeSet<String>>> = Arc::new(tokio::sync::Mutex::new(BTreeSet::new()));
+        let inflight: Arc<tokio::sync::Mutex<BTreeSet<String>>> =
+            Arc::new(tokio::sync::Mutex::new(BTreeSet::new()));
         // Writer task: owns tx; receives completed responses (and terminal transport errors) from
         // worker tasks; removes request_id from inflight when written.
-        let (done_tx, mut done_rx) = mpsc::channel::<Result<pb::InferResponse, Status>>(128);
+        let (done_tx, mut done_rx) = mpsc::channel::<DoneFrame>(128);
         let writer_inflight = inflight.clone();
         let writer_tx = tx.clone();
+        let writer_engine = engine.clone();
+        let writer_cancel = cancel.clone();
         let writer = tokio::spawn(async move {
-            while let Some(item) = done_rx.recv().await {
-                let (out, terminal) = match item {
-                    Ok(resp) => {
-                        let mut set = writer_inflight.lock().await;
-                        set.remove(&resp.request_id);
-                        (Ok(resp), false)
-                    }
-                    Err(status) => {
-                        let mut set = writer_inflight.lock().await;
-                        set.clear();
-                        (Err(status), true)
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    msg = done_rx.recv() => msg,
+                    _ = async {
+                        loop {
+                            if writer_engine.shutdown_expired() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    } => {
+                        writer_cancel.cancel();
+                        writer_inflight.lock().await.clear();
+                        let _ = writer_tx.send(Err(shutdown_status())).await;
+                        break;
                     }
                 };
-                if writer_tx.send(out).await.is_err() || terminal {
-                    break;
+                let Some(frame) = next else { break };
+                match frame.out {
+                    Ok(resp) => {
+                        writer_inflight.lock().await.remove(&resp.request_id);
+                        if writer_tx.send(Ok(resp)).await.is_err() {
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                    Err(status) => {
+                        writer_inflight.lock().await.clear();
+                        let _ = writer_tx.send(Err(status)).await;
+                        break;
+                    }
                 }
             }
+            writer_cancel.cancel();
         });
         drop(tx);
-        // Reader task
+        // Reader task: stops accepting new frames on shutdown/cancel and lets already accepted
+        // frames run to completion; dropping `reader_done` lets the writer finish once all
+        // in-flight worker tasks have delivered their terminal responses.
         let reader_engine = engine.clone();
         let reader_inflight = inflight.clone();
         let reader_done = done_tx.clone();
+        let reader_cancel = cancel.clone();
         let reader = async move {
-            // Per-stream window: limit in-flight frames to bound memory.
-            let sem = Arc::new(tokio::sync::Semaphore::new(64));
+            let per_stream = Arc::new(tokio::sync::Semaphore::new(engine::MAX_STREAM_FRAMES));
             loop {
-                let permit = match sem.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
+                if reader_cancel.is_cancelled() {
+                    break;
+                }
+                // Per-stream window + global frame cap bound accepted in-flight frames; acquire
+                // before reading so a full window stops reading new frames (backpressure).
+                let stream_permit = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    p = per_stream.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
                 };
-                let msg = {
-                    let notified = reader_engine.shutdown_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if reader_engine.is_shutting_down() {
-                        Err(shutdown_status())
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = &mut notified => Err(shutdown_status()),
-                            r = inbound.message() => r,
-                        }
-                    }
+                let global_permit = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    _ = shutdown_signal(&reader_engine) => break,
+                    p = reader_engine.global_stream_frames.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let msg = tokio::select! {
+                    biased;
+                    _ = reader_cancel.cancelled() => break,
+                    _ = shutdown_signal(&reader_engine) => break,
+                    r = inbound.message() => r,
                 };
                 match msg {
                     Ok(Some(frame)) => {
-                        let rid_opt = frame.request_id.clone();
-                        let rid = rid_opt.clone().unwrap_or_default();
-                        // Pre-check request_id
+                        let rid = frame.request_id.clone().unwrap_or_default();
+                        // Pre-check request_id before §3.1 validation.
                         let pre_err = if rid.is_empty() {
                             Some(CErr::bad("InferStream frame requires non-empty request_id"))
                         } else if rid.len() > engine::MAX_REQUEST_ID_BYTES {
@@ -471,36 +603,75 @@ impl InferenceService for DlService {
                         };
                         if let Some(e) = pre_err {
                             let resp = stream_error_response(&e, &rid);
-                            drop(permit);
-                            if reader_done.send(Ok(resp)).await.is_err() {
+                            let frame = DoneFrame {
+                                out: Ok(resp),
+                                _lease: None,
+                                _stream_permit: Some(stream_permit),
+                                _global_permit: Some(global_permit),
+                            };
+                            if reader_done.send(frame).await.is_err() {
                                 break;
                             }
                             continue;
                         }
-                        let engine = engine.clone();
-                        let done = reader_done.clone();
-                        let rid_for_task = rid.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let start = Instant::now();
-                            let result = execute_guarded(&engine, &frame, &rid_for_task, sm, start);
-                            let resp = request_response(&rid_for_task, result);
-                            // drop permit before send
-                            drop(permit);
-                            let _ = done.blocking_send(Ok(resp));
-                        });
+                        match engine::bind_model(&engine, &frame.model_id) {
+                            ModelBinding::Rejected(e) => {
+                                let resp = stream_error_response(&e, &rid);
+                                let done_frame = DoneFrame {
+                                    out: Ok(resp),
+                                    _lease: None,
+                                    _stream_permit: Some(stream_permit),
+                                    _global_permit: Some(global_permit),
+                                };
+                                if reader_done.send(done_frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ModelBinding::Lease(lease) => {
+                                let engine = engine.clone();
+                                let done = reader_done.clone();
+                                let rid_for_task = rid.clone();
+                                let task_cancel = reader_cancel.clone();
+                                let start = Instant::now();
+                                tokio::task::spawn_blocking(move || {
+                                    let _work = engine.begin_work();
+                                    let result = execute_guarded_bound(
+                                        &engine,
+                                        &lease,
+                                        &frame,
+                                        &rid_for_task,
+                                        sm,
+                                        Some(&task_cancel),
+                                        deadline,
+                                        start,
+                                    );
+                                    let resp = request_response(&rid_for_task, result);
+                                    // Hold lease and permits until the terminal response is written.
+                                    let done_frame = DoneFrame {
+                                        out: Ok(resp),
+                                        _lease: Some(lease),
+                                        _stream_permit: Some(stream_permit),
+                                        _global_permit: Some(global_permit),
+                                    };
+                                    let _ = done.blocking_send(done_frame);
+                                });
+                            }
+                        }
                     }
-                    Ok(None) => {
-                        drop(permit);
-                        break;
-                    }
+                    Ok(None) => break,
                     Err(status) => {
-                        // Transport decode failure or shutdown: terminate the response stream
-                        // with the same error after clearing inflight bookkeeping.
-                        drop(permit);
-                        let mut set = reader_inflight.lock().await;
-                        set.clear();
-                        drop(set);
-                        let _ = reader_done.send(Err(status)).await;
+                        // Transport decode failure terminates the response stream with a non-OK
+                        // status and cancels accepted frames.
+                        reader_cancel.cancel();
+                        reader_inflight.lock().await.clear();
+                        let _ = reader_done
+                            .send(DoneFrame {
+                                out: Err(status),
+                                _lease: None,
+                                _stream_permit: Some(stream_permit),
+                                _global_permit: Some(global_permit),
+                            })
+                            .await;
                         break;
                     }
                 }
@@ -535,6 +706,9 @@ impl InferenceService for DlService {
                 return Err(CErr::bad("request_id exceeds 256 bytes").to_status(""));
             }
         }
+        // Capture the registration snapshot before accepting: an accepted Submit continues on this
+        // snapshot even if the model is unloaded while the payload snapshot or wait is in progress.
+        let binding = engine::bind_model(&self.engine, &infer_req.model_id);
         // Fast pre-check before paying for the payload snapshot.
         {
             let mut colls = engine::lock(&self.engine.collections);
@@ -578,9 +752,13 @@ impl InferenceService for DlService {
         let sha256 = infer_req.sha256.clone();
         let params = infer_req.params.clone();
         let snap_engine = self.engine.clone();
-        let snapshot = tokio::task::spawn_blocking(move || engine::snapshot_payloads(&snap_engine, &infer_req, sm))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+        let snap_work = snap_engine.begin_work();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let _work = snap_work;
+            engine::snapshot_payloads(&snap_engine, &infer_req, sm)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join error: {e}")))?;
         let actual = snapshot.total_bytes();
         if actual > budget.bytes {
             let extra = actual - budget.bytes;
@@ -648,7 +826,10 @@ impl InferenceService for DlService {
             let rid = explicit_rid.clone().unwrap_or_else(engine::new_request_id);
             c.accepted.push(rid.clone());
             c.accepted_set.insert(rid.clone());
-            c.first_accept.insert(rid.clone(), engine::AcceptResponse { collection_id: collection_id.clone(), request_id: rid.clone() });
+            c.first_accept.insert(
+                rid.clone(),
+                engine::AcceptResponse { collection_id: collection_id.clone(), request_id: rid.clone() },
+            );
             c.pending += 1;
             // An in-flight Collect fixes expected_count; reaching it seals the collection.
             if c.collecting {
@@ -662,15 +843,18 @@ impl InferenceService for DlService {
             drop(c);
             (slot, rid)
         };
-        // Background execution
+        // Background execution: holds the registration snapshot (and its in-flight reference)
+        // until the terminal result is stored in the collection.
         let engine = self.engine.clone();
         let rid = request_id.clone();
+        let work = engine.begin_work();
         tokio::task::spawn_blocking(move || {
+            let _work = work;
             let _budget = budget;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (rebuilt, rejections) =
                     engine::snapshot_to_request(&model_id, sha256, Some(rid.clone()), params, snapshot);
-                run_collected_request(&engine, &rebuilt, &rid, rejections, sm)
+                run_collected_request(&engine, binding, &rebuilt, &rid, rejections, sm)
             }));
             let resp = match res {
                 Ok(Ok(success)) => pb::InferResponse {
@@ -678,7 +862,10 @@ impl InferenceService for DlService {
                     result: Some(pb::infer_response::Result::Success(success)),
                 },
                 Ok(Err(e)) => stream_error_response(&e, &rid),
-                Err(_) => stream_error_response(&CErr::new(Code::EngineUnavailable, "inference panicked"), &rid),
+                Err(_) => stream_error_response(
+                    &CErr::new(Code::EngineUnavailable, "inference panicked"),
+                    &rid,
+                ),
             };
             finalize_collection_result(&engine, &coll_slot, rid, resp);
         });
@@ -741,12 +928,20 @@ impl InferenceService for DlService {
         let engine = self.engine.clone();
         let slot_clone = slot.clone();
         let expected = req.expected_count;
+        let work = engine.begin_work();
         tokio::task::spawn_blocking(move || {
+            let _work = work;
             // Wait until accepted count reaches expected and all accepted pending are resolved.
+            // During graceful shutdown the Collect is allowed to drain until the grace deadline.
+            let mut shutdown_aborted = false;
             let ok = {
                 let mut c = engine::lock(&slot_clone.inner);
                 loop {
-                    if tx.is_closed() || engine.is_shutting_down() {
+                    if tx.is_closed() {
+                        break false;
+                    }
+                    if engine.shutdown_expired() {
+                        shutdown_aborted = true;
                         break false;
                     }
                     if c.sealed.is_none() && c.accepted.len() as u32 >= expected {
@@ -762,7 +957,17 @@ impl InferenceService for DlService {
                             break false;
                         }
                     }
-                    let (g, _) = slot_clone.cv.wait_timeout(c, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+                    let wait = {
+                        let cap = Duration::from_millis(100);
+                        match engine.shutdown_deadline() {
+                            Some(d) => cap.min(d.saturating_duration_since(Instant::now())),
+                            None => cap,
+                        }
+                    };
+                    let (g, _) = slot_clone
+                        .cv
+                        .wait_timeout(c, wait)
+                        .unwrap_or_else(|e| e.into_inner());
                     c = g;
                 }
             };
@@ -773,7 +978,7 @@ impl InferenceService for DlService {
                     c.accepted.iter().take(expected as usize).cloned().collect()
                 };
                 for rid in order {
-                    if engine.is_shutting_down() {
+                    if engine.shutdown_expired() || tx.is_closed() {
                         consumed_ok = false;
                         break;
                     }
@@ -791,6 +996,9 @@ impl InferenceService for DlService {
             }
             let released;
             let aborted = !(ok && consumed_ok);
+            if aborted {
+                shutdown_aborted = shutdown_aborted || engine.shutdown_expired();
+            }
             {
                 let mut c = engine::lock(&slot_clone.inner);
                 c.collecting = false;
@@ -809,7 +1017,7 @@ impl InferenceService for DlService {
             if released > 0 {
                 engine.collection_bytes.fetch_sub(released, Ordering::SeqCst);
             }
-            if engine.is_shutting_down() {
+            if aborted && shutdown_aborted {
                 let _ = tx.blocking_send(Err(shutdown_status()));
             }
             slot_clone.cv.notify_all();
@@ -822,10 +1030,17 @@ impl InferenceService for DlService {
         &self,
         _request: Request<pb::GetSystemInfoRequest>,
     ) -> Result<Response<pb::GetSystemInfoResponse>, Status> {
+        if self.engine.is_shutting_down() {
+            return Err(shutdown_status());
+        }
         let engine = self.engine.clone();
-        let info = tokio::task::spawn_blocking(move || engine.system_info())
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+        let work = engine.begin_work();
+        let info = tokio::task::spawn_blocking(move || {
+            let _work = work;
+            engine.system_info()
+        })
+        .await
+        .map_err(|e| Status::internal(format!("task join error: {e}")))?;
         Ok(Response::new(info))
     }
 
@@ -839,7 +1054,9 @@ impl InferenceService for DlService {
         let sm = same_machine(&request);
         let req = request.into_inner();
         let engine = self.engine.clone();
+        let work = engine.begin_work();
         let session_id = tokio::task::spawn_blocking(move || {
+            let _work = work;
             let mut reg = engine::lock(&engine.shm);
             reg.expire();
             crate::shm::register_pool(&mut reg, &req.pool_name, req.slot_count, req.slot_size, sm)
@@ -851,21 +1068,37 @@ impl InferenceService for DlService {
     }
 }
 
-/// Execute a reconstructed Submit request (payload snapshot) and produce terminal result.
+/// Execute a reconstructed Submit request (payload snapshot) against the bound registration
+/// snapshot and produce its terminal result.
 fn run_collected_request(
     engine: &Arc<Engine>,
+    binding: ModelBinding,
     req: &pb::InferRequest,
     request_id: &str,
     rejections: BTreeMap<usize, CErr>,
     same_machine: bool,
 ) -> Result<pb::InferResult, CErr> {
     // Request-level validation first (so request-level errors take precedence over item rejections).
-    engine::validate_request_level(engine, req, request_id, true)?;
+    let lease = match binding {
+        ModelBinding::Rejected(e) => return Err(e),
+        ModelBinding::Lease(l) => l,
+    };
+    engine::validate_bound_request(lease.slot(), req, request_id, true)?;
     if let Some((_idx, e)) = rejections.iter().next() {
         return Err(e.clone());
     }
     let start = Instant::now();
-    let (result, lease) = engine::execute_prepared(engine, req, request_id, same_machine, true, start)?;
+    let (result, lease) = engine::execute_bound(
+        engine,
+        &lease,
+        req,
+        request_id,
+        same_machine,
+        true,
+        None,
+        None,
+        start,
+    )?;
     drop(lease);
     Ok(result)
 }

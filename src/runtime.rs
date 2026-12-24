@@ -743,14 +743,20 @@ impl Backend {
         batch: usize,
         target: &LoadTarget,
     ) -> Result<Self, (bool, String)> {
+        let mut backend = Self::load_unwarmed(path, target)?;
+        backend.warmup(height, width, batch).map_err(|msg| (true, msg))?;
+        Ok(backend)
+    }
+
+    /// Create the backend session and resolve tensor names without running the warmup pass.
+    /// Callers that need to observe the `MODEL_STATE_LOADING` -> `MODEL_STATE_WARMING` transition
+    /// call [`Backend::warmup`] themselves.
+    pub fn load_unwarmed(path: &Path, target: &LoadTarget) -> Result<Self, (bool, String)> {
         let env = environment().map_err(|msg| (true, msg))?;
         match target {
-            LoadTarget::Cpu => {
-                Self::load_cpu(&env, path, height, width, batch).map_err(|msg| (true, msg))
-            }
+            LoadTarget::Cpu => Self::load_cpu(&env, path).map_err(|msg| (true, msg)),
             LoadTarget::Cuda { ordinal, vram_limit } => {
-                Self::load_cuda(&env, path, height, width, batch, *ordinal, *vram_limit)
-                    .map_err(|msg| (true, msg))
+                Self::load_cuda(&env, path, *ordinal, *vram_limit).map_err(|msg| (true, msg))
             }
         }
     }
@@ -758,9 +764,6 @@ impl Backend {
     fn load_cuda(
         env: &Environment,
         path: &Path,
-        height: usize,
-        width: usize,
-        batch: usize,
         ordinal: usize,
         vram_limit: Option<u64>,
     ) -> Result<Self, String> {
@@ -769,34 +772,26 @@ impl Backend {
             return Err("CUDA execution provider was not assigned any graph nodes".to_string());
         }
         let device = cuda_backend_device(ordinal);
-        Self::finish(session, height, width, batch, device)
+        Self::from_session(session, device)
     }
 
-    fn load_cpu(
-        env: &Environment,
-        path: &Path,
-        height: usize,
-        width: usize,
-        batch: usize,
-    ) -> Result<Self, String> {
+    fn load_cpu(env: &Environment, path: &Path) -> Result<Self, String> {
         let session = build_cpu_session(env, path)?;
-        Self::finish(session, height, width, batch, cpu_backend_device())
+        Self::from_session(session, cpu_backend_device())
     }
 
-    fn finish(
-        session: Session,
-        height: usize,
-        width: usize,
-        batch: usize,
-        device: BackendDevice,
-    ) -> Result<Self, String> {
+    fn from_session(session: Session, device: BackendDevice) -> Result<Self, String> {
         let input_name = session
             .inputs()
             .first()
             .map(|i| i.name().to_string())
             .ok_or_else(|| "model has no input tensor".to_string())?;
         let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
-        let mut backend = Self { session, input_name, output_names, device };
+        Ok(Self { session, input_name, output_names, device })
+    }
+
+    /// Run one warmup forward pass at `[batch, 3, height, width]`.
+    pub fn warmup(&mut self, height: usize, width: usize, batch: usize) -> Result<(), String> {
         // Warmup tensor uses the same 3-channel input layout as preprocess_for_profile; guard
         // against manifests whose declared H/W would make the dummy tensor enormous.
         let n = batch
@@ -808,10 +803,8 @@ impl Backend {
             return Err("profile input tensor exceeds 512 MiB".to_string());
         }
         let dummy = vec![0f32; n];
-        backend
-            .run(&dummy, &[batch, 3, height, width])
-            .map_err(|e| e.message)?;
-        Ok(backend)
+        self.run(&dummy, &[batch, 3, height, width]).map_err(|e| e.message)?;
+        Ok(())
     }
 
     pub fn device_info(&self) -> &BackendDevice {

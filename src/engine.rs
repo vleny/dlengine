@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,12 @@ pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_GLOBAL_COLLECTION_PENDING_BYTES: usize = 512 * 1024 * 1024;
 /// Upper bound for the number of live result collections.
 pub const MAX_COLLECTIONS: usize = 4096;
+/// Maximum number of accepted-but-unfinished `InferStream` frames on one stream.
+pub const MAX_STREAM_FRAMES: usize = 64;
+/// Maximum number of accepted-but-unfinished `InferStream` frames across all streams.
+pub const MAX_GLOBAL_STREAM_FRAMES: usize = 1024;
+/// Default graceful shutdown drain budget in milliseconds (`VLENY_SHUTDOWN_GRACE_MS`).
+pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
 
 /// Lock a std mutex, recovering the guard if an earlier holder panicked so one panic cannot
 /// poison every later request.
@@ -113,6 +119,15 @@ pub struct SlotInner {
     pub load_error: Option<String>,
     /// Set when an on-demand replica expansion failed; prevents retrying on every request.
     pub replica_failed: bool,
+    /// Monotonic id of the current/last primary load attempt (bumped when an attempt starts).
+    /// Waiters capture it so requests arriving during a failed attempt report `ENGINE_UNAVAILABLE`
+    /// while later requests may trigger a new attempt.
+    pub generation: u64,
+    /// Set by `UnloadModel`; the slot was removed from the registry but may still serve
+    /// in-flight requests using the registration snapshot they leased.
+    pub unloaded: bool,
+    /// Set once deferred resource cleanup for an unloaded slot has run.
+    pub cleaned: bool,
 }
 
 pub struct ModelSlot {
@@ -124,9 +139,11 @@ pub struct ModelSlot {
     pub package_path: PathBuf,
     pub onnx_path: PathBuf,
     pub persist_dir: PathBuf,
-    pub original_path: Option<String>,
     pub inner: Mutex<SlotInner>,
     pub cv: Condvar,
+    /// Number of accepted requests that still hold a lease on this slot (including requests
+    /// waiting for automatic readiness and accepted `Submit` requests). Only mutated while the
+    /// engine registry lock is held for acquisition, or by lease drops.
     pub in_flight: AtomicUsize,
 }
 
@@ -249,7 +266,80 @@ pub struct Engine {
     pub shutdown: std::sync::atomic::AtomicBool,
     /// Wakes streaming readers waiting for new frames when shutdown starts.
     pub shutdown_notify: tokio::sync::Notify,
+    /// Bounds accepted-but-unfinished `InferStream` frames across all streams.
+    pub global_stream_frames: Arc<tokio::sync::Semaphore>,
+    /// Wall-clock deadline of the graceful shutdown drain (`None` until shutdown starts).
+    pub shutdown_deadline: Mutex<Option<Instant>>,
+    /// Number of accepted blocking tasks still running (for shutdown drain).
+    pub work_count: AtomicUsize,
+    /// Wakes `wait_work_idle` when a task finishes.
+    pub work_notify: tokio::sync::Notify,
 }
+
+/// Counts one accepted blocking task until dropped; brackets shutdown drain waits.
+pub struct WorkGuard {
+    engine: Arc<Engine>,
+}
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        self.engine.work_count.fetch_sub(1, Ordering::SeqCst);
+        self.engine.work_notify.notify_waiters();
+    }
+}
+
+/// Graceful shutdown drain budget (`VLENY_SHUTDOWN_GRACE_MS`, default 5000 ms).
+pub fn shutdown_grace() -> Duration {
+    let ms = std::env::var("VLENY_SHUTDOWN_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS);
+    Duration::from_millis(ms)
+}
+
+/// Cooperative cancellation token shared between an RPC handler and its blocking work.
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { cancelled: AtomicBool::new(false), notify: tokio::sync::Notify::new() })
+    }
+
+    pub fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the token is cancelled.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn check_cancelled(cancel: Option<&CancelToken>) -> CResult<()> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(CErr::new(Code::EngineUnavailable, "request cancelled"));
+    }
+    Ok(())
+}
+
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -421,8 +511,12 @@ impl Engine {
             collection_bytes: AtomicUsize::new(0),
             collection_pending_bytes: AtomicUsize::new(0),
             collection_pending: AtomicUsize::new(0),
-            shutdown: std::sync::atomic::AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             shutdown_notify: tokio::sync::Notify::new(),
+            global_stream_frames: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_STREAM_FRAMES)),
+            shutdown_deadline: Mutex::new(None),
+            work_count: AtomicUsize::new(0),
+            work_notify: tokio::sync::Notify::new(),
         });
         engine.restore_persisted();
         engine
@@ -452,7 +546,6 @@ impl Engine {
             let sha = meta["sha256"].as_str().unwrap_or("").to_string();
             let manifest_v = meta.get("manifest").cloned().unwrap_or(Value::Null);
             let key_sem = meta.get("key_semantics").cloned().unwrap_or(Value::Null);
-            let original_path = meta.get("original_path").and_then(|v| v.as_str()).map(|s| s.to_string());
             let pkg_path = d.join("package.vlenym");
             let onnx_path = d.join("model.onnx");
 
@@ -468,7 +561,6 @@ impl Engine {
                     package_path: pkg_path.clone(),
                     onnx_path: onnx_path.clone(),
                     persist_dir: d.clone(),
-                    original_path: original_path.clone(),
                     inner: Mutex::new(SlotInner {
                         state: ModelState::Error { reason, message: message.clone() },
                         replicas: Vec::new(),
@@ -476,8 +568,11 @@ impl Engine {
                         device: None,
                         last_used: Instant::now(),
                         replicas_loading: 0,
-                    load_error: None,
-                    replica_failed: false,
+                        load_error: None,
+                        replica_failed: false,
+                        generation: 0,
+                        unloaded: false,
+                        cleaned: false,
                     }),
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
@@ -543,7 +638,6 @@ impl Engine {
                 package_path: pkg_path,
                 onnx_path,
                 persist_dir: d,
-                original_path,
                 inner: Mutex::new(SlotInner {
                     state: ModelState::Idle,
                     replicas: Vec::new(),
@@ -553,6 +647,9 @@ impl Engine {
                     replicas_loading: 0,
                     load_error: None,
                     replica_failed: false,
+                    generation: 0,
+                    unloaded: false,
+                    cleaned: false,
                 }),
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
@@ -564,12 +661,16 @@ impl Engine {
     /// Persist a terminal load error only while `slot` is still the registered instance for its
     /// model_id, so an unloaded (or replaced) slot cannot clobber a newer registration's state.
     fn persist_error_state(engine: &Engine, slot: &ModelSlot, reason: pb::ModelFailureReason, message: &str) {
-        {
-            let models = lock(&engine.models);
-            match models.get(&slot.model_id) {
-                Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
-                _ => return,
-            }
+        // Hold the registry lock across the check and the write so a concurrent `UnloadModel`
+        // cannot remove the slot and its metadata while an error state is being written (which
+        // would resurrect the unloaded model on the next restart).
+        let models = lock(&engine.models);
+        match models.get(&slot.model_id) {
+            Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
+            _ => return,
+        }
+        if lock(&slot.inner).unloaded {
+            return;
         }
         let mut meta = serde_json::json!({
             "model_id": slot.model_id,
@@ -579,7 +680,6 @@ impl Engine {
             "profile_version": slot.manifest.profile_version,
             "manifest": manifest_to_value(&slot.manifest),
             "key_semantics": slot.key_semantics,
-            "original_path": slot.original_path,
             "state_error": {"reason": if reason == pb::ModelFailureReason::Backend { 2 } else { 1 }, "message": message},
         });
         if let Some(obj) = meta.as_object_mut() {
@@ -594,10 +694,69 @@ impl Engine {
         self.shutdown.load(Ordering::SeqCst)
     }
 
-    /// Begin graceful shutdown: flag streaming handlers to stop and wake any waiters.
+    /// Begin graceful shutdown: reject new RPCs, stop streaming readers from accepting new
+    /// frames, wake all waiters and record the bounded drain deadline.
     pub fn begin_shutdown(&self) {
+        let deadline = Instant::now() + shutdown_grace();
+        {
+            let mut sd = lock(&self.shutdown_deadline);
+            if sd.is_none() {
+                *sd = Some(deadline);
+            }
+        }
         self.shutdown.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();
+        let slots: Vec<Arc<ModelSlot>> = lock(&self.models).values().cloned().collect();
+        for slot in slots {
+            slot.cv.notify_all();
+        }
+        let colls: Vec<Arc<CollectionSlot>> = lock(&self.collections).values().cloned().collect();
+        for c in colls {
+            c.cv.notify_all();
+        }
+        self.work_notify.notify_waiters();
+    }
+
+    pub fn shutdown_deadline(&self) -> Option<Instant> {
+        *lock(&self.shutdown_deadline)
+    }
+
+    /// True when shutdown has started and its bounded drain deadline has passed.
+    pub fn shutdown_expired(&self) -> bool {
+        self.shutdown_deadline().is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Register one accepted blocking task; released when the guard drops.
+    pub fn begin_work(self: &Arc<Self>) -> WorkGuard {
+        self.work_count.fetch_add(1, Ordering::SeqCst);
+        WorkGuard { engine: self.clone() }
+    }
+
+    pub fn work_count(&self) -> usize {
+        self.work_count.load(Ordering::SeqCst)
+    }
+
+    /// Wait until all accepted blocking tasks finished or `timeout` elapses.
+    /// Returns true when idle.
+    pub async fn wait_work_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.work_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.work_count() == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let rem = deadline - now;
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(rem) => { return self.work_count() == 0; }
+            }
+        }
     }
 
     // ---------------- LoadModel / InspectModel / UnloadModel ----------------
@@ -606,51 +765,72 @@ impl Engine {
         vlenym::inspect_package(data)
     }
 
-    pub fn unload_model(&self, model_id: &str) -> CResult<()> {
+    pub fn unload_model(self: &Arc<Self>, model_id: &str) -> CResult<()> {
         if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
         }
         let _reg = lock(&self.registry_lock);
-        let removed = lock(&self.models).remove(model_id);
-        if let Some(slot) = removed {
-            // Release residency bookkeeping for the removed slot's replicas.
-            let (vram, ordinal) = {
+        let removed = {
+            // Removal and in-flight acquisition are serialized by `models` + `slot.inner`:
+            // `lease_model` holds `models` while incrementing `in_flight`; here the slot is
+            // removed and marked `unloaded` under `slot.inner` before `models` is released.
+            // A request either holds a lease (in-flight, keeps executing on the snapshot) or
+            // observes MODEL_NOT_LOADED.
+            let mut models = lock(&self.models);
+            let removed = models.remove(model_id);
+            if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
-                let vram = inner.vram_bytes.saturating_mul(inner.replicas.len() as u64);
-                let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
-                inner.replicas.clear();
-                inner.vram_bytes = 0;
-                inner.device = None;
-                (vram, ordinal)
-            };
-            if let Some(ord) = ordinal {
+                inner.unloaded = true;
+                slot.cv.notify_all();
+            }
+            removed
+        };
+        if let Some(slot) = removed {
+            // Remove the persisted registration metadata synchronously: `restore_persisted`
+            // skips directories without meta.json, so a crash before deferred deletion cannot
+            // resurrect an explicitly unloaded model. In-flight requests keep reading the
+            // private copy from `persist_dir`; the directory itself is deleted once idle.
+            let _ = std::fs::remove_file(slot.persist_dir.join("meta.json"));
+            slot.cv.notify_all();
+            self.cleanup_unloaded_if_idle(&slot);
+        }
+        Ok(())
+    }
+
+    /// Release the resources of an unloaded slot once no in-flight request references it.
+    /// Safe to call repeatedly and concurrently; cleanup runs exactly once. Skipped while a
+    /// primary load is in progress (state Loading/Warming); that loader calls back here when done.
+    fn cleanup_unloaded_if_idle(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
+        let (vram, ordinal, replicas) = {
+            let mut inner = lock(&slot.inner);
+            if !inner.unloaded
+                || inner.cleaned
+                || slot.in_flight.load(Ordering::SeqCst) != 0
+                || matches!(inner.state, ModelState::Loading | ModelState::Warming)
+            {
+                return;
+            }
+            inner.cleaned = true;
+            let vram = inner.vram_bytes.saturating_mul(inner.replicas.len() as u64);
+            let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
+            inner.vram_bytes = 0;
+            inner.device = None;
+            let replicas = std::mem::take(&mut inner.replicas);
+            (vram, ordinal, replicas)
+        };
+        // Dropping the last replica references destroys the backend sessions; release VRAM
+        // accounting and synchronize the device only after that.
+        drop(replicas);
+        if let Some(ord) = ordinal {
+            if vram > 0 {
                 let mut committed = lock(&self.device_committed);
                 let e = committed.entry(ord).or_insert(0);
                 *e = e.saturating_sub(vram);
-                drop(committed);
-                crate::runtime::cuda_synchronize(ord);
             }
-            slot.cv.notify_all();
-            // Tombstone first: rename the persist dir to a `.trash-*` name (skipped by
-            // restore_persisted) so a failed delete can never resurrect the model on restart.
-            let trash = slot.persist_dir.parent().map(|parent| {
-                parent.join(format!(
-                    ".trash-{}-{}-{}",
-                    slot.persist_dir.file_name().and_then(|n| n.to_str()).unwrap_or("model"),
-                    std::process::id(),
-                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-                ))
-            });
-            match trash {
-                Some(t) if std::fs::rename(&slot.persist_dir, &t).is_ok() => {
-                    let _ = std::fs::remove_dir_all(&t);
-                }
-                _ => {
-                    let _ = std::fs::remove_dir_all(&slot.persist_dir);
-                }
-            }
+            crate::runtime::cuda_synchronize(ord);
         }
-        Ok(())
+        let _ = std::fs::remove_dir_all(&slot.persist_dir);
+        slot.cv.notify_all();
     }
 
     pub fn register_model(self: &Arc<Self>, model_id: &str, source: SourceInput) -> CResult<ModelResponse> {
@@ -666,19 +846,20 @@ impl Engine {
                 }
             }
         }
-        let (bytes, original_path) = match source {
+        let bytes = match source {
             SourceInput::Path(p) => {
                 if p.is_empty() {
                     return Err(CErr::bad("path must be non-empty"));
                 }
-                let b = read_package_file(&p)?;
-                (b, Some(p))
+                // The package is copied into a private, engine-owned store; nothing references
+                // the caller's path afterwards, so it is not recorded in the persisted metadata.
+                read_package_file(&p)?
             }
             SourceInput::Bytes(b) => {
                 if b.len() as u64 > MAX_PACKAGE_BYTES {
                     return Err(CErr::package("package", "package exceeds 4 GiB limit"));
                 }
-                (b, None)
+                b
             }
         };
         let loaded = vlenym::load_package(bytes)?;
@@ -733,7 +914,6 @@ impl Engine {
                 "profile_version": loaded.manifest.profile_version,
                 "manifest": manifest_to_value(&loaded.manifest),
                 "key_semantics": key_sem,
-                "original_path": original_path,
             });
             // meta.json is written last: a dir without meta.json is an incomplete persist.
             write_atomic(&tmp_meta, meta.to_string().as_bytes())
@@ -742,15 +922,23 @@ impl Engine {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
-        // A pre-existing final dir can only be an orphan from a crashed earlier run (registrations
-        // are serialized by registry_lock and the registry check above found no live slot).
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
+        // A pre-existing final dir can be an orphan from a crashed earlier run, or the still-
+        // referenced copy of an unloaded slot with in-flight requests. Never delete it here;
+        // publish under a fresh sibling directory name instead.
+        let mut final_dir = dir.clone();
+        if final_dir.exists() {
+            final_dir = models_root.join(format!(
+                "{}-{}-{}",
+                dir_name,
+                std::process::id(),
+                REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         }
-        if let Err(e) = std::fs::rename(&tmp_dir, &dir) {
+        if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
+        let dir = final_dir;
         let pkg_path = dir.join("package.vlenym");
         let onnx_path = dir.join("model.onnx");
 
@@ -763,7 +951,6 @@ impl Engine {
             package_path: pkg_path,
             onnx_path,
             persist_dir: dir,
-            original_path,
             inner: Mutex::new(SlotInner {
                 state: ModelState::Idle,
                 replicas: Vec::new(),
@@ -771,8 +958,11 @@ impl Engine {
                 device: None,
                 last_used: Instant::now(),
                 replicas_loading: 0,
-                    load_error: None,
-                    replica_failed: false,
+                load_error: None,
+                replica_failed: false,
+                generation: 0,
+                unloaded: false,
+                cleaned: false,
             }),
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
@@ -793,10 +983,14 @@ impl Engine {
         }
         drop(_reg);
         // Kick off background automatic loading/warming; LoadModel returns before warmup completes.
-        let engine = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = engine.ensure_ready(&slot);
-        });
+        if !self.is_shutting_down() {
+            let engine = self.clone();
+            let work = self.begin_work();
+            tokio::task::spawn_blocking(move || {
+                let _work = work;
+                let _ = engine.ensure_ready(&slot);
+            });
+        }
         Ok(resp)
     }
 }
@@ -818,7 +1012,6 @@ pub struct ReplicaGuard {
     slot: Arc<ModelSlot>,
     replica: Arc<Replica>,
 }
-
 impl ReplicaGuard {
     pub fn backend(&self) -> &Mutex<Backend> {
         &self.replica.backend
@@ -832,11 +1025,159 @@ impl Drop for ReplicaGuard {
     }
 }
 
+/// A request's registration snapshot: keeps `slot.in_flight` incremented for the request's whole
+/// lifetime, including waiting for automatic readiness and until its terminal result is produced.
+/// Dropping it may run deferred cleanup for an unloaded slot.
+pub struct SlotLease {
+    engine: Arc<Engine>,
+    slot: Arc<ModelSlot>,
+}
+
+impl SlotLease {
+    pub fn slot(&self) -> &Arc<ModelSlot> {
+        &self.slot
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let prev = self.slot.in_flight.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0);
+        self.slot.cv.notify_all();
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+    }
+}
+
+/// Check cancellation, request deadline and shutdown drain deadline before/during waiting.
+fn check_wait_abort(
+    engine: &Engine,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CResult<()> {
+    check_cancelled(cancel)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(CErr::new(Code::EngineUnavailable, "request deadline exceeded while waiting"));
+    }
+    if engine.shutdown_expired() {
+        return Err(CErr::new(Code::EngineUnavailable, "server shutdown drain deadline exceeded"));
+    }
+    Ok(())
+}
+
+/// Condvar wait budget: bounded by the fixed cap, the request deadline and the shutdown drain
+/// deadline.
+fn wait_budget(engine: &Engine, deadline: Option<Instant>, cap: Duration) -> Duration {
+    let now = Instant::now();
+    let mut d = cap;
+    if let Some(sd) = engine.shutdown_deadline() {
+        let rem = sd.saturating_duration_since(now);
+        d = d.min(rem);
+    }
+    if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(now);
+        d = d.min(rem);
+    }
+    d
+}
+
+/// Model registration snapshot captured when a request is received/accepted.
+pub enum ModelBinding {
+    Lease(SlotLease),
+    Rejected(CErr),
+}
+
+impl ModelBinding {
+    pub fn error(&self) -> Option<&CErr> {
+        match self {
+            ModelBinding::Lease(_) => None,
+            ModelBinding::Rejected(e) => Some(e),
+        }
+    }
+    pub fn lease(&self) -> Option<&SlotLease> {
+        match self {
+            ModelBinding::Lease(l) => Some(l),
+            ModelBinding::Rejected(_) => None,
+        }
+    }
+    pub fn lease_mut(&mut self) -> Option<&mut SlotLease> {
+        match self {
+            ModelBinding::Lease(l) => Some(l),
+            ModelBinding::Rejected(_) => None,
+        }
+    }
+}
+
+/// Capture the registration snapshot for `model_id` at receipt/acceptance (validates the
+/// `model_id` shape first, then registry state per §3.1 validation order).
+pub fn bind_model(engine: &Arc<Engine>, model_id: &str) -> ModelBinding {
+    if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
+        return ModelBinding::Rejected(CErr::bad_path(
+            "model_id",
+            "model_id must be non-empty and at most 256 bytes",
+        ));
+    }
+    match engine.lease_model(model_id) {
+        Ok(lease) => ModelBinding::Lease(lease),
+        Err(e) => ModelBinding::Rejected(e),
+    }
+}
+
 impl Engine {
-    /// Ensure a model slot is loaded and warmed (primary replica only).
+    /// Lease the registered slot for `model_id`: the registration snapshot a request executes
+    /// against. Returns `MODEL_FAILED` for a terminal error state and `MODEL_NOT_LOADED` when the
+    /// model is not registered. The lease must be released at terminal response.
+    pub fn lease_model(self: &Arc<Self>, model_id: &str) -> CResult<SlotLease> {
+        let models = lock(&self.models);
+        let Some(slot) = models.get(model_id).cloned() else {
+            return Err(CErr::new(Code::ModelNotLoaded, format!("model `{model_id}` is not loaded")));
+        };
+        {
+            let inner = lock(&slot.inner);
+            if let ModelState::Error { message, .. } = &inner.state {
+                return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` failed: {message}")));
+            }
+            slot.in_flight.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(models);
+        Ok(SlotLease { engine: self.clone(), slot })
+    }
+
+    /// LRU rule (§6): a model with any in-flight request (including requests waiting for
+    /// automatic readiness and accepted `Submit` requests) must never be evicted.
+    fn slot_evictable(slot: &ModelSlot, inner: &SlotInner) -> bool {
+        !inner.unloaded && slot.in_flight.load(Ordering::SeqCst) == 0
+    }
+
+    /// Ensure a model slot is loaded and warmed (primary replica only). The attempt that fails
+    /// transiently leaves the slot `IDLE`: waiters that issued during that attempt observe
+    /// `ENGINE_UNAVAILABLE`, while later requests may start a new attempt.
     pub fn ensure_ready(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<()> {
+        self.ensure_ready_with(slot, None, None)
+    }
+
+    /// Cancellable/bounded variant of [`Engine::ensure_ready`].
+    pub fn ensure_ready_with(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> CResult<()> {
+        let result = self.ensure_ready_inner(slot, cancel, deadline);
+        self.cleanup_unloaded_if_idle(slot);
+        result
+    }
+
+    /// Bounded wait for `slot` to become `READY`; checks cancellation, shutdown and `deadline`.
+    fn ensure_ready_inner(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> CResult<()> {
+        let mut observed_generation: Option<u64> = None;
         loop {
-            {
+            check_wait_abort(self, cancel, deadline)?;
+            let attempt: Option<u64> = {
                 let mut inner = lock(&slot.inner);
                 match &inner.state {
                     ModelState::Ready => {
@@ -844,59 +1185,74 @@ impl Engine {
                             inner.last_used = Instant::now();
                             return Ok(());
                         }
+                        // READY with no resident replica is a transient window while eviction or
+                        // cleanup settles; wait and re-check.
+                        let wait = wait_budget(self, deadline, Duration::from_millis(20));
+                        if wait.is_zero() {
+                            continue;
+                        }
+                        let _ = slot.cv.wait_timeout(inner, wait);
+                        continue;
                     }
                     ModelState::Error { message, .. } => {
                         return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
                     }
                     ModelState::Loading | ModelState::Warming => {
-                        let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
-                        drop(g);
+                        let g = inner.generation;
+                        observed_generation = Some(observed_generation.map_or(g, |o| o.max(g)));
+                        let wait = wait_budget(self, deadline, Duration::from_millis(50));
+                        if wait.is_zero() {
+                            continue;
+                        }
+                        let _ = slot.cv.wait_timeout(inner, wait);
                         continue;
                     }
                     ModelState::Idle => {
-                        if let Some(msg) = &inner.load_error {
-                            return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
+                        // A transient failure of an attempt this waiter observed: report it
+                        // without retrying. Requests arriving after the failure (having never
+                        // seen the attempt in progress) start a new attempt.
+                        let g = inner.generation;
+                        if observed_generation == Some(g) && inner.load_error.is_some() {
+                            let msg = inner.load_error.clone().unwrap_or_default();
+                            return Err(CErr::new(Code::EngineUnavailable, msg));
                         }
                         inner.state = ModelState::Loading;
-                        drop(inner);
-                        self.load_primary(slot);
-                        continue;
+                        inner.generation = inner.generation.wrapping_add(1);
+                        inner.load_error = None;
+                        inner.replica_failed = false;
+                        observed_generation = Some(inner.generation);
+                        Some(inner.generation)
                     }
                 }
+            };
+            if let Some(gen) = attempt {
+                observed_generation = Some(gen);
+                self.load_primary(slot, cancel, deadline);
             }
+            // Loop back to observe the new state (Ready / Idle with load_error / Error).
         }
     }
 
     /// Acquire an idle replica for one request, loading the model and expanding the replica
-    /// pool on demand when every existing replica is busy.
+    /// pool on demand when every existing replica is busy. Waits are bounded by `deadline`,
+    /// cancellation and the shutdown drain deadline.
     pub fn acquire_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<ReplicaGuard> {
+        self.acquire_replica_with(slot, None, None)
+    }
+
+    /// Cancellable/bounded variant of [`Engine::acquire_replica`].
+    pub fn acquire_replica_with(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> CResult<ReplicaGuard> {
         loop {
-            // Make sure the model is resident.
-            {
-                let mut inner = lock(&slot.inner);
-                match &inner.state {
-                    ModelState::Ready => {
-                        inner.last_used = Instant::now();
-                    }
-                    ModelState::Error { message, .. } => {
-                        return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
-                    }
-                    ModelState::Loading | ModelState::Warming => {
-                        let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
-                        drop(g);
-                        continue;
-                    }
-                    ModelState::Idle => {
-                        if let Some(msg) = &inner.load_error {
-                            return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
-                        }
-                        inner.state = ModelState::Loading;
-                        drop(inner);
-                        self.load_primary(slot);
-                        continue;
-                    }
-                }
-            }
+            check_wait_abort(self, cancel, deadline)?;
+            // Ensure the model is resident (handles Idle/Loading/Warming/Error).
+            self.ensure_ready_inner(slot, cancel, deadline)?;
+            // Cancellation may have arrived during the load; do not hand out a replica.
+            check_wait_abort(self, cancel, deadline)?;
             // Try to claim an idle replica.
             {
                 let inner = lock(&slot.inner);
@@ -908,7 +1264,7 @@ impl Engine {
             }
             // Every replica is busy: expand on demand if allowed.
             if self.can_add_replica(slot) {
-                match self.add_replica(slot) {
+                match self.add_replica(slot, cancel, deadline) {
                     Ok(Some(replica)) => {
                         replica.busy.store(true, Ordering::SeqCst);
                         return Ok(ReplicaGuard { slot: slot.clone(), replica });
@@ -917,19 +1273,16 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
             }
-            // Wait for a replica to become free (or for the slot state to change). A previous
-            // transient load failure left the slot Idle with an error; report it rather than
-            // retrying forever.
+            // Wait for a replica to become free (or for the slot state to change).
             let inner = lock(&slot.inner);
-            if let Some(msg) = &inner.load_error {
-                return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
-            }
             if !inner.state.is_ready() {
-                drop(inner);
                 continue;
             }
-            let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
-            drop(g);
+            let wait = wait_budget(self, deadline, Duration::from_millis(20));
+            if wait.is_zero() {
+                continue;
+            }
+            let _ = slot.cv.wait_timeout(inner, wait);
         }
     }
 
@@ -955,11 +1308,16 @@ impl Engine {
 
     /// Add one replica to `slot` (synchronously, under `residency_lock`). Returns `None` when
     /// the slot was unloaded, evicted, or the budget no longer allows another replica.
-    fn add_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<Option<Arc<Replica>>> {
-        let _residency = lock(&self.residency_lock);
+    fn add_replica(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> CResult<Option<Arc<Replica>>> {
+        let _residency = self.acquire_residency(cancel, deadline)?;
         let (ordinal, device, need_vram) = {
             let mut inner = lock(&slot.inner);
-            if !inner.state.is_ready() {
+            if !inner.state.is_ready() || inner.unloaded {
                 return Ok(None);
             }
             if inner.replicas.len() >= self.policy.max_replicas || inner.replicas_loading > 0 {
@@ -992,8 +1350,8 @@ impl Engine {
         inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
         match result {
             Ok(backend) => {
-                if !inner.state.is_ready() || inner.device.as_ref().and_then(|d| d.ordinal) != device.ordinal {
-                    // Slot was evicted or changed device while we loaded; drop the backend.
+                if !inner.state.is_ready() || inner.unloaded || inner.device.as_ref().and_then(|d| d.ordinal) != device.ordinal {
+                    // Slot was evicted or unloaded while we loaded; drop the backend.
                     slot.cv.notify_all();
                     return Ok(None);
                 }
@@ -1019,29 +1377,101 @@ impl Engine {
         }
     }
 
-    fn load_primary(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
-        let _residency = lock(&self.residency_lock);
+    /// Acquire the residency lock without blocking forever: polls with a short sleep so
+    /// cancellation, request deadline and the shutdown drain deadline stay responsive while
+    /// another model load is in progress.
+    fn acquire_residency(
+        &self,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) -> CResult<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            check_wait_abort(self, cancel, deadline)?;
+            match self.residency_lock.try_lock() {
+                Ok(g) => return Ok(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Transition to `Loading`, then to `Warming` once the backend sessions exist, then to
+    /// `Ready` after warmup. A transient failure returns the slot to `Idle` with `load_error`
+    /// tagged with the attempt generation so waiters of that attempt report `ENGINE_UNAVAILABLE`
+    /// while later requests start a new attempt.
+    fn load_primary(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+    ) {
+        let _residency = match self.acquire_residency(cancel, deadline) {
+            Ok(g) => g,
+            Err(_) => {
+                // Aborted before any load work started: return the slot to Idle so waiters in
+                // this generation can retry or observe cancellation instead of hanging.
+                let mut inner = lock(&slot.inner);
+                if matches!(inner.state, ModelState::Loading | ModelState::Warming) {
+                    inner.state = ModelState::Idle;
+                    inner.vram_bytes = 0;
+                    inner.replicas.clear();
+                    inner.device = None;
+                    inner.load_error = None;
+                }
+                slot.cv.notify_all();
+                drop(inner);
+                self.cleanup_unloaded_if_idle(slot);
+                return;
+            }
+        };
         // Another thread may have finished loading while we waited for the residency lock.
         {
-            let inner = lock(&slot.inner);
+            let mut inner = lock(&slot.inner);
             if matches!(inner.state, ModelState::Ready | ModelState::Error { .. }) {
                 return;
             }
+            if inner.unloaded && slot.in_flight.load(Ordering::SeqCst) == 0 {
+                inner.state = ModelState::Idle;
+                inner.replicas.clear();
+                inner.vram_bytes = 0;
+                inner.device = None;
+                drop(inner);
+                self.cleanup_unloaded_if_idle(slot);
+                return;
+            }
         }
+        let generation = {
+            let inner = lock(&slot.inner);
+            inner.generation
+        };
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_load(slot))) {
             Ok(r) => r,
             Err(_) => Err(LoadFail::Transient("backend load panicked".to_string())),
         };
         let mut inner = lock(&slot.inner);
+        let unloaded = inner.unloaded;
         match result {
-            Ok(backend) => {
-                let device = backend.device_info().clone();
-                let vram = backend_vram_estimate(slot, &device);
+            Ok((backends, device, vram)) => {
+                if unloaded && slot.in_flight.load(Ordering::SeqCst) == 0 {
+                    // Unloaded while loading with no waiter left: drop the backends without
+                    // making the slot resident.
+                    inner.state = ModelState::Idle;
+                    inner.replicas.clear();
+                    inner.vram_bytes = 0;
+                    inner.device = None;
+                    drop(inner);
+                    drop(backends);
+                    slot.cv.notify_all();
+                    self.cleanup_unloaded_if_idle(slot);
+                    return;
+                }
                 if let Some(ordinal) = device.ordinal {
                     let mut committed = lock(&self.device_committed);
-                    *committed.entry(ordinal).or_insert(0) += vram;
+                    *committed.entry(ordinal).or_insert(0) += vram.saturating_mul(backends.len() as u64);
                 }
-                inner.replicas = vec![Replica::new(backend)];
+                inner.replicas = backends.into_iter().map(Replica::new).collect();
                 inner.vram_bytes = vram;
                 inner.device = Some(device.clone());
                 inner.state = ModelState::Ready;
@@ -1065,20 +1495,45 @@ impl Engine {
                 drop(inner);
                 Self::persist_error_state(self, slot, reason, &msg);
                 slot.cv.notify_all();
+                self.cleanup_unloaded_if_idle(slot);
+                return;
+            }
+            Err(LoadFail::CudaInit(msg)) => {
+                inner.state = ModelState::Error { reason: pb::ModelFailureReason::Backend, message: msg.clone() };
+                inner.vram_bytes = 0;
+                inner.replicas.clear();
+                inner.device = None;
+                inner.load_error = None;
+                drop(inner);
+                Self::persist_error_state(self, slot, pb::ModelFailureReason::Backend, &msg);
+                slot.cv.notify_all();
+                self.cleanup_unloaded_if_idle(slot);
+                return;
             }
             Err(LoadFail::Transient(msg)) => {
                 inner.state = ModelState::Idle;
                 inner.replicas.clear();
+                inner.vram_bytes = 0;
                 inner.device = None;
                 inner.load_error = Some(msg.clone());
+                inner.replica_failed = false;
+                inner.generation = generation;
                 slot.cv.notify_all();
+                drop(inner);
                 eprintln!("dlengine: model `{}` failed to load: {msg}", slot.model_id);
+                self.cleanup_unloaded_if_idle(slot);
+                return;
             }
         }
+        drop(inner);
+        self.cleanup_unloaded_if_idle(slot);
     }
 
-    fn do_load(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Backend, LoadFail> {
-        // Re-verify stored private copy identity.
+    fn do_load(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+    ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
+        // Re-verify stored private copy identity (load review, §2.1).
         let onnx_bytes = std::fs::read(&slot.onnx_path).map_err(|e| {
             LoadFail::Terminal(pb::ModelFailureReason::Package, format!("cannot read stored model.onnx: {e}"))
         })?;
@@ -1098,7 +1553,7 @@ impl Engine {
         let candidates = self.device_request.cuda_candidates();
         if candidates.is_empty() {
             self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
-            return self.load_backend(slot, &LoadTarget::Cpu).map_err(|m| LoadFail::Terminal(pb::ModelFailureReason::Backend, m));
+            return self.build_primary(slot, &LoadTarget::Cpu);
         }
 
         // Pick the allowed CUDA device with the most remaining budget that can hold one replica.
@@ -1146,17 +1601,21 @@ impl Engine {
             let Some((ordinal, remaining)) = chosen else { break };
             self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
             let target = LoadTarget::Cuda { ordinal, vram_limit: Some(remaining.max(estimate)) };
-            match self.load_backend(slot, &target) {
-                Ok(backend) => return Ok(backend),
-                Err(cuda_err) => {
+            match self.build_primary(slot, &target) {
+                Ok(backends) => return Ok(backends),
+                Err(LoadFail::CudaInit(msg)) => {
                     remaining_candidates.retain(|o| *o != ordinal);
+                    last_cuda_error = Some((ordinal, msg));
                     if remaining_candidates.is_empty() {
-                        last_cuda_error = Some((ordinal, cuda_err));
                         break;
                     }
-                    eprintln!("dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); trying another device");
-                    last_cuda_error = Some((ordinal, cuda_err));
+                    eprintln!(
+                        "dlengine: CUDA device cuda:{ordinal} failed ({}); trying another device",
+                        last_cuda_error.as_ref().map(|x| x.1.as_str()).unwrap_or("")
+                    );
+                    continue;
                 }
+                Err(other) => return Err(other),
             }
         }
 
@@ -1174,51 +1633,102 @@ impl Engine {
             );
         }
         self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
-        self.load_backend(slot, &LoadTarget::Cpu).map_err(|m| LoadFail::Terminal(pb::ModelFailureReason::Backend, m))
+        self.build_primary(slot, &LoadTarget::Cpu)
     }
 
-    /// Load a backend session on `target`; returns a human-readable error message.
-    fn load_backend(self: &Arc<Self>, slot: &Arc<ModelSlot>, target: &LoadTarget) -> Result<Backend, String> {
+    /// Create the primary backend session for `target`, transition the slot to `Warming`, and
+    /// run the warmup forward pass before reporting success (caller then publishes `Ready`).
+    /// Session-creation failures on CUDA are tagged so `do_load` can try other devices / CPU.
+    fn build_primary(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        target: &LoadTarget,
+    ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
+        let is_cuda = matches!(target, LoadTarget::Cuda { .. });
+        let backend = match Backend::load_unwarmed(&slot.onnx_path, target) {
+            Ok(b) => b,
+            Err((_, msg)) => {
+                return Err(if is_cuda {
+                    LoadFail::CudaInit(msg)
+                } else {
+                    LoadFail::Terminal(pb::ModelFailureReason::Backend, msg)
+                });
+            }
+        };
+        {
+            let mut inner = lock(&slot.inner);
+            // A leased in-flight request keeps an unloaded snapshot usable through its deferred
+            // cleanup; only a background load with no waiter aborts here.
+            if inner.unloaded && slot.in_flight.load(Ordering::SeqCst) == 0 {
+                return Err(LoadFail::Transient("model unloaded".into()));
+            }
+            inner.state = ModelState::Warming;
+            inner.vram_bytes = backend_vram_estimate(slot, backend.device_info());
+            slot.cv.notify_all();
+        }
+        let device = backend.device_info().clone();
+        let vram = backend_vram_estimate(slot, &device);
         let (h, w) = (
             slot.manifest.profile_data.input.height as usize,
             slot.manifest.profile_data.input.width as usize,
         );
-        Backend::load(&slot.onnx_path, h, w, 1, target).map_err(|(_, msg)| msg)
+        let mut backends = vec![backend];
+        if let Some(b) = backends.first_mut() {
+            b.warmup(h, w, 1).map_err(|msg| LoadFail::Terminal(pb::ModelFailureReason::Backend, msg))?;
+        }
+        Ok((backends, device, vram))
+    }
+
+    /// Load + warm a backend session on `target` (replica expansion).
+    fn load_backend(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        target: &LoadTarget,
+    ) -> Result<Backend, String> {
+        let mut backend = Backend::load_unwarmed(&slot.onnx_path, target).map_err(|(_, msg)| msg)?;
+        let (h, w) = (
+            slot.manifest.profile_data.input.height as usize,
+            slot.manifest.profile_data.input.width as usize,
+        );
+        backend.warmup(h, w, 1)?;
+        Ok(backend)
     }
 
     /// Enforce `policy.max_resident_models` (0 = unlimited) by evicting LRU idle models.
+    /// Never blocks or sleeps: when no evictable model exists (all resident models busy or
+    /// still `Loading`/`Warming`), returns a transient error so the request reports
+    /// `ENGINE_UNAVAILABLE` and can retry later.
     fn evict_for_model_limit(&self, current: &Arc<ModelSlot>) -> Result<(), String> {
         if self.policy.max_resident_models == 0 {
             return Ok(());
         }
+        let limit = self.policy.max_resident_models;
         loop {
-            let (resident, loading) = {
+            let resident = {
                 let models = lock(&self.models);
-                let mut resident = Vec::new();
-                let mut loading = 0usize;
+                let mut resident = 0usize;
                 for s in models.values() {
-                    if matches!(s.state(), ModelState::Ready) {
-                        resident.push(s.clone());
-                    } else if matches!(s.state(), ModelState::Loading) {
-                        loading += 1;
+                    let inner = lock(&s.inner);
+                    if matches!(inner.state, ModelState::Ready | ModelState::Warming) {
+                        resident += 1;
                     }
                 }
-                (resident, loading)
+                resident
             };
-            if resident.len() + loading <= self.policy.max_resident_models {
+            // `current` is in `Loading` state and becomes resident after warmup; it needs one of
+            // the `limit` slots, so evict when all slots are already occupied.
+            if resident < limit {
                 return Ok(());
             }
-            if !self.evict_one(current) {
-                if resident.len() < self.policy.max_resident_models {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                return Err("no evictable model: all resident models have in-flight requests".into());
+            if self.evict_one(current) {
+                continue;
             }
+            return Err("no evictable model: all resident models have in-flight requests or are still loading".into());
         }
     }
 
-    /// Evict LRU idle models on `devices` until `need` bytes of budget are free.
+    /// Evict LRU idle models on `devices` until `need` bytes of budget are free. Returns true
+    /// once the budget is sufficient (or eviction made progress).
     fn evict_for_vram(&self, devices: &[usize], need: u64) -> bool {
         let mut freed_any = false;
         loop {
@@ -1232,14 +1742,14 @@ impl Engine {
                 }
                 let models = lock(&self.models);
                 for s in models.values() {
-                    if s.in_flight.load(Ordering::SeqCst) != 0 {
-                        continue;
-                    }
                     let inner = lock(&s.inner);
-                    if !inner.state.is_ready() {
+                    if !inner.state.is_ready() || inner.unloaded {
                         continue;
                     }
                     if inner.device.as_ref().and_then(|d| d.ordinal) != Some(*ordinal) {
+                        continue;
+                    }
+                    if !Self::slot_evictable(s, &inner) {
                         continue;
                     }
                     if best.as_ref().is_none_or(|(_, t, _)| inner.last_used < *t) {
@@ -1262,11 +1772,14 @@ impl Engine {
         {
             let models = lock(&self.models);
             for s in models.values() {
-                if Arc::ptr_eq(s, current) || s.in_flight.load(Ordering::SeqCst) != 0 {
+                if Arc::ptr_eq(s, current) {
                     continue;
                 }
                 let inner = lock(&s.inner);
-                if inner.state.is_ready() && best.as_ref().is_none_or(|(t, _)| inner.last_used < *t) {
+                if inner.state.is_ready()
+                    && Self::slot_evictable(s, &inner)
+                    && best.as_ref().is_none_or(|(t, _)| inner.last_used < *t)
+                {
                     best = Some((inner.last_used, s.clone()));
                 }
             }
@@ -1276,21 +1789,31 @@ impl Engine {
         self.evict_slot(&victim, ordinal.unwrap_or(usize::MAX))
     }
 
+    /// Evict a resident idle model back to `IDLE`: replicas are cleared, VRAM accounting is
+    /// released and the device is synchronized. Fails when a replica is busy or in-flight
+    /// requests prevent eviction.
     fn evict_slot(&self, victim: &Arc<ModelSlot>, ordinal: usize) -> bool {
-        let vram = {
+        let (vram, replicas) = {
             let mut inner = lock(&victim.inner);
-            if !inner.state.is_ready() || victim.in_flight.load(Ordering::SeqCst) != 0 {
+            if !inner.state.is_ready() {
                 return false;
             }
-            let vram = inner.vram_bytes * inner.replicas.len() as u64;
-            inner.replicas.clear();
+            if inner.replicas.iter().any(|r| r.busy.load(Ordering::SeqCst)) {
+                return false;
+            }
+            if !Self::slot_evictable(victim, &inner) {
+                return false;
+            }
+            let vram = inner.vram_bytes.saturating_mul(inner.replicas.len() as u64);
+            let replicas = std::mem::take(&mut inner.replicas);
             inner.state = ModelState::Idle;
             inner.vram_bytes = 0;
             inner.device = None;
-            vram
+            (vram, replicas)
         };
+        drop(replicas);
         if ordinal != usize::MAX {
-            {
+            if vram > 0 {
                 let mut committed = lock(&self.device_committed);
                 let e = committed.entry(ordinal).or_insert(0);
                 *e = e.saturating_sub(vram);
@@ -1329,10 +1852,10 @@ impl Engine {
         for slot in models.values() {
             let inner = lock(&slot.inner);
             let state = inner.state.clone();
-            let vram = if matches!(state, ModelState::Ready) {
-                inner.vram_bytes.saturating_mul(inner.replicas.len() as u64)
-            } else {
-                0
+            let vram = match state {
+                ModelState::Ready => inner.vram_bytes.saturating_mul(inner.replicas.len() as u64),
+                ModelState::Warming => inner.vram_bytes,
+                _ => 0,
             };
             vram_used = vram_used.saturating_add(vram);
             let last_error = match &state {
@@ -1387,6 +1910,9 @@ impl Engine {
 
 pub enum LoadFail {
     Terminal(pb::ModelFailureReason, String),
+    /// CUDA session creation failed (device/provider unavailable); `do_load` tries other
+    /// candidate devices and may fall back to CPU.
+    CudaInit(String),
     Transient(String),
 }
 
@@ -1471,7 +1997,35 @@ pub struct PreparedRequest {
     pub items: Vec<PreparedItem>,
 }
 
-/// Validate request-level fields and collect model/params. Returns (slot, params).
+/// Validate request-level fields (after the registration snapshot has been bound) in the order
+/// required by §3.1: sha256 -> items count -> params -> request_id length.
+pub fn validate_bound_request(
+    slot: &ModelSlot,
+    req: &pb::InferRequest,
+    request_id: &str,
+    check_request_id_len: bool,
+) -> CResult<DecodeParams> {
+    if let Some(sha) = &req.sha256 {
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CErr::bad_path("sha256", "sha256 must be 64 lowercase hex characters"));
+        }
+        if *sha != slot.sha256 {
+            return Err(CErr::new(Code::Sha256Mismatch, "sha256 does not match registered model"));
+        }
+    }
+    if req.items.is_empty() || req.items.len() > MAX_ITEMS {
+        return Err(CErr::bad("items must contain 1..64 entries"));
+    }
+    let req_params = decode::validate_infer_params(slot.manifest.task, &req.params)?;
+    if check_request_id_len && request_id.len() > MAX_REQUEST_ID_BYTES {
+        return Err(CErr::bad_path("request_id", "request_id exceeds 256 bytes"));
+    }
+    Ok(DecodeParams::from_effective(&slot.manifest.inference_params, &req_params))
+}
+
+/// Validate request-level fields and resolve the current registration (legacy entry point; new
+/// code binds a snapshot with [`bind_model`] at request receipt and calls
+/// [`validate_bound_request`]).
 pub fn validate_request_level(
     engine: &Arc<Engine>,
     req: &pb::InferRequest,
@@ -1489,25 +2043,10 @@ pub fn validate_request_level(
         Some(s) => s,
         None => return Err(CErr::new(Code::ModelNotLoaded, format!("model `{}` is not loaded", req.model_id))),
     };
-    if let ModelState::Error { message, .. } = slot.state() {
+    if let ModelState::Error { message, .. } = &slot.state() {
         return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
     }
-    if let Some(sha) = &req.sha256 {
-        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(CErr::bad_path("sha256", "sha256 must be 64 lowercase hex characters"));
-        }
-        if *sha != slot.sha256 {
-            return Err(CErr::new(Code::Sha256Mismatch, "sha256 does not match registered model"));
-        }
-    }
-    if req.items.is_empty() || req.items.len() > MAX_ITEMS {
-        return Err(CErr::bad("items must contain 1..64 entries"));
-    }
-    let req_params = decode::validate_infer_params(slot.manifest.task, &req.params)?;
-    if check_request_id_len && request_id.len() > MAX_REQUEST_ID_BYTES {
-        return Err(CErr::bad_path("request_id", "request_id exceeds 256 bytes"));
-    }
-    let params = DecodeParams::from_effective(&slot.manifest.inference_params, &req_params);
+    let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
     Ok((slot, params))
 }
 
@@ -1518,26 +2057,36 @@ pub struct ShmLease {
     sessions: Vec<(String, Vec<(String, u32)>)>,
 }
 
+impl ShmLease {
+    pub fn empty(engine: Arc<Engine>) -> Self {
+        Self { engine, sessions: Vec::new() }
+    }
+}
+
 impl Drop for ShmLease {
     fn drop(&mut self) {
         if self.sessions.is_empty() {
             return;
         }
         let mut reg = lock(&self.engine.shm);
-        for (session_id, slots) in &self.sessions {
-            if let Some(sess) = reg.sessions.get_mut(session_id) {
-                for (pool, idx) in slots {
-                    if let Some(p) = sess.pools.get_mut(pool) {
-                        if let Some(occ) = p.occupied.get_mut(*idx as usize) {
-                            *occ = false;
-                        }
+        release_occupancy(&mut reg, &self.sessions);
+        reg.expire();
+    }
+}
+
+fn release_occupancy(reg: &mut ShmRegistry, sessions: &[(String, Vec<(String, u32)>)]) {
+    for (session_id, slots) in sessions {
+        if let Some(sess) = reg.sessions.get_mut(session_id) {
+            for (pool, idx) in slots {
+                if let Some(p) = sess.pools.get_mut(pool) {
+                    if let Some(occ) = p.occupied.get_mut(*idx as usize) {
+                        *occ = false;
                     }
                 }
-                sess.idle_since = Instant::now();
-                sess.in_use.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
+            sess.idle_since = Instant::now();
+            sess.in_use.fetch_sub(1, Ordering::SeqCst);
         }
-        reg.expire();
     }
 }
 
@@ -1562,15 +2111,22 @@ pub fn color_from_proto(v: i32) -> Option<ColorFormat> {
     }
 }
 
-struct ValidatedItem {
+enum ItemData {
+    Pixels { frame: pb::Frame, pixels: Vec<u8> },
+    Shm { s: pb::ShmSlot, frame: pb::Frame },
+    Other { color: ColorFormat, pixels: Vec<u8> },
+}
+
+struct CheckedItem {
     orig_w: u32,
     orig_h: u32,
     color: ColorFormat,
-    pixels: Vec<u8>,
+    data: ItemData,
 }
 
-/// Add one item's payload contributions to the running whole-request totals and reject as soon
-/// as any limit is crossed.
+/// Accumulate whole-request payload totals (`total`, `inline`, `decoded_raw`). Overflow is
+/// reported as `INPUT_MISMATCH` (§3.2 算术安全); exceeding a limit as `PAYLOAD_TOO_LARGE`
+/// without `item_index` (§3.2).
 fn add_running_totals(
     total: &mut u64,
     inline: &mut u64,
@@ -1581,13 +2137,13 @@ fn add_running_totals(
 ) -> CResult<()> {
     *total = total
         .checked_add(payload)
-        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "payload total overflow"))?;
+        .ok_or_else(|| CErr::new(Code::InputMismatch, "payload total overflow"))?;
     *inline = inline
         .checked_add(inline_add)
-        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "inline payload total overflow"))?;
+        .ok_or_else(|| CErr::new(Code::InputMismatch, "inline payload total overflow"))?;
     *decoded_total = decoded_total
         .checked_add(decoded)
-        .ok_or_else(|| CErr::new(Code::PayloadTooLarge, "decoded payload total overflow"))?;
+        .ok_or_else(|| CErr::new(Code::InputMismatch, "decoded payload total overflow"))?;
     if *total > MAX_TOTAL_PAYLOAD_BYTES
         || *inline > MAX_INLINE_PAYLOAD_BYTES
         || *decoded_total > MAX_TOTAL_PAYLOAD_BYTES
@@ -1598,6 +2154,9 @@ fn add_running_totals(
 }
 
 /// Full validation + payload materialization (copies shm into memory and acquires lease).
+/// Validation follows §3.1: request-level fields, then per-item checks in item order
+/// (structure/frame -> single limit -> stride/decode -> color -> shm static), then
+/// whole-request totals, then atomic shm seq/occupy/read.
 pub fn validate_and_prepare(
     engine: &Arc<Engine>,
     req: &pb::InferRequest,
@@ -1606,19 +2165,28 @@ pub fn validate_and_prepare(
     check_request_id_len: bool,
 ) -> CResult<(PreparedRequest, ShmLease)> {
     let (slot, params) = validate_request_level(engine, req, request_id, check_request_id_len)?;
-    let target_color = slot.manifest.profile_data.input.color_format;
-    let _task = slot.manifest.task;
+    prepare_bound(engine, &slot, params, req, request_id, same_machine)
+}
 
-    let mut validated: Vec<ValidatedItem> = Vec::with_capacity(req.items.len());
-    // Running whole-request totals, checked per item so oversized batches fail before later
-    // items are decoded/allocated.
+/// Validate and materialize a request against an already-bound registration snapshot.
+pub fn prepare_bound(
+    engine: &Arc<Engine>,
+    slot: &Arc<ModelSlot>,
+    params: DecodeParams,
+    req: &pb::InferRequest,
+    _request_id: &str,
+    same_machine: bool,
+) -> CResult<(PreparedRequest, ShmLease)> {
+    let target_color = slot.manifest.profile_data.input.color_format;
+
+    let mut checked: Vec<CheckedItem> = Vec::with_capacity(req.items.len());
+    let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
+    let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
+    let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
+    // Whole-request totals are only checked after every item passes (§3.1).
     let mut total: u64 = 0;
     let mut inline: u64 = 0;
     let mut decoded_total: u64 = 0;
-    // shm references collected in item order: (item_index, slot_index, session_id, pool_name, data_size, seq)
-    let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
-    let mut seen_slot_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
-    let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
 
     for (idx, item) in req.items.iter().enumerate() {
         let idx_u32 = idx as u32;
@@ -1634,30 +2202,27 @@ pub fn validate_and_prepare(
             pb::pixel_payload::Storage::Pixels(pix) => {
                 let frame = item
                     .frame
-                    .as_ref()
                     .ok_or_else(|| CErr::input_item(idx_u32, "frame is required for pixels payload"))?;
-                let (w, h, cf) = validate_frame(frame, idx_u32)?;
+                let (w, h, cf) = validate_frame(&frame, idx_u32)?;
                 let bytes = pix.len() as u64;
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
                 }
-                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0)?;
                 validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
-                let pixels = compact_rows(pix, w, h, cf, frame.stride);
                 check_color_compat(cf, target_color, idx_u32)?;
-                validated.push(ValidatedItem {
+                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0);
+                checked.push(CheckedItem {
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    pixels,
+                    data: ItemData::Pixels { frame, pixels: pix.clone() },
                 });
             }
             pb::pixel_payload::Storage::Shm(slot_ref) => {
                 let frame = item
                     .frame
-                    .as_ref()
                     .ok_or_else(|| CErr::input_item(idx_u32, "frame is required for shm payload"))?;
-                let (w, h, cf) = validate_frame(frame, idx_u32)?;
+                let (w, h, cf) = validate_frame(&frame, idx_u32)?;
                 let bytes = slot_ref.data_size;
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
@@ -1665,27 +2230,28 @@ pub fn validate_and_prepare(
                 if !same_machine {
                     return Err(CErr::input_item(idx_u32, "shm payload requires a same-machine connection"));
                 }
-                // static checks executed later under registry lock, but basic field checks here
-                if slot_ref.session_id.is_empty() {
-                    return Err(CErr::input_item(idx_u32, "unknown shm session"));
-                }
-                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, 0, 0)?;
                 validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
                 check_color_compat(cf, target_color, idx_u32)?;
-                // duplicate checks (item order: first occurrence valid, later illegal)
+                // Step 5: shm slot static validation (item order; first occurrence valid).
+                {
+                    let mut reg = lock(&engine.shm);
+                    reg.expire();
+                    check_shm_static(&reg, slot_ref, idx_u32)?;
+                }
                 let identity = (slot_ref.session_id.clone(), slot_ref.pool_name.clone(), slot_ref.slot_index);
-                if !seen_slot_identity.insert(identity) {
+                if !seen_identity.insert(identity) {
                     return Err(CErr::input_item(idx_u32, "duplicate shm slot reference"));
                 }
                 if !seen_physical.insert((slot_ref.pool_name.clone(), slot_ref.slot_index)) {
                     return Err(CErr::input_item(idx_u32, "duplicate physical shm slot reference"));
                 }
+                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, 0, 0);
                 shm_refs.push((idx, slot_ref.clone()));
-                validated.push(ValidatedItem {
+                checked.push(CheckedItem {
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    pixels: Vec::new(),
+                    data: ItemData::Shm { s: slot_ref.clone(), frame },
                 });
             }
             pb::pixel_payload::Storage::Encoded(enc) => {
@@ -1706,7 +2272,6 @@ pub fn validate_and_prepare(
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
                 }
-                add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0)?;
                 let decoded = imaging::decode_encoded(&enc.data, declared).map_err(|e| match e {
                     imaging::ImgError::TooLarge(m) => {
                         CErr::new(Code::PayloadTooLarge, format!("encoded image: {m}")).with_item(idx_u32)
@@ -1716,49 +2281,76 @@ pub fn validate_and_prepare(
                 if decoded.width == 0 || decoded.height == 0 || decoded.width > 65536 || decoded.height > 65536 {
                     return Err(CErr::input_item(idx_u32, "decoded image dimensions out of range"));
                 }
-                let decoded_bytes = decoded.width as u64 * decoded.height as u64 * decoded.color.channels() as u64;
+                let decoded_bytes = (decoded.width as u64)
+                    .checked_mul(decoded.height as u64)
+                    .and_then(|v| v.checked_mul(decoded.color.channels() as u64))
+                    .ok_or_else(|| CErr::input_item(idx_u32, "arithmetic overflow"))?;
                 if decoded_bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "decoded image exceeds 128 MB").with_item(idx_u32));
                 }
-                add_running_totals(&mut total, &mut inline, &mut decoded_total, 0, 0, decoded_bytes)?;
                 check_color_compat(decoded.color, target_color, idx_u32)?;
-                validated.push(ValidatedItem {
+                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, decoded_bytes);
+                checked.push(CheckedItem {
                     orig_w: decoded.width,
                     orig_h: decoded.height,
                     color: decoded.color,
-                    pixels: decoded.pixels,
+                    data: ItemData::Other { color: decoded.color, pixels: decoded.pixels },
                 });
             }
         }
     }
 
-    // shm static validation + atomic seq/occupy + read data (all under one lock).
-    let mut lease_sessions: Vec<(String, Vec<(String, u32)>)> = Vec::new();
+    // All items passed. Whole-request totals (§3.2) take precedence over shm occupancy.
+    let mut total: u64 = 0;
+    let mut inline: u64 = 0;
+    let mut decoded_total: u64 = 0;
+    for (idx, c) in checked.iter().enumerate() {
+        let _ = idx;
+        match &c.data {
+            ItemData::Pixels { pixels, .. } => {
+                let n = pixels.len() as u64;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, n, n, 0)?;
+            }
+            ItemData::Other { color, pixels } => {
+                let n = pixels.len() as u64;
+                let color = *color;
+                // `pixels` is the decoded buffer; encoded length was tracked separately below.
+                let _ = color;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, 0, 0, n)?;
+            }
+            ItemData::Shm { s, .. } => {
+                let n = s.data_size;
+                add_running_totals(&mut total, &mut inline, &mut decoded_total, n, 0, 0)?;
+            }
+        }
+    }
+    // Encoded payload byte lengths also count toward payload totals. Recompute from the request
+    // for encoded items (their original bytes are not kept in CheckedItem to save memory).
+    for (idx, item) in req.items.iter().enumerate() {
+        if let Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Encoded(enc)) }) =
+            item.payload.as_ref()
+        {
+            let n = enc.data.len() as u64;
+            let _ = idx;
+            add_running_totals(&mut total, &mut inline, &mut decoded_total, n, n, 0)?;
+        }
+    }
+
+    let mut lease = ShmLease::empty(engine.clone());
+    let mut out_items: Vec<PreparedItem> = Vec::with_capacity(checked.len());
     if !shm_refs.is_empty() {
         let mut reg = lock(&engine.shm);
         reg.expire();
-        let mut per_session: BTreeMap<String, Vec<(usize, pb::ShmSlot)>> = BTreeMap::new();
+        // Atomic seq/occupied validation across all slots in item order.
         for (idx, s) in &shm_refs {
-            if !reg.sessions.contains_key(&s.session_id) {
-                return Err(CErr::input_item(*idx as u32, "unknown or expired shm session"));
-            }
-            let sess = reg.sessions.get(&s.session_id).unwrap();
-            let pool = match sess.pools.get(&s.pool_name) {
-                Some(p) => p,
-                None => return Err(CErr::input_item(*idx as u32, "pool is not registered in session")),
-            };
-            if s.slot_index >= pool.slot_count {
-                return Err(CErr::input_item(*idx as u32, "slot_index out of range"));
-            }
-            if s.data_size == 0 || s.data_size > pool.slot_size {
-                return Err(CErr::input_item(*idx as u32, "data_size exceeds slot_size"));
-            }
-            per_session.entry(s.session_id.clone()).or_default().push((*idx, s.clone()));
-        }
-        // Verify seq/occupied for all items in item order before mutating(原子性).
-        for (idx, s) in &shm_refs {
-            let sess = reg.sessions.get(&s.session_id).unwrap();
-            let pool = sess.pools.get(&s.pool_name).unwrap();
+            let sess = reg
+                .sessions
+                .get(&s.session_id)
+                .ok_or_else(|| CErr::input_item(*idx as u32, "unknown or expired shm session"))?;
+            let pool = sess
+                .pools
+                .get(&s.pool_name)
+                .ok_or_else(|| CErr::input_item(*idx as u32, "pool is not registered in session"))?;
             let si = s.slot_index as usize;
             if s.seq == 0 || s.seq <= pool.committed[si] {
                 return Err(CErr::input_item(*idx as u32, "shm slot seq is stale or out of order"));
@@ -1767,80 +2359,96 @@ pub fn validate_and_prepare(
                 return Err(CErr::new(Code::EngineUnavailable, "shm slot is occupied").with_item(*idx as u32));
             }
         }
-        // Commit seq and occupy atomically.
+        // All slots valid: commit seq and occupy atomically.
+        let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
         for (_, s) in &shm_refs {
             let sess = reg.sessions.get_mut(&s.session_id).unwrap();
             let pool = sess.pools.get_mut(&s.pool_name).unwrap();
             let si = s.slot_index as usize;
             pool.committed[si] = s.seq;
             pool.occupied[si] = true;
+            per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
         }
-        for (session_id, refs) in &per_session {
-            let sess = reg.sessions.get_mut(session_id).unwrap();
-            sess.in_use.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            lease_sessions.push((session_id.clone(), refs.iter().map(|(_, s)| (s.pool_name.clone(), s.slot_index)).collect()));
+        for s in per_session.keys() {
+            if let Some(sess) = reg.sessions.get_mut(s) {
+                sess.in_use.fetch_add(1, Ordering::SeqCst);
+            }
         }
-        // Read slot data into validated items.
+        lease.sessions = per_session.into_iter().collect();
+        // Read slot data (seq commits persist even if a read fails).
+        let mut data_by_idx: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
         for (idx, s) in &shm_refs {
             let sess = reg.sessions.get(&s.session_id).unwrap();
             let pool = sess.pools.get(&s.pool_name).unwrap();
-            let start = match (s.slot_index as u64).checked_mul(pool.slot_size).and_then(|v| usize::try_from(v).ok()) {
-                Some(v) => v,
-                None => {
-                    // Release occupancy acquired above.
-                    for (session_id, slots) in &lease_sessions {
-                        if let Some(sess) = reg.sessions.get_mut(session_id) {
-                            for (pn, i) in slots {
-                                if let Some(p) = sess.pools.get_mut(pn) {
-                                    if let Some(o) = p.occupied.get_mut(*i as usize) {
-                                        *o = false;
-                                    }
-                                }
-                            }
-                            sess.in_use.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                    return Err(CErr::input_item(*idx as u32, "slot data out of mapped range"));
-                }
-            };
+            let start = (s.slot_index as u64)
+                .checked_mul(pool.slot_size)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| CErr::input_item(*idx as u32, "slot data out of mapped range"))?;
             let mut data = Vec::new();
-            let read_ok = pool.mapped.read_into(start, s.data_size as usize, &mut data).is_some();
-            let data = match read_ok {
-                true => data,
-                false => {
-                    // Release occupancy acquired above.
-                    for (session_id, slots) in &lease_sessions {
-                        if let Some(sess) = reg.sessions.get_mut(session_id) {
-                            for (pn, i) in slots {
-                                if let Some(p) = sess.pools.get_mut(pn) {
-                                    if let Some(o) = p.occupied.get_mut(*i as usize) {
-                                        *o = false;
-                                    }
-                                }
-                            }
-                            sess.in_use.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                    return Err(CErr::input_item(*idx as u32, "slot data out of mapped range"));
+            if pool.mapped.read_into(start, s.data_size as usize, &mut data).is_none() {
+                // `lease` drops and releases occupancy when returning.
+                return Err(CErr::input_item(*idx as u32, "slot data out of mapped range"));
+            }
+            data_by_idx.insert(*idx, data);
+        }
+        drop(reg);
+        let mut shm_iter = data_by_idx.into_iter();
+        for (idx, c) in checked.into_iter().enumerate() {
+            let _ = idx;
+            match c.data {
+                ItemData::Pixels { frame, pixels } => {
+                    let compact = compact_rows(&pixels, c.orig_w, c.orig_h, c.color, frame.stride);
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
                 }
-            };
-            let frame = req.items[*idx].frame.as_ref().unwrap();
-            let cf = color_from_proto(frame.color_format).unwrap();
-            validated[*idx].pixels = compact_rows(&data, validated[*idx].orig_w, validated[*idx].orig_h, cf, frame.stride);
+                ItemData::Other { color: _, pixels } => {
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels });
+                }
+                ItemData::Shm { s: _, frame } => {
+                    let (_, raw) = shm_iter.next().expect("shm data in item order");
+                    let compact = compact_rows(&raw, c.orig_w, c.orig_h, c.color, frame.stride);
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
+                }
+            }
+        }
+    } else {
+        for c in checked {
+            match c.data {
+                ItemData::Pixels { frame, pixels } => {
+                    let compact = compact_rows(&pixels, c.orig_w, c.orig_h, c.color, frame.stride);
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels: compact });
+                }
+                ItemData::Other { color: _, pixels } => {
+                    out_items.push(PreparedItem { orig_w: c.orig_w, orig_h: c.orig_h, color: c.color, pixels });
+                }
+                ItemData::Shm { .. } => unreachable!("shm refs collected"),
+            }
         }
     }
-    let lease = ShmLease { engine: engine.clone(), sessions: lease_sessions };
     Ok((
-        PreparedRequest {
-            model: slot,
-            params,
-            items: validated
-                .into_iter()
-                .map(|v| PreparedItem { orig_w: v.orig_w, orig_h: v.orig_h, color: v.color, pixels: v.pixels })
-                .collect(),
-        },
+        PreparedRequest { model: slot.clone(), params, items: out_items },
         lease,
     ))
+}
+
+fn check_shm_static(reg: &ShmRegistry, s: &pb::ShmSlot, idx: u32) -> CResult<()> {
+    if s.session_id.is_empty() {
+        return Err(CErr::input_item(idx, "unknown or expired shm session"));
+    }
+    let sess = reg
+        .sessions
+        .get(&s.session_id)
+        .ok_or_else(|| CErr::input_item(idx, "unknown or expired shm session"))?;
+    let pool = sess
+        .pools
+        .get(&s.pool_name)
+        .ok_or_else(|| CErr::input_item(idx, "pool is not registered in session"))?;
+    if s.slot_index >= pool.slot_count {
+        return Err(CErr::input_item(idx, "slot_index out of range"));
+    }
+    if s.data_size == 0 || s.data_size > pool.slot_size {
+        return Err(CErr::input_item(idx, "data_size exceeds slot_size"));
+    }
+    Ok(())
 }
 
 fn validate_frame(frame: &pb::Frame, idx: u32) -> CResult<(u32, u32, ColorFormat)> {
@@ -1865,7 +2473,6 @@ fn validate_raw_pixels(w: u32, h: u32, cf: ColorFormat, stride: u32, bytes: u64,
         }
         stride as u64
     };
-    let _ = s;
     let min = (h - 1)
         .checked_mul(s)
         .and_then(|v| v.checked_add(width_bytes))
@@ -1891,10 +2498,10 @@ fn compact_rows(data: &[u8], w: u32, h: u32, cf: ColorFormat, stride: u32) -> Ve
         if end <= data.len() {
             out.extend_from_slice(&data[start..end]);
         } else {
-            // last row may be shorter than stride but must include width*C bytes (guaranteed by validation)
-            let avail = data.len().saturating_sub(start);
-            out.extend_from_slice(&data[start..start + avail.min(row_bytes)]);
-            out.resize(out.len() + (row_bytes - avail.min(row_bytes)), 0);
+            // Last row may be shorter than stride but validation guarantees width*C bytes.
+            let avail = data.len().saturating_sub(start).min(row_bytes);
+            out.extend_from_slice(&data[start..start + avail]);
+            out.resize(out.len() + (row_bytes - avail), 0);
         }
     }
     out
@@ -1912,29 +2519,57 @@ fn check_color_compat(src: ColorFormat, dst: ColorFormat, idx: u32) -> CResult<(
 // Execution
 // ---------------------------------------------------------------------------
 
+/// Execute a request against a registration snapshot. `lease` keeps the model in-flight for the
+/// caller's chosen lifetime (terminal response / Submit result).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_bound(
+    engine: &Arc<Engine>,
+    lease: &SlotLease,
+    req: &pb::InferRequest,
+    request_id: &str,
+    same_machine: bool,
+    check_request_id_len: bool,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+    start: Instant,
+) -> CResult<(pb::InferResult, ShmLease)> {
+    let slot = lease.slot().clone();
+    check_wait_abort(engine, cancel, deadline)?;
+    let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
+    let (prepared, shm_lease) = prepare_bound(engine, &slot, params, req, request_id, same_machine)?;
+    check_wait_abort(engine, cancel, deadline)?;
+    let guard = engine.acquire_replica_with(&slot, cancel, deadline)?;
+    check_wait_abort(engine, cancel, deadline)?;
+    let wait_ns = start.elapsed().as_nanos() as u64;
+    let mut result = run_inference(&slot, &guard, &prepared, request_id)?;
+    if let Some(t) = result.timing.as_mut() {
+        t.wait_ns = wait_ns;
+    }
+    Ok((result, shm_lease))
+}
+
+/// Legacy entry point (CLI): validates, binds the current registration, executes and returns the
+/// shm lease held until the response is sent.
 pub fn execute_prepared(
     engine: &Arc<Engine>,
     req: &pb::InferRequest,
     request_id: &str,
     same_machine: bool,
     check_request_id_len: bool,
-    _start: Instant,
+    start: Instant,
 ) -> CResult<(pb::InferResult, ShmLease)> {
-    let (prepared, lease) = validate_and_prepare(engine, req, request_id, same_machine, check_request_id_len)?;
-    // Register in-flight on the model slot so LRU does not evict it.
-    struct InFlightGuard<'a>(&'a AtomicUsize);
-    impl Drop for InFlightGuard<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
+    let binding = bind_model(engine, &req.model_id);
+    match binding {
+        ModelBinding::Rejected(e) => Err(e),
+        ModelBinding::Lease(lease) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_bound(engine, &lease, req, request_id, same_machine, check_request_id_len, None, None, start)
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(CErr::new(Code::EngineUnavailable, "inference panicked")),
+            }
         }
     }
-    let slot = prepared.model.clone();
-    slot.in_flight.fetch_add(1, Ordering::SeqCst);
-    let _guard = InFlightGuard(&slot.in_flight);
-
-    let guard = engine.acquire_replica(&slot)?;
-    let result = run_inference(&slot, &guard, &prepared, request_id)?;
-    Ok((result, lease))
 }
 
 fn run_inference(
@@ -1955,8 +2590,6 @@ fn run_inference(
     let per_item_elems = 3usize
         .checked_mul(target_h as usize)
         .and_then(|v| v.checked_mul(target_w as usize));
-    // Batched execution needs one contiguous [N,3,H,W] buffer; cap its size the same way as a
-    // single item tensor and fall back to per-item runs when it would not fit.
     let batch_fits = per_item_elems
         .and_then(|p| p.checked_mul(n_items))
         .and_then(|n| n.checked_mul(4))
@@ -1986,7 +2619,6 @@ fn run_inference(
         let outs = run_session(guard.backend(), &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
         infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         drop(buf);
-        // Outputs are borrowed for decoding and sliced per batch index, never cloned per item.
         let mapped = map_outputs(slot, &outs);
         for (i, item) in prepared.items.iter().enumerate() {
             let t0 = Instant::now();
@@ -2091,7 +2723,6 @@ fn run_session(
     }
 }
 
-/// Bind graph output names to manifest roles, borrowing the session output tensors.
 type RawSessionOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
 
 fn map_outputs<'a>(slot: &ModelSlot, outs: &'a [(String, Vec<usize>, Vec<f32>)]) -> RawOutputs<'a> {
@@ -2143,24 +2774,31 @@ impl PayloadSnapshot {
     }
 }
 
-/// Copy payload bytes synchronously (SubmitResponse 前), validating shm static/seq/occupancy.
-/// Validation errors that belong to items are kept per item and reported later as terminal results.
+/// Copy payload bytes synchronously before `SubmitResponse` (§3.5 / §3.8): shm slots are
+/// validated, their seq committed and occupancy taken and released within this call after the
+/// bytes are read. Validation errors belonging to individual items are kept per item and
+/// reported later as terminal results.
 pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
     let mut items: Vec<SnapshotItem> = Vec::with_capacity(req.items.len());
     let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut has_reject = false;
     for (idx, item) in req.items.iter().enumerate() {
         let frame = item.frame;
         let payload = match &item.payload {
             Some(p) => p,
             None => {
+                has_reject = true;
                 items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "payload not set")) });
                 continue;
             }
         };
         match &payload.storage {
-            None => items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "payload.storage is not set")) }),
+            None => {
+                has_reject = true;
+                items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "payload.storage is not set")) });
+            }
             Some(pb::pixel_payload::Storage::Pixels(p)) => items.push(SnapshotItem { frame, storage: SnapshotStorage::Pixels(p.clone()) }),
             Some(pb::pixel_payload::Storage::Encoded(e)) => items.push(SnapshotItem { frame, storage: SnapshotStorage::Encoded { data: e.data.clone(), format: e.format } }),
             Some(pb::pixel_payload::Storage::Shm(s)) => {
@@ -2176,6 +2814,7 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
                     None
                 };
                 if let Some(e) = err {
+                    has_reject = true;
                     items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(e) });
                 } else {
                     shm_pending.push((idx, s.clone()));
@@ -2188,67 +2827,93 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: &pb::InferRequest, same_mach
         let mut reg = lock(&engine.shm);
         reg.expire();
         let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
-        // Any previously rejected items mean the entire request fails; still we must only read if all ok.
-        let has_reject = items.iter().any(|it| matches!(it.storage, SnapshotStorage::Reject(_)));
-        if has_reject {
-            // Leave as-is; request will fail with first Reject error in item order.
-        } else {
-            let mut ok = true;
+        if !has_reject {
+            // Static checks per item in item order; a bad item still lets later valid shm items be
+            // read and released before SubmitResponse so no slot occupancy leaks.
+            let mut valid: Vec<(usize, pb::ShmSlot)> = Vec::new();
             for (idx, s) in &shm_pending {
-                match reg.sessions.get(&s.session_id).and_then(|sess| sess.pools.get(&s.pool_name).map(|p| (sess, p))) {
-                    None => {
-                        item_err.insert(*idx, CErr::input_item(*idx as u32, "unknown shm session or pool"));
-                        ok = false;
-                    }
-                    Some((_, pool)) => {
-                        if s.slot_index >= pool.slot_count {
-                            item_err.insert(*idx, CErr::input_item(*idx as u32, "slot_index out of range"));
-                            ok = false;
-                        } else if s.data_size == 0 || s.data_size > pool.slot_size {
-                            item_err.insert(*idx, CErr::input_item(*idx as u32, "data_size exceeds slot_size"));
-                            ok = false;
-                        } else if s.seq == 0 || s.seq <= pool.committed[s.slot_index as usize] {
-                            item_err.insert(*idx, CErr::input_item(*idx as u32, "stale shm seq"));
-                            ok = false;
-                        } else if pool.occupied[s.slot_index as usize] {
-                            item_err.insert(*idx, CErr::new(Code::EngineUnavailable, "shm slot occupied").with_item(*idx as u32));
-                            ok = false;
-                        }
+                match check_shm_static(&reg, s, *idx as u32) {
+                    Ok(()) => valid.push((*idx, s.clone())),
+                    Err(e) => {
+                        item_err.insert(*idx, e);
                     }
                 }
-                if !ok {
+            }
+            // seq then occupancy across all valid slots before any mutation.
+            let mut seq_ok = true;
+            for (idx, s) in &valid {
+                let sess = reg.sessions.get(&s.session_id).unwrap();
+                let pool = sess.pools.get(&s.pool_name).unwrap();
+                let si = s.slot_index as usize;
+                if s.seq == 0 || s.seq <= pool.committed[si] {
+                    item_err.insert(*idx, CErr::input_item(*idx as u32, "stale shm seq"));
+                    seq_ok = false;
                     break;
                 }
             }
-            if ok {
-                for (idx, s) in &shm_pending {
+            let mut occ_ok = seq_ok;
+            if seq_ok {
+                for (idx, s) in &valid {
+                    let sess = reg.sessions.get(&s.session_id).unwrap();
+                    let pool = sess.pools.get(&s.pool_name).unwrap();
+                    let si = s.slot_index as usize;
+                    if pool.occupied[si] {
+                        item_err.insert(*idx, CErr::new(Code::EngineUnavailable, "shm slot occupied").with_item(*idx as u32));
+                        occ_ok = false;
+                        break;
+                    }
+                }
+            }
+            if occ_ok {
+                // Commit seq for all referenced slots (persists even if a read fails) and take
+                // occupancy for the read; occupancy is released before SubmitResponse.
+                for (_, s) in &valid {
                     let sess = reg.sessions.get_mut(&s.session_id).unwrap();
                     let pool = sess.pools.get_mut(&s.pool_name).unwrap();
                     let si = s.slot_index as usize;
                     pool.committed[si] = s.seq;
                     pool.occupied[si] = true;
+                }
+                let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+                for (_, s) in &valid {
+                    per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
+                }
+                for sess_id in per_session.keys() {
+                    if let Some(sess) = reg.sessions.get_mut(sess_id) {
+                        sess.in_use.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let mut reads: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+                for (idx, s) in &valid {
+                    let sess = reg.sessions.get(&s.session_id).unwrap();
+                    let pool = sess.pools.get(&s.pool_name).unwrap();
                     let mut data = Vec::new();
-                    let read_ok = usize::try_from(s.slot_index as u64 * pool.slot_size)
+                    let ok = usize::try_from(s.slot_index as u64 * pool.slot_size)
                         .ok()
                         .and_then(|start| pool.mapped.read_into(start, s.data_size as usize, &mut data))
                         .is_some();
-                    pool.occupied[si] = false;
-                    if read_ok {
-                        items[*idx].storage = SnapshotStorage::Pixels(data);
+                    reads.push((*idx, ok.then_some(data)));
+                }
+                let released: Vec<(String, Vec<(String, u32)>)> = per_session.into_iter().collect();
+                release_occupancy(&mut reg, &released);
+                reg.expire();
+                for (idx, data) in reads {
+                    if let Some(data) = data {
+                        items[idx].storage = SnapshotStorage::Pixels(data);
                     } else {
-                        item_err.insert(*idx, CErr::input_item(*idx as u32, "slot data out of mapped range"));
+                        item_err.insert(idx, CErr::input_item(idx as u32, "slot data out of mapped range"));
                     }
                 }
             }
-            for (idx, e) in item_err {
-                items[idx].storage = SnapshotStorage::Reject(e);
-            }
+        }
+        for (idx, e) in item_err {
+            items[idx].storage = SnapshotStorage::Reject(e);
         }
     }
     PayloadSnapshot { items }
 }
 
-/// Convert a snapshot to an InferRequest; rejected items become empty-pixel items whose error is
+/// Convert a snapshot to an InferRequest; rejected items become empty items whose error is
 /// carried via `rejections`.
 pub fn snapshot_to_request(
     model_id: &str,
@@ -2257,26 +2922,26 @@ pub fn snapshot_to_request(
     params: Vec<pb::Param>,
     snap: PayloadSnapshot,
 ) -> (pb::InferRequest, BTreeMap<usize, CErr>) {
-            let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
-            let items = snap
-                .items
-                .into_iter()
-                .enumerate()
-                .map(|(idx, it)| {
-                    let payload = match it.storage {
-                        SnapshotStorage::Pixels(p) => Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(p)) }),
-                        SnapshotStorage::Encoded { data, format } => Some(pb::PixelPayload {
-                            storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format })),
-                        }),
-                        SnapshotStorage::PendingShm(_) => None,
-                        SnapshotStorage::Reject(e) => {
-                            rejections.insert(idx, e);
-                            None
-                        }
-                    };
-                    pb::InferItem { frame: it.frame, payload }
-                })
-                .collect();
+    let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
+    let items = snap
+        .items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, it)| {
+            let payload = match it.storage {
+                SnapshotStorage::Pixels(p) => Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(p)) }),
+                SnapshotStorage::Encoded { data, format } => Some(pb::PixelPayload {
+                    storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format })),
+                }),
+                SnapshotStorage::PendingShm(_) => None,
+                SnapshotStorage::Reject(e) => {
+                    rejections.insert(idx, e);
+                    None
+                }
+            };
+            pb::InferItem { frame: it.frame, payload }
+        })
+        .collect();
     (
         pb::InferRequest {
             model_id: model_id.to_string(),
