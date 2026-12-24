@@ -192,10 +192,6 @@ just build
 - 回退时用纯 CPU 执行提供程序重建会话，因为 ONNX Runtime 在 `CUDA_PATH` 已设置但 cuDNN/CUDA 初始化失败时不会自动回退（[onnxruntime#21424](https://github.com/microsoft/onnxruntime/issues/21424)）[需确认：issue 内容与行为描述]。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU。CPU 版运行时是否只需 `onnxruntime.dll` [需确认：以官方 CPU 包为准]。
 
-## Agent 约定
-
-- git 提交信息、PR 标题与正文使用中文；代码标识符与既有英文技术术语保持原样。
-
 ## 开发环境
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)
