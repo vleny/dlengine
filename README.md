@@ -334,8 +334,3 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `just release [0\|1]` | 打包两个变体并上传到 GitHub 草稿 Release |
 | `just clean` | 删除 `target/` 与 `dist/` |
 
-### CI 与发布
-
-- `.github/workflows/release.yml`：PR 与 main 推送在 `ubuntu-latest`、`windows-latest` 双平台运行 clippy（`-D warnings`）、build 与 test，另用 1.92 工具链验证 MSRV（`cargo check --all-targets --locked`）并运行 `cargo audit`（仅已知漏洞阻断，unmaintained/unsound/yanked 只告警）；PR 的新推送会取消同一 PR 的旧运行，main 与 tag 发布不取消。
-- 推送 `v*` tag：Windows 上校验 tag 与 `Cargo.toml` 版本一致，`just check`、`just test` 通过后由 `just release` 打包并上传，再发布 Release。
-- CI 需要外网拉取工具链、crate 与 RustSec 公告库；引擎运行时与离线约束不变。
