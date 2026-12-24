@@ -1,10 +1,11 @@
 //! dlengine: Vleny dl-specifications inference engine (gRPC server).
 
-use dlengine::engine::{self, DeviceRequest, Engine};
+use clap::Parser;
+use dlengine::cli::{self, Cli, Command};
+use dlengine::engine::{self, Engine};
 use dlengine::runtime;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-
 
 const ENDPOINT_VERSION: u32 = 1;
 const PROTO_PACKAGE: &str = "dl.engine.v1";
@@ -104,73 +105,6 @@ fn remove_endpoint(path: &Path, addr: SocketAddr) {
     }
 }
 
-struct Cli {
-    host: String,
-    port: u16,
-    endpoint: Option<PathBuf>,
-    device: DeviceRequest,
-}
-
-fn usage() -> &'static str {
-    "dlengine [--listen 127.0.0.1:PORT] [--port PORT] [--endpoint PATH] [--device auto|cpu|cuda[:N]]"
-}
-
-fn parse_args() -> Result<Cli, String> {
-    let mut host = "127.0.0.1".to_string();
-    let mut port: u16 = 0;
-    let mut endpoint: Option<PathBuf> = None;
-    let mut device = DeviceRequest::Auto;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--listen" | "--addr" => {
-                if let Some(v) = args.get(i + 1) {
-                    if let Some((h, p)) = v.rsplit_once(':') {
-                        host = h.trim_matches(|c| c == '[' || c == ']').to_string();
-                        port = p.parse().unwrap_or(0);
-                    }
-                    i += 1;
-                }
-            }
-            "--port" => {
-                if let Some(v) = args.get(i + 1) {
-                    port = v.parse().unwrap_or(0);
-                    i += 1;
-                }
-            }
-            "--endpoint" => {
-                if let Some(v) = args.get(i + 1) {
-                    endpoint = Some(PathBuf::from(v));
-                    i += 1;
-                }
-            }
-            "--device" => {
-                let Some(v) = args.get(i + 1) else {
-                    return Err("--device requires a value: auto, cpu, or cuda[:N]".to_string());
-                };
-                device = DeviceRequest::parse(v)?;
-                i += 1;
-            }
-            "--version" => {
-                println!("{}", engine::ENGINE_VERSION);
-                std::process::exit(0);
-            }
-            "--help" | "-h" => {
-                println!("{}", usage());
-                std::process::exit(0);
-            }
-            other if other.starts_with("--device=") => {
-                let v = &other["--device=".len()..];
-                device = DeviceRequest::parse(v)?;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Ok(Cli { host, port, endpoint, device })
-}
-
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -194,14 +128,15 @@ async fn wait_for_shutdown_signal() {
 }
 
 fn main() {
-    let mut cli = match parse_args() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("dlengine: {e}");
-            std::process::exit(2);
-        }
-    };
-    let endpoint_path = cli.endpoint.take().unwrap_or_else(default_endpoint_path);
+    let cli = Cli::parse();
+    if cli.version {
+        println!("{}", engine::ENGINE_VERSION);
+        std::process::exit(0);
+    }
+    if let Some(Command::Predict(args)) = &cli.command {
+        std::process::exit(cli::run_predict(args));
+    }
+    let endpoint_path = cli.endpoint.clone().unwrap_or_else(default_endpoint_path);
     if let Err(e) = validate_endpoint_path(&endpoint_path) {
         eprintln!("dlengine: {e}");
         std::process::exit(2);
@@ -220,8 +155,9 @@ fn main() {
 }
 
 async fn async_main(cli: Cli, endpoint_path: PathBuf) {
-    let ip: std::net::IpAddr = cli.host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-    let addr = SocketAddr::new(ip, cli.port);
+    let (host, listen_port) = cli.listen;
+    let ip: std::net::IpAddr = host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let addr = SocketAddr::new(ip, cli.port.unwrap_or(listen_port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {

@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod decode;
 pub mod engine;
 pub mod err;

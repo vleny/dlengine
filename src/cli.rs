@@ -1,0 +1,459 @@
+//! One-shot inference CLI (`dlengine predict`) backed by the in-process engine.
+
+use crate::engine::{self, DeviceRequest, Engine, SourceInput};
+use crate::err::CErr;
+use crate::manifest::Task;
+use crate::pb;
+use crate::runtime;
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MODEL_ID: &str = "cli";
+const MAX_SOURCE_ITEMS: usize = engine::MAX_ITEMS;
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "jp2"];
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "dlengine",
+    version = "0.1.0",
+    disable_version_flag = true,
+    about = "Vleny inference engine (gRPC server) and one-shot inference CLI",
+    args_conflicts_with_subcommands = true,
+    after_help = "Run `dlengine predict --help` for one-shot inference options."
+)]
+pub struct Cli {
+    /// Server listen address `host:port` (loopback only).
+    #[arg(long, visible_alias = "addr", value_name = "HOST:PORT", default_value = "127.0.0.1:0", value_parser = parse_listen)]
+    pub listen: (String, u16),
+    /// Server listen port; overrides the port in --listen.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16))]
+    pub port: Option<u16>,
+    /// Absolute path of the endpoint descriptor to publish (server mode).
+    #[arg(long, value_name = "PATH")]
+    pub endpoint: Option<PathBuf>,
+    /// Execution device: auto, cpu, or cuda[:N].
+    #[arg(long, value_name = "DEVICE", default_value = "auto", value_parser = parse_device)]
+    pub device: DeviceRequest,
+    /// Print the engine version and exit.
+    #[arg(short = 'V', long)]
+    pub version: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run one-shot inference on images with a local .vlenym model
+    Predict(PredictArgs),
+}
+
+fn parse_device(s: &str) -> Result<DeviceRequest, String> {
+    DeviceRequest::parse(s)
+}
+
+fn parse_listen(s: &str) -> Result<(String, u16), String> {
+    let Some((host, port)) = s.rsplit_once(':') else {
+        return Err(format!("invalid listen address `{s}`: expected host:port"));
+    };
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.parse::<std::net::IpAddr>().is_err() {
+        return Err(format!("invalid listen host `{host}`: expected an IP address"));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid listen port `{port}`"))?;
+    Ok((host.to_string(), port))
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PredictArgs {
+    /// Path to a local .vlenym model package.
+    #[arg(short, long, value_name = "PATH")]
+    pub model: PathBuf,
+
+    /// Image files or directories (directories are scanned for images); repeatable.
+    #[arg(short, long, value_name = "PATH", required = true, action = clap::ArgAction::Append)]
+    pub source: Vec<PathBuf>,
+
+    /// Execution device: auto, cpu, or cuda[:N].
+    #[arg(long, value_name = "DEVICE", default_value = "auto", value_parser = parse_device)]
+    pub device: DeviceRequest,
+
+    /// Classification: return classes with score strictly greater than CONF.
+    /// Other tasks: confidence threshold. Default: model manifest value or engine default.
+    #[arg(long, value_name = "CONF", value_parser = parse_unit_interval)]
+    pub conf: Option<f64>,
+
+    /// NMS IoU threshold for detection, segmentation, obb and pose.
+    #[arg(long, value_name = "IOU", value_parser = parse_unit_interval)]
+    pub iou: Option<f64>,
+
+    /// Maximum number of detections per image.
+    #[arg(long, value_name = "N", value_parser = parse_positive_i64)]
+    pub max_det: Option<i64>,
+
+    /// Class-agnostic NMS (detection, segmentation, obb and pose). Bare flag means true.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+    pub agnostic_nms: Option<bool>,
+    /// Output structured JSON (aligned with the protocol InferResult) instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_unit_interval(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("`{s}` must be a finite number in [0, 1]"));
+    }
+    Ok(v)
+}
+
+fn parse_positive_i64(s: &str) -> Result<i64, String> {
+    let v: i64 = s.parse().map_err(|_| format!("`{s}` is not an integer"))?;
+    if v <= 0 {
+        return Err(format!("`{s}` must be a positive integer"));
+    }
+    Ok(v)
+}
+
+/// Build the inference params from explicitly provided CLI options.
+fn build_params(args: &PredictArgs) -> Vec<pb::Param> {
+    use crate::manifest::ParamValue;
+    let mut params = Vec::new();
+    if let Some(conf) = args.conf {
+        params.push(ParamValue::Number(conf).to_proto("conf_threshold"));
+    }
+    if let Some(iou) = args.iou {
+        params.push(ParamValue::Number(iou).to_proto("iou_threshold"));
+    }
+    if let Some(max_det) = args.max_det {
+        params.push(ParamValue::Integer(max_det).to_proto("max_det"));
+    }
+    if let Some(agnostic) = args.agnostic_nms {
+        params.push(ParamValue::Bool(agnostic).to_proto("agnostic_nms"));
+    }
+    params
+}
+
+/// Expand `--source` entries into an ordered image file list, scanning directories by suffix.
+fn expand_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for src in sources {
+        if src.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(src)
+                .map_err(|e| format!("cannot read source directory `{}`: {e}", src.display()))?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && has_image_extension(p))
+                .collect();
+            entries.sort();
+            if entries.is_empty() {
+                return Err(format!("source directory `{}` contains no images", src.display()));
+            }
+            out.extend(entries);
+        } else if src.is_file() {
+            out.push(src.clone());
+        } else {
+            return Err(format!("source `{}` does not exist", src.display()));
+        }
+    }
+    if out.is_empty() {
+        return Err("no input images: pass at least one --source".to_string());
+    }
+    if out.len() > MAX_SOURCE_ITEMS {
+        return Err(format!(
+            "too many input images ({}); at most {MAX_SOURCE_ITEMS} per run",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn has_image_extension(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.as_str()))
+}
+
+struct InferOutcome {
+    model: engine::ModelResponse,
+    task: Task,
+    files: Vec<PathBuf>,
+    result: pb::InferResult,
+}
+
+fn run_predict_inner(args: &PredictArgs) -> Result<InferOutcome, String> {
+    if !args.model.is_file() {
+        return Err(format!("model package `{}` does not exist", args.model.display()));
+    }
+    let files = expand_sources(&args.source)?;
+
+    // One-shot run: keep the engine state private and clean it up on exit.
+    let tmp = tempfile::Builder::new()
+        .prefix("dlengine-cli-")
+        .tempdir()
+        .map_err(|e| format!("cannot create temporary state directory: {e}"))?;
+    runtime::prepare_cuda_environment();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start async runtime: {e}"))?;
+    let outcome = rt.block_on(run_async(args, files, tmp.path().to_path_buf()));
+    drop(rt);
+    drop(tmp);
+    outcome
+}
+
+async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) -> Result<InferOutcome, String> {
+    let engine = Engine::new_with_device_and_store(args.device, state_dir);
+    let model_path = args.model.to_string_lossy().into_owned();
+    let model = {
+        let engine = engine.clone();
+        tokio::task::spawn_blocking(move || engine.register_model(MODEL_ID, SourceInput::Path(model_path)))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+            .map_err(|e| e.to_string())?
+    };
+    let task = model.task_type;
+
+    let mut items = Vec::with_capacity(files.len());
+    for path in &files {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
+        if data.len() as u64 > engine::MAX_ITEM_PAYLOAD_BYTES {
+            return Err(format!("image `{}` exceeds the 128 MiB payload limit", path.display()));
+        }
+        items.push(pb::InferItem {
+            frame: None,
+            payload: Some(pb::PixelPayload {
+                storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format: None })),
+            }),
+        });
+    }
+    let req = pb::InferRequest {
+        model_id: MODEL_ID.to_string(),
+        sha256: None,
+        request_id: None,
+        params: build_params(args),
+        items,
+    };
+
+    let result = {
+        let engine = engine.clone();
+        tokio::task::spawn_blocking(move || {
+            engine::execute_prepared(&engine, &req, "", false, false, Instant::now())
+                .map(|(result, _lease)| result)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+        .map_err(|e| describe_error(&e))?
+    };
+    Ok(InferOutcome { model, task, files, result })
+}
+
+fn describe_error(e: &CErr) -> String {
+    let mut msg = format!("{}: {}", e.code.proto().as_str_name(), e.message);
+    if let Some(p) = &e.field_path {
+        msg.push_str(&format!(" (field `{p}`)"));
+    }
+    msg
+}
+
+// ---------------- output ----------------
+
+#[derive(Serialize)]
+struct JsonOutput<'a> {
+    model: JsonModel<'a>,
+    results: Vec<JsonItem<'a>>,
+    timing: JsonTiming,
+}
+
+#[derive(Serialize)]
+struct JsonModel<'a> {
+    family: &'a str,
+    task: &'a str,
+    sha256: &'a str,
+    profile_version: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonItem<'a> {
+    source: String,
+    detections: Vec<JsonDetection<'a>>,
+    scores: Vec<JsonScore<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonDetection<'a> {
+    class_id: i32,
+    label: &'a str,
+    score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bbox: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quad: Option<[f32; 8]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    keypoints: Vec<JsonKeypoint<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask_rle: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JsonKeypoint<'a> {
+    name: &'a str,
+    x: f32,
+    y: f32,
+    visibility: f32,
+}
+
+#[derive(Serialize)]
+struct JsonScore<'a> {
+    class_id: i32,
+    label: &'a str,
+    score: f32,
+}
+
+#[derive(Serialize)]
+struct JsonTiming {
+    total_ns: u64,
+    wait_ns: u64,
+    preprocess_ns: u64,
+    infer_ns: u64,
+    postprocess_ns: u64,
+}
+
+fn json_item<'a>(file: &Path, item: &'a pb::ItemResult) -> JsonItem<'a> {
+    JsonItem {
+        source: file.to_string_lossy().into_owned(),
+        detections: item
+            .detections
+            .iter()
+            .map(|d| JsonDetection {
+                class_id: d.class_id,
+                label: &d.label,
+                score: d.score,
+                bbox: d.bbox.map(|b| [b.x1, b.y1, b.x2, b.y2]),
+                quad: d.quad.map(|q| [q.x1, q.y1, q.x2, q.y2, q.x3, q.y3, q.x4, q.y4]),
+                keypoints: d
+                    .keypoints
+                    .iter()
+                    .map(|k| JsonKeypoint { name: &k.name, x: k.x, y: k.y, visibility: k.visibility })
+                    .collect(),
+                mask_rle: if d.mask_rle.is_empty() { None } else { Some(hex::encode(&d.mask_rle)) },
+            })
+            .collect(),
+        scores: item
+            .scores
+            .iter()
+            .map(|s| JsonScore { class_id: s.class_id, label: &s.label, score: s.score })
+            .collect(),
+    }
+}
+
+fn print_json(outcome: &InferOutcome) {
+    let timing = outcome.result.timing.as_ref();
+    let doc = JsonOutput {
+        model: JsonModel {
+            family: &outcome.model.family,
+            task: outcome.task.as_str(),
+            sha256: &outcome.model.sha256,
+            profile_version: &outcome.model.profile_version,
+        },
+        results: outcome
+            .files
+            .iter()
+            .zip(outcome.result.results.iter())
+            .map(|(f, item)| json_item(f, item))
+            .collect(),
+        timing: JsonTiming {
+            total_ns: timing.map_or(0, |t| t.total_ns),
+            wait_ns: timing.map_or(0, |t| t.wait_ns),
+            preprocess_ns: timing.map_or(0, |t| t.preprocess_ns),
+            infer_ns: timing.map_or(0, |t| t.infer_ns),
+            postprocess_ns: timing.map_or(0, |t| t.postprocess_ns),
+        },
+    };
+    match serde_json::to_string_pretty(&doc) {
+        Ok(s) => println!("{s}"),
+        Err(e) => eprintln!("dlengine: cannot serialize JSON output: {e}"),
+    }
+}
+
+fn print_text(outcome: &InferOutcome) {
+    println!(
+        "model: family={} task={} profile_version={} sha256={}",
+        outcome.model.family,
+        outcome.task.as_str(),
+        outcome.model.profile_version,
+        outcome.model.sha256
+    );
+    for (file, item) in outcome.files.iter().zip(outcome.result.results.iter()) {
+        println!("{}:", file.display());
+        if outcome.task == Task::Classification {
+            if item.scores.is_empty() {
+                println!("  (no classes above threshold)");
+            }
+            for s in &item.scores {
+                println!("  [{}] {} score={:.4}", s.class_id, s.label, s.score);
+            }
+            continue;
+        }
+        if item.detections.is_empty() {
+            println!("  (no detections)");
+        }
+        for d in &item.detections {
+            let mut line = format!("  [{}] {} score={:.4}", d.class_id, d.label, d.score);
+            if let Some(b) = &d.bbox {
+                line.push_str(&format!(" bbox=[{:.2},{:.2},{:.2},{:.2}]", b.x1, b.y1, b.x2, b.y2));
+            }
+            if let Some(q) = &d.quad {
+                line.push_str(&format!(
+                    " quad=[{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}]",
+                    q.x1, q.y1, q.x2, q.y2, q.x3, q.y3, q.x4, q.y4
+                ));
+            }
+            if !d.keypoints.is_empty() {
+                let kps: Vec<String> = d
+                    .keypoints
+                    .iter()
+                    .map(|k| format!("{}:({:.2},{:.2},{:.2})", k.name, k.x, k.y, k.visibility))
+                    .collect();
+                line.push_str(&format!(" keypoints=[{}]", kps.join(", ")));
+            }
+            if !d.mask_rle.is_empty() {
+                line.push_str(&format!(" mask_rle_bytes={}", d.mask_rle.len()));
+            }
+            println!("{line}");
+        }
+    }
+    if let Some(t) = &outcome.result.timing {
+        println!(
+            "timing: total={:.2}ms preprocess={:.2}ms infer={:.2}ms postprocess={:.2}ms",
+            t.total_ns as f64 / 1e6,
+            t.preprocess_ns as f64 / 1e6,
+            t.infer_ns as f64 / 1e6,
+            t.postprocess_ns as f64 / 1e6
+        );
+    }
+}
+
+/// Run the `predict` subcommand and return the process exit code.
+pub fn run_predict(args: &PredictArgs) -> i32 {
+    match run_predict_inner(args) {
+        Ok(outcome) => {
+            if args.json {
+                print_json(&outcome);
+            } else {
+                print_text(&outcome);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("dlengine: {e}");
+            1
+        }
+    }
+}

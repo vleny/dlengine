@@ -168,16 +168,40 @@ just build
 
 ### 命令行
 
+单可执行文件 `dlengine`，使用 clap 严格解析：未知参数、缺少必填参数、重复参数或取值非法均以 stderr 报错并 exit 2。
+
+**Server 模式**（默认，无子命令）：
+
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `--listen HOST:PORT`（别名 `--addr`） | `127.0.0.1:0` | 按最后一个 `:` 拆分；host 解析失败静默回落 `127.0.0.1`，缺 `:` 或端口非法按 0 处理 |
-| `--port PORT` | `0` | 非法值按 0 |
+| `--listen HOST:PORT`（别名 `--addr`） | `127.0.0.1:0` | 按最后一个 `:` 拆分；host 须为合法 IP（IPv6 可写 `[::1]:PORT`），缺 `:` 或端口非法 exit 2 |
+| `--port PORT` | 取 `--listen` 中的端口 | 须为 0–65535；与 `--listen` 同时给出时以 `--port` 为准 |
 | `--endpoint PATH` | 见环境变量 | 必须为绝对路径，否则 stderr 报错并 exit 2 |
-| `--device auto\|cpu\|cuda[:N]`（也接受 `--device=...`） | `auto` | 非法值 stderr 报错并 exit 2 |
-| `--version` | – | 打印 `dlengine-0.1.0`，exit 0 |
-| `--help`、`-h` | – | 打印用法行，exit 0 |
+| `--device auto\|cpu\|cuda[:N]` | `auto` | 非法值 stderr 报错并 exit 2 |
+| `--version`、`-V` | – | 打印 `dlengine-0.1.0`，exit 0 |
+| `--help`、`-h` | – | 打印用法，exit 0 |
 
-未知参数静默忽略。`--listen` 与 `--port` 写入同一端口值，后出现者生效。
+**Predict 子命令**（一次性推理）：进程内创建引擎，直接加载本地 `.vlenym` 推理后退出，不依赖 server、不读写端点文件与持久化状态目录（使用临时 state_dir 并在退出时清理）。
+
+```bash
+dlengine predict -m /path/model.vlenym -s /path/img.png --device cpu --conf 0.5 --json
+dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `-m`、`--model PATH` | 必填 | 本地 `.vlenym` 模型包 |
+| `-s`、`--source PATH` | 必填，可重复 | 图像文件或目录；目录不递归，扫描 `jpg/jpeg/png/webp/bmp/tif/tiff/jp2` 并按路径排序，空目录报错；多图按顺序作为一次请求的多个 item，最多 64 张 |
+| `--device auto\|cpu\|cuda[:N]` | `auto` | 同 server 模式 |
+| `--conf CONF` | manifest 或引擎默认 | 有限数 ∈[0,1]；classification 返回分数严格大于阈值的全部类别，其余任务为置信度阈值 |
+| `--iou IOU` | manifest 或 `0.5` | 有限数 ∈[0,1]；detection/segmentation/obb/pose 的 NMS IoU 阈值 |
+| `--max-det N` | manifest 或 `1000` | 正整数，每图最大结果数 |
+| `--agnostic-nms [BOOL]` | manifest 或 `false` | 类无关 NMS；裸写视为 `true`，也可写 `--agnostic-nms false` |
+| `--json` | 关 | 输出 JSON：`model`（family/task/sha256/profile_version）、`results`（每图 `source`、`detections`/`scores`，`mask_rle` 为十六进制字符串）、`timing`（纳秒） |
+
+- 未显式传入的推理参数按引擎优先级生效：请求参数 > manifest `inference.params` > 引擎默认；classification 传入 `conf` 以外的参数由引擎报 `BAD_INPUT`。
+- 默认文本输出：模型信息、逐图结果（`bbox`/`quad`/`keypoints`，`mask_rle` 只显示字节数）与总耗时（ms）。
+- 退出码：0 成功；1 模型/图像/推理错误（stderr `dlengine: ...`）；2 参数错误。
 
 ### 环境变量
 
@@ -229,9 +253,9 @@ just build
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；Ctrl-C / SIGTERM 优雅退出（删除端点文件） |
-| 2 | 参数/设备非法；端点路径非绝对路径（stderr `dlengine: ...`） |
-| 1 | 绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；服务错误 |
+| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功 |
+| 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（stderr `dlengine: ...`） |
+| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；服务错误 |
 
 ### 错误码与 gRPC 状态
 

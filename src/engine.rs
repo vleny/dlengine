@@ -315,7 +315,10 @@ impl Engine {
     }
 
     pub fn new_with_device(device_request: DeviceRequest) -> Arc<Engine> {
-        let store_dir = default_store_dir();
+        Self::new_with_device_and_store(device_request, default_store_dir())
+    }
+
+    pub fn new_with_device_and_store(device_request: DeviceRequest, store_dir: PathBuf) -> Arc<Engine> {
         let _ = std::fs::create_dir_all(store_dir.join("models"));
         let max_resident = std::env::var("VLENY_MAX_RESIDENT_MODELS")
             .ok()
