@@ -250,3 +250,87 @@ pub fn acquire(state_dir: &Path, endpoint: &Path) -> Result<InstanceLock, String
 
     Ok(InstanceLock { _state: state, _endpoint: endpoint_file })
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeState {
+    /// Lock file is missing or not locked: no live instance holds it.
+    Free,
+    /// Another process holds the lock.
+    Held,
+}
+
+/// Open an existing lock file without creating it and check whether it is currently held.
+fn probe_lock(path: &Path) -> Result<ProbeState, String> {
+    if !path.exists() {
+        return Ok(ProbeState::Free);
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ProbeState::Free),
+        Err(e) => return Err(format!("cannot open lock file `{}`: {e}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            // Release immediately; the probe must not keep the lock.
+            drop(file);
+            Ok(ProbeState::Free)
+        }
+        Err(TryLockError::WouldBlock) => Ok(ProbeState::Held),
+        Err(TryLockError::Error(e)) => Err(format!("cannot lock `{}`: {e}", path.display())),
+    }
+}
+
+/// Read-only probe for `dlengine doctor`: report whether another live instance holds the state
+/// directory lock or the endpoint lock, without creating directories, lock files or descriptors.
+/// Returns the same holder description as `acquire` when a lock is held.
+pub fn probe(state_dir: &Path, endpoint: &Path) -> Result<(), String> {
+    if state_dir.is_dir() {
+        let state_dir = canonical_dir(state_dir);
+        let state_lock_path = lock_path_for_state(&state_dir);
+        let owner_path = owner_path_for_state(&state_dir);
+        if probe_lock(&state_lock_path)? == ProbeState::Held {
+            return Err(format!(
+                "another dlengine instance is already using state directory `{}` ({}); \
+                 use a different VLENY_ENGINE_STATE_DIR and --endpoint to run multiple instances",
+                display_path(&state_dir),
+                describe_state_holder(&owner_path),
+            ));
+        }
+    }
+    let endpoint_name = endpoint
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| format!("invalid endpoint path `{}`: missing file name", endpoint.display()))?;
+    let endpoint_parent = endpoint
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if endpoint_parent.is_dir() {
+        let endpoint_abs = canonical_dir(endpoint_parent).join(endpoint_name);
+        let lock_path = lock_path_for_endpoint(&endpoint_abs)?;
+        if probe_lock(&lock_path)? == ProbeState::Held {
+            return Err(format!(
+                "another dlengine instance is already using endpoint `{}` ({}); \
+                 use a different --endpoint and VLENY_ENGINE_STATE_DIR to run multiple instances",
+                display_path(&endpoint_abs),
+                describe_endpoint_holder(&endpoint_abs),
+            ));
+        }
+    }
+    Ok(())
+}

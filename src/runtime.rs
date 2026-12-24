@@ -224,6 +224,20 @@ fn ort_library_path() -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Resolve the ONNX Runtime library path using the same lookup order as session creation:
+/// `VLENY_ORT_DYLIB_PATH` / `ORT_DYLIB_PATH`, then `VLENY_ORT_DYLIB_SEARCH_PATH`, then the
+/// executable's directory, then the system search order (bare library name).
+pub fn resolve_ort_library_path() -> PathBuf {
+    ort_library_path()
+}
+
+/// Load and initialize the ONNX Runtime environment once, reporting any failure. Used by
+/// diagnostics (`dlengine doctor`) to verify the library resolves and loads without creating
+/// any session.
+pub fn probe_ort_environment() -> Result<(), String> {
+    environment().map(|_| ())
+}
+
 fn environment() -> Result<Environment, String> {
     static ENV: Mutex<Option<Environment>> = Mutex::new(None);
     let mut env = ENV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
