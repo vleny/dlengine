@@ -263,6 +263,21 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 - 引擎未运行或无法连接时 stderr 输出 `dlengine: ...` 并以 exit 1 退出（端点文件不存在、描述符非法、连接失败、RPC 错误分别给出不同提示）。
 - 退出码：0 查询成功；1 端点文件缺失/非法、连接失败、RPC 错误或输出写入失败；2 参数错误（含 `--endpoint`/环境变量端点路径非绝对路径）。
 
+**Pack 子命令**（离线打包）：把一个本地 ONNX 模型与 `manifest.json` 打成规范的 `.vlenym` 包——`model.onnx` 以 ZSTD 压缩、`manifest.json` 原样存入；打包前校验 manifest 的 `model.sha256` 必须与 ONNX 实际 SHA-256 一致（不一致时报告两个值并失败），打包后用与 `LoadModel` 相同的 `load_package` 校验生成字节，确保产物可直接加载。完全离线，不加载 ONNX Runtime。
+
+```bash
+dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/model.vlenym
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--onnx PATH` | 必填 | 本地 ONNX 模型文件，嵌入为 `model.onnx`（≤4 GiB） |
+| `--manifest PATH` | 必填 | 本地 `manifest.json`（≤16 MiB），其中 `model.sha256` 必须等于 ONNX 实际 SHA-256 |
+| `-o`、`--output PATH` | 必填 | 输出 `.vlenym` 路径；不能与 `--onnx`/`--manifest` 相同；先写临时文件再原子改名 |
+
+- 成功时 stdout 输出生成文件路径、字节数与 `model.onnx` SHA-256；失败时 stderr 输出 `dlengine: <原因>`（manifest 非法、SHA-256 不一致、包校验失败、IO 失败等）。
+- 退出码：0 打包成功；1 校验/IO 失败；2 参数错误。
+
 ### 环境变量
 
 | 变量 | 默认 / 取值 | 说明 |
@@ -319,9 +334,9 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过；`doctor` 无失败项；`status` 查询成功 |
+| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过；`doctor` 无失败项；`status` 查询成功；`pack` 打包成功 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（server 与 `status` 均适用，stderr `dlengine: ...`） |
-| 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；`doctor` 发现失败项；`status` 端点缺失/连接或 RPC 失败；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
+| 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；`doctor` 发现失败项；`status` 端点缺失/连接或 RPC 失败；`pack` 校验或写入失败；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
 
 ### 错误码与 gRPC 状态
 

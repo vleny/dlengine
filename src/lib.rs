@@ -11,6 +11,7 @@ pub mod inspect;
 pub mod instance;
 pub mod manifest;
 pub mod onnx_check;
+pub mod pack;
 pub mod proto;
 pub mod runtime;
 pub mod service;
