@@ -15,6 +15,7 @@ pub mod proto;
 pub mod runtime;
 pub mod service;
 pub mod shm;
+pub mod status;
 pub mod vlenym;
 
 pub use proto::dl::engine::v1 as pb;
