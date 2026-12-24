@@ -236,8 +236,10 @@ fn main() {
         println!("{}", engine::ENGINE_VERSION);
         std::process::exit(0);
     }
-    if let Some(Command::Predict(args)) = &cli.command {
-        std::process::exit(cli::run_predict(args));
+    match &cli.command {
+        Some(Command::Predict(args)) => std::process::exit(cli::run_predict(args)),
+        Some(Command::Inspect(args)) => std::process::exit(dlengine::inspect::run(args)),
+        None => {}
     }
     let endpoint_path = match cli.endpoint.clone() {
         Some(p) => p,
