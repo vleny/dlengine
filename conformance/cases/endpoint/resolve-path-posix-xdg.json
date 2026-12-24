@@ -1,0 +1,18 @@
+{
+  "id": "resolve-path-posix-xdg",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {
+      "XDG_RUNTIME_DIR": "/run/user/1000"
+    }
+  },
+  "expect": {
+    "result": {
+      "path": "/run/user/1000/vleny/engine-endpoint.json"
+    }
+  }
+}

@@ -41,142 +41,151 @@ fn valid_entry_name(name: &str) -> bool {
     true
 }
 
-impl Container {
-    /// Open the ZIP container and validate the entry list (both InspectModel and LoadModel).
-    pub fn open(data: Vec<u8>) -> CResult<Self> {
-        let archive = zip::ZipArchive::new(Cursor::new(data))
-            .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))?;
-        if archive.has_duplicate_names() {
-            return Err(CErr::package("package", "archive contains duplicate entry names"));
+/// Validate an archive entry name: directory entries (trailing `/`) are checked without the
+/// trailing separator so `extra/` is accepted while `extra//`, `extra/./` and `extra/../` are not.
+fn valid_zip_entry_name(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        if let Some(stripped) = name.strip_suffix('/') {
+            return valid_entry_name(stripped);
         }
-        let n = archive.len();
-        let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
-        let mut seen_raw: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for idx in 0..n {
-            let e = archive
-                .by_index_data(idx)
-                .map_err(|e| CErr::package("package", format!("cannot read ZIP entry: {e}")))?;
-            let raw = e.name_raw().to_vec();
-            if !seen_raw.insert(raw.clone()) {
-                return Err(CErr::package("package", "archive contains duplicate entry names"));
-            }
-            let name = std::str::from_utf8(&raw)
-                .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
-                .to_string();
-            let is_symlink = e.is_symlink();
-            if e.is_dir() {
-                // Directory entries are ignored (do not count as files), but their names still
-                // must obey the entry-name rules and not hide path traversal or reserved names.
-                if !valid_entry_name(&name) {
-                    return Err(CErr::package("package", format!("invalid entry name `{name}`")));
-                }
-                continue;
-            }
-            if name != "model.onnx" && name != "manifest.json" && !name.starts_with("extra/") {
-                return Err(CErr::package("package", format!("undefined top-level entry `{name}`")));
-            }
-            if !valid_entry_name(&name) {
-                return Err(CErr::package("package", format!("invalid entry name `{name}`")));
-            }
-            if is_symlink {
-                return Err(CErr::package("package", format!("entry `{name}` is a symbolic link")));
-            }
-            if e.encrypted() {
-                return Err(CErr::package("package", format!("entry `{name}` is encrypted")));
-            }
-            let method = match e.compression() {
-                CompressionMethod::Stored => 0u16,
-                CompressionMethod::Deflated => 8u16,
-                CompressionMethod::Zstd => 93u16,
-                other => {
-                    return Err(CErr::package(
-                        "package",
-                        format!("entry `{name}` uses unsupported compression method {other:?}"),
-                    ))
-                }
-            };
-            check_declared_size(&name, e.size())?;
-            entries.insert(
-                name,
-                EntryMeta { index: idx, method, encrypted: e.encrypted(), is_symlink, is_dir: false },
-            );
-        }
-        if !entries.contains_key("model.onnx") {
-            return Err(CErr::package("package", "missing required entry `model.onnx`"));
-        }
-        if !entries.contains_key("manifest.json") {
-            return Err(CErr::package("package", "missing required entry `manifest.json`"));
-        }
-        // methods per entry kind
-        if entries["model.onnx"].method != 93 {
-            return Err(CErr::package("package", "`model.onnx` must use ZSTD compression"));
-        }
-        for (name, meta) in &entries {
-            if matches!(meta.method, 0 | 8 | 93) {
-                continue;
-            }
-            return Err(CErr::package(
-                "package",
-                format!("entry `{name}` uses unsupported compression method {}", meta.method),
-            ));
-        }
-        Ok(Self { entries, archive })
     }
+    valid_entry_name(name)
+}
 
-    /// InspectModel path: entry-name rules only; compression methods and encryption are not checked.
-    pub fn open_inspect(data: Vec<u8>) -> CResult<Self> {
-        // Accept any compression method for inspect, so filter out errors raised by the strict open.
-        let archive = zip::ZipArchive::new(Cursor::new(data))
-            .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))?;
-        if archive.has_duplicate_names() {
+fn top_level_allowed(name: &str) -> bool {
+    name == "model.onnx" || name == "manifest.json" || name.starts_with("extra/")
+}
+
+struct RawEntry {
+    idx: usize,
+    name: String,
+    method: CompressionMethod,
+    encrypted: bool,
+    is_symlink: bool,
+    size: u64,
+}
+
+type ZipCursor = zip::ZipArchive<Cursor<Vec<u8>>>;
+
+/// Shared entry-list validation for `open` (LoadModel) and `open_inspect` (InspectModel):
+/// duplicate names, UTF-8 names, §2 path rules, top-level whitelist and required entries.
+/// Directory entries are validated for naming and then ignored.
+fn read_entry_list(data: Vec<u8>) -> CResult<(ZipCursor, Vec<RawEntry>)> {
+    let archive = zip::ZipArchive::new(Cursor::new(data))
+        .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))?;
+    if archive.has_duplicate_names() {
+        return Err(CErr::package("package", "archive contains duplicate entry names"));
+    }
+    let n = archive.len();
+    let mut entries: Vec<RawEntry> = Vec::with_capacity(n);
+    let mut seen_raw: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    for idx in 0..n {
+        let e = archive
+            .by_index_data(idx)
+            .map_err(|e| CErr::package("package", format!("cannot read ZIP entry: {e}")))?;
+        let raw = e.name_raw().to_vec();
+        if !seen_raw.insert(raw.clone()) {
             return Err(CErr::package("package", "archive contains duplicate entry names"));
         }
-        let n = archive.len();
+        let name = std::str::from_utf8(&raw)
+            .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
+            .to_string();
+        let is_dir = e.is_dir();
+        if !valid_zip_entry_name(&name, is_dir) {
+            return Err(CErr::package("package", format!("invalid entry name `{name}`")));
+        }
+        if is_dir {
+            // Directory entries are ignored (do not count as files).
+            continue;
+        }
+        if !top_level_allowed(&name) {
+            return Err(CErr::package("package", format!("undefined top-level entry `{name}`")));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(CErr::package("package", "archive contains duplicate entry names"));
+        }
+        entries.push(RawEntry {
+            idx,
+            name,
+            method: e.compression(),
+            encrypted: e.encrypted(),
+            is_symlink: e.is_symlink(),
+            size: e.size(),
+        });
+    }
+    if !entries.iter().any(|e| e.name == "model.onnx") {
+        return Err(CErr::package("package", "missing required entry `model.onnx`"));
+    }
+    if !entries.iter().any(|e| e.name == "manifest.json") {
+        return Err(CErr::package("package", "missing required entry `manifest.json`"));
+    }
+    Ok((archive, entries))
+}
+
+fn method_id(method: CompressionMethod) -> Option<u16> {
+    match method {
+        CompressionMethod::Stored => Some(0),
+        CompressionMethod::Deflated => Some(8),
+        CompressionMethod::Zstd => Some(93),
+        _ => None,
+    }
+}
+
+impl Container {
+    /// LoadModel path: strict container validation (entry list, methods, encryption, symlink,
+    /// declared sizes, `model.onnx` must be ZSTD).
+    pub fn open(data: Vec<u8>) -> CResult<Self> {
+        let (archive, raw_entries) = read_entry_list(data)?;
         let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
-        let mut seen_raw: BTreeSet<Vec<u8>> = BTreeSet::new();
-        for idx in 0..n {
-            let e = archive
-                .by_index_data(idx)
-                .map_err(|e| CErr::package("package", format!("cannot read ZIP entry: {e}")))?;
-            let raw = e.name_raw().to_vec();
-            if !seen_raw.insert(raw.clone()) {
-                return Err(CErr::package("package", "archive contains duplicate entry names"));
+        for r in raw_entries {
+            if r.is_symlink {
+                return Err(CErr::package("package", format!("entry `{}` is a symbolic link", r.name)));
             }
-            let name = std::str::from_utf8(&raw)
-                .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
-                .to_string();
-            if e.is_dir() {
-                if !valid_entry_name(&name) {
-                    return Err(CErr::package("package", format!("invalid entry name `{name}`")));
-                }
-                continue;
+            if r.encrypted {
+                return Err(CErr::package("package", format!("entry `{}` is encrypted", r.name)));
             }
-            if name != "model.onnx" && name != "manifest.json" && !name.starts_with("extra/") {
-                return Err(CErr::package("package", format!("undefined top-level entry `{name}`")));
-            }
-            if !valid_entry_name(&name) {
-                return Err(CErr::package("package", format!("invalid entry name `{name}`")));
-            }
-            if e.is_symlink() {
-                return Err(CErr::package("package", format!("entry `{name}` is a symbolic link")));
-            }
-            check_declared_size(&name, e.size())?;
+            let Some(method) = method_id(r.method) else {
+                return Err(CErr::package(
+                    "package",
+                    format!("entry `{}` uses unsupported compression method {:?}", r.name, r.method),
+                ));
+            };
+            check_declared_size(&r.name, r.size)?;
             entries.insert(
-                name,
+                r.name,
                 EntryMeta {
-                    index: idx,
-                    method: 0,
-                    encrypted: e.encrypted(),
-                    is_symlink: false,
+                    index: r.idx,
+                    method,
+                    encrypted: r.encrypted,
+                    is_symlink: r.is_symlink,
                     is_dir: false,
                 },
             );
         }
-        if !entries.contains_key("model.onnx") {
-            return Err(CErr::package("package", "missing required entry `model.onnx`"));
+        if entries["model.onnx"].method != 93 {
+            return Err(CErr::package("package", "`model.onnx` must use ZSTD compression"));
         }
-        if !entries.contains_key("manifest.json") {
-            return Err(CErr::package("package", "missing required entry `manifest.json`"));
+        Ok(Self { entries, archive })
+    }
+
+    /// InspectModel path (§2.8 upper bound): entry list and §2 path rules only. Compression
+    /// methods, encryption, symlinks and declared sizes of `model.onnx` / `extra/*` are not
+    /// checked; `manifest.json` readability, CRC and JSON are checked by `inspect_package`.
+    pub fn open_inspect(data: Vec<u8>) -> CResult<Self> {
+        let (archive, raw_entries) = read_entry_list(data)?;
+        let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
+        for r in raw_entries {
+            entries.insert(
+                r.name,
+                EntryMeta {
+                    index: r.idx,
+                    method: method_id(r.method).unwrap_or(0),
+                    encrypted: r.encrypted,
+                    is_symlink: r.is_symlink,
+                    is_dir: false,
+                },
+            );
         }
         Ok(Self { entries, archive })
     }

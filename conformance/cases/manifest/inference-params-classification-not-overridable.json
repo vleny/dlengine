@@ -1,0 +1,54 @@
+{
+  "id": "inference-params-classification-not-overridable",
+  "category": "manifest",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "classification",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "scores",
+            "name": "logits"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 224,
+          "width": 224,
+          "color_format": "RGB"
+        },
+        "labels": [
+          "a"
+        ]
+      },
+      "inference": {
+        "params": {
+          "conf_threshold": 0.5
+        }
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "inference.params.conf_threshold"
+    }
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "id": "validate-pose-valid",
+  "category": "manifest",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov11",
+      "task_type": "pose",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "pose_detections",
+            "name": "out"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 640,
+          "width": 640,
+          "color_format": "RGB"
+        },
+        "labels": [
+          "person"
+        ],
+        "keypoint_names": [
+          "nose",
+          "left_wrist",
+          "right_wrist"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "family": "yolov11",
+      "task_type": "pose",
+      "profile_version": "1.0",
+      "input_roles": [
+        "image"
+      ],
+      "output_roles": [
+        "pose_detections"
+      ],
+      "inference_present": false,
+      "profile": "yolov11-pose",
+      "effective_params": {
+        "conf_threshold": 0.25,
+        "iou_threshold": 0.5,
+        "max_det": 1000,
+        "agnostic_nms": false
+      }
+    }
+  }
+}

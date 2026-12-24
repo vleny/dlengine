@@ -1,0 +1,16 @@
+{
+  "id": "resolve-path-windows-missing-localappdata",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "windows",
+    "env": {}
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PATH_INVALID",
+      "field_path": "path"
+    }
+  }
+}

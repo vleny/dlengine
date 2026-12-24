@@ -1,0 +1,21 @@
+{
+  "id": "encode-all-zeros",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "encode",
+    "width": 2,
+    "height": 2,
+    "mask": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "expect": {
+    "result": {
+      "mask_rle_hex": "04"
+    }
+  }
+}

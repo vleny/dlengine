@@ -1,0 +1,17 @@
+{
+  "id": "decode-varint-overflow-11-bytes",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "ffffffffffffffffffffff01"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_VARINT_OVERFLOW",
+      "field_path": "mask_rle"
+    }
+  }
+}

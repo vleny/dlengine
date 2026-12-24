@@ -1,0 +1,43 @@
+{
+  "id": "decode-profile-data-invalid",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 30,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a"
+      ]
+    },
+    "width": 640,
+    "height": 480,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          5,
+          1
+        ],
+        "data": [
+          140,
+          140,
+          80,
+          40,
+          0.9
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "profile_data.input.height"
+    }
+  }
+}

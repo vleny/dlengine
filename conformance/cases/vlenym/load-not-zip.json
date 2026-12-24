@@ -1,0 +1,15 @@
+{
+  "id": "load-not-zip",
+  "category": "vlenym",
+  "spec_version": "1.0",
+  "input": {
+    "op": "load_model",
+    "package_hex": "6e6f74617a6970"
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "package"
+    }
+  }
+}

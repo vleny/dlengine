@@ -1,0 +1,22 @@
+{
+  "id": "bbox-out-of-bounds",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "bbox",
+    "width": 10,
+    "height": 10,
+    "bbox": [
+      1,
+      2,
+      11,
+      6
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "COORDINATE_OUT_OF_BOUNDS",
+      "field_path": "bbox"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "ca-cert-stat-group-writable",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_ca_cert_stat",
+    "platform": "posix",
+    "ca_cert_path": "/etc/ssl/ca.pem",
+    "expected_uid": 1000,
+    "stat": {
+      "is_regular": true,
+      "is_symlink": false,
+      "mode": 436,
+      "owner_uid": 1000
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_TLS_INVALID",
+      "field_path": "ca_cert_path"
+    }
+  }
+}

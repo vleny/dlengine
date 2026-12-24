@@ -1,0 +1,22 @@
+{
+  "id": "resize-opencv-2x2-to-4x4",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "resize_opencv",
+    "width": 2,
+    "height": 2,
+    "color_format": "GRAY",
+    "pixels_hex": "0064c8ff",
+    "target_width": 4,
+    "target_height": 4
+  },
+  "expect": {
+    "result": {
+      "width": 4,
+      "height": 4,
+      "color_format": "GRAY",
+      "pixels_hex": "00194b643248758b96a7c8d8c8d6f1ff"
+    }
+  }
+}

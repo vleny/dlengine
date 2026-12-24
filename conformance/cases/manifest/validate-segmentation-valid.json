@@ -1,0 +1,70 @@
+{
+  "id": "validate-segmentation-valid",
+  "category": "manifest",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "segmentation",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "detections",
+            "name": "d"
+          },
+          {
+            "role": "prototypes",
+            "name": "p"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 640,
+          "width": 640,
+          "color_format": "RGB"
+        },
+        "labels": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "family": "yolov8",
+      "task_type": "segmentation",
+      "profile_version": "1.0",
+      "input_roles": [
+        "image"
+      ],
+      "output_roles": [
+        "detections",
+        "prototypes"
+      ],
+      "inference_present": false,
+      "profile": "yolov8-segmentation",
+      "effective_params": {
+        "conf_threshold": 0.25,
+        "iou_threshold": 0.5,
+        "max_det": 1000,
+        "agnostic_nms": false
+      }
+    }
+  }
+}

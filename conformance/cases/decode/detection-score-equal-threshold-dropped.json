@@ -1,0 +1,53 @@
+{
+  "id": "detection-score-equal-threshold-dropped",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 640,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          2
+        ],
+        "data": [
+          100,
+          200,
+          100,
+          200,
+          80,
+          80,
+          40,
+          40,
+          0.5,
+          0.4,
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "params": {
+      "conf_threshold": 0.5
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": []
+    }
+  }
+}

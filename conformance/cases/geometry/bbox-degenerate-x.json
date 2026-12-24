@@ -1,0 +1,22 @@
+{
+  "id": "bbox-degenerate-x",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "bbox",
+    "width": 10,
+    "height": 10,
+    "bbox": [
+      2,
+      1,
+      2,
+      5
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "GEOMETRY_INVALID",
+      "field_path": "bbox"
+    }
+  }
+}

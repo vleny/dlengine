@@ -1,0 +1,54 @@
+{
+  "id": "polygon-hole-outside",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "polygon",
+    "width": 10,
+    "height": 10,
+    "polygon": [
+      [
+        [
+          1,
+          1
+        ],
+        [
+          4,
+          1
+        ],
+        [
+          4,
+          4
+        ],
+        [
+          1,
+          4
+        ]
+      ],
+      [
+        [
+          5,
+          5
+        ],
+        [
+          7,
+          5
+        ],
+        [
+          7,
+          7
+        ],
+        [
+          5,
+          7
+        ]
+      ]
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "POLYGON_INVALID",
+      "field_path": "polygon[1]"
+    }
+  }
+}

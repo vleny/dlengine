@@ -1,0 +1,21 @@
+{
+  "id": "encode-length-mismatch",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "encode",
+    "width": 2,
+    "height": 2,
+    "mask": [
+      0,
+      1,
+      1
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_LENGTH_MISMATCH",
+      "field_path": "mask"
+    }
+  }
+}

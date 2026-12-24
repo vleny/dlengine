@@ -1,0 +1,25 @@
+{
+  "id": "tls-ca-relative",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v1",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051",
+      "tls": {
+        "enabled": true,
+        "ca_cert_path": "ca.pem"
+      }
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_TLS_INVALID",
+      "field_path": "tls.ca_cert_path"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "id": "proto-mismatch",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v2",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051"
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PROTO_MISMATCH",
+      "field_path": "proto_package"
+    }
+  }
+}

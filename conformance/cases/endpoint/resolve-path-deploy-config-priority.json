@@ -1,0 +1,20 @@
+{
+  "id": "resolve-path-deploy-config-priority",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {
+      "DEPLOY_CONFIG_PATH": "/etc/vleny/ep.json",
+      "VLENY_ENDPOINT_PATH": "/opt/vleny/ep.json",
+      "XDG_RUNTIME_DIR": "/run/user/1000"
+    }
+  },
+  "expect": {
+    "result": {
+      "path": "/etc/vleny/ep.json"
+    }
+  }
+}

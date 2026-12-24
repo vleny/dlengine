@@ -1,0 +1,26 @@
+{
+  "id": "keypoints-all-v0",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "keypoints",
+    "width": 10,
+    "height": 10,
+    "keypoints": [
+      [
+        5,
+        5,
+        0
+      ]
+    ],
+    "keypoint_names": [
+      "a"
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "KEYPOINT_INVALID",
+      "field_path": "keypoints"
+    }
+  }
+}

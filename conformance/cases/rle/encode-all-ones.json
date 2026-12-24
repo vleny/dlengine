@@ -1,0 +1,21 @@
+{
+  "id": "encode-all-ones",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "encode",
+    "width": 2,
+    "height": 2,
+    "mask": [
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  "expect": {
+    "result": {
+      "mask_rle_hex": "0004"
+    }
+  }
+}

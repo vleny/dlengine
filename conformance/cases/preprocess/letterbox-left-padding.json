@@ -1,0 +1,26 @@
+{
+  "id": "letterbox-left-padding",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "letterbox",
+    "width": 1,
+    "height": 2,
+    "color_format": "GRAY",
+    "pixels_hex": "00c8",
+    "target_width": 4,
+    "target_height": 4
+  },
+  "expect": {
+    "result": {
+      "width": 4,
+      "height": 4,
+      "color_format": "GRAY",
+      "pixels_hex": "72000072723232727296967272c8c872",
+      "left": 1,
+      "top": 0,
+      "content_width": 2,
+      "content_height": 4
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "id": "yolov11-detection-spec-example",
+  "category": "decode",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov11",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "scratch",
+        "dent"
+      ]
+    },
+    "width": 640,
+    "height": 480,
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          1
+        ],
+        "data": [
+          140,
+          140,
+          80,
+          40,
+          0.91,
+          0.02
+        ]
+      }
+    },
+    "params": {
+      "conf_threshold": 0.5
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "scratch",
+          "score": 0.91,
+          "bbox": {
+            "x1": 100,
+            "y1": 40,
+            "x2": 180,
+            "y2": 80
+          }
+        }
+      ]
+    }
+  }
+}

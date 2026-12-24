@@ -1,0 +1,22 @@
+{
+  "id": "obb-equal-sides-angle-minus45",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "obb",
+    "width": 20,
+    "height": 20,
+    "obb": {
+      "cx": 10,
+      "cy": 10,
+      "w": 4,
+      "h": 4,
+      "angle": -45
+    }
+  },
+  "expect": {
+    "result": {
+      "valid": true
+    }
+  }
+}

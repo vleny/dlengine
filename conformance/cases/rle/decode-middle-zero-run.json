@@ -1,0 +1,17 @@
+{
+  "id": "decode-middle-zero-run",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "0200"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_ZERO_RUN",
+      "field_path": "mask_rle"
+    }
+  }
+}

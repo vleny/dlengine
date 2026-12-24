@@ -1,0 +1,17 @@
+{
+  "id": "decode-empty",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": ""
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_EMPTY",
+      "field_path": "mask_rle"
+    }
+  }
+}

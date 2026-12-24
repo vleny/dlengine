@@ -1,0 +1,23 @@
+{
+  "id": "obb-corner-out-of-bounds",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "obb",
+    "width": 20,
+    "height": 20,
+    "obb": {
+      "cx": 1,
+      "cy": 1,
+      "w": 8,
+      "h": 4,
+      "angle": 0
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "COORDINATE_OUT_OF_BOUNDS",
+      "field_path": "obb"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "decode-spec-example",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 3,
+    "height": 2,
+    "mask_rle_hex": "02020101"
+  },
+  "expect": {
+    "result": {
+      "mask": [
+        0,
+        1,
+        0,
+        0,
+        1,
+        1
+      ]
+    }
+  }
+}

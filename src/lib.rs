@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod decode;
+pub mod endpoint;
 pub mod engine;
 pub mod err;
 pub mod geom;

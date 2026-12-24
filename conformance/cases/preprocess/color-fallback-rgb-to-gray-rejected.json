@@ -1,0 +1,19 @@
+{
+  "id": "color-fallback-rgb-to-gray-rejected",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "color_fallback",
+    "width": 1,
+    "height": 1,
+    "color_format": "RGB",
+    "pixels_hex": "010203",
+    "dst_color_format": "GRAY"
+  },
+  "expect": {
+    "error": {
+      "code": "INPUT_MISMATCH",
+      "field_path": "color_format"
+    }
+  }
+}

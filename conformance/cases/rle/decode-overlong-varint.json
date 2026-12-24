@@ -1,0 +1,17 @@
+{
+  "id": "decode-overlong-varint",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "decode",
+    "width": 2,
+    "height": 2,
+    "mask_rle_hex": "8000"
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_OVERLONG_VARINT",
+      "field_path": "mask_rle"
+    }
+  }
+}

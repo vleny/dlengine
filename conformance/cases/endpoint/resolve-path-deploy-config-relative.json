@@ -1,0 +1,19 @@
+{
+  "id": "resolve-path-deploy-config-relative",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "resolve_path",
+    "platform": "posix",
+    "uid": 1000,
+    "env": {
+      "DEPLOY_CONFIG_PATH": "etc/ep.json"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PATH_INVALID",
+      "field_path": "path"
+    }
+  }
+}

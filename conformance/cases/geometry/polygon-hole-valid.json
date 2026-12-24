@@ -1,0 +1,53 @@
+{
+  "id": "polygon-hole-valid",
+  "category": "geometry",
+  "spec_version": "1",
+  "input": {
+    "op": "polygon",
+    "width": 10,
+    "height": 10,
+    "polygon": [
+      [
+        [
+          1,
+          1
+        ],
+        [
+          9,
+          1
+        ],
+        [
+          9,
+          9
+        ],
+        [
+          1,
+          9
+        ]
+      ],
+      [
+        [
+          3,
+          3
+        ],
+        [
+          6,
+          3
+        ],
+        [
+          6,
+          6
+        ],
+        [
+          3,
+          6
+        ]
+      ]
+    ]
+  },
+  "expect": {
+    "result": {
+      "valid": true
+    }
+  }
+}

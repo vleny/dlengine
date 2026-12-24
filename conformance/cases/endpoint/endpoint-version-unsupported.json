@@ -1,0 +1,21 @@
+{
+  "id": "endpoint-version-unsupported",
+  "category": "endpoint",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 2,
+      "proto_package": "dl.engine.v1",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051"
+    },
+    "platform": "posix"
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_VERSION_UNSUPPORTED",
+      "field_path": "endpoint_version"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "resize-opencv-identity",
+  "category": "preprocess",
+  "spec_version": "1.0",
+  "input": {
+    "op": "resize_opencv",
+    "width": 2,
+    "height": 2,
+    "color_format": "GRAY",
+    "pixels_hex": "0064c8ff",
+    "target_width": 2,
+    "target_height": 2
+  },
+  "expect": {
+    "result": {
+      "width": 2,
+      "height": 2,
+      "color_format": "GRAY",
+      "pixels_hex": "0064c8ff"
+    }
+  }
+}

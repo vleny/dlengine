@@ -1,0 +1,20 @@
+{
+  "id": "encode-invalid-mask-value",
+  "category": "rle",
+  "spec_version": "1",
+  "input": {
+    "op": "encode",
+    "width": 2,
+    "height": 1,
+    "mask": [
+      0,
+      2
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "RLE_INVALID_INPUT",
+      "field_path": "mask"
+    }
+  }
+}
