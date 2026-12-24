@@ -470,39 +470,55 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
 
 /// Bilinear resize of a f32 grid (half-pixel center, clamp edges) — matches
 /// torch.nn.functional.interpolate(align_corners=False) / OpenCV-style center mapping.
-fn bilinear_f32(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> Vec<f32> {
-    // crop = (left, top, cw, ch) region of source to resample from into dw x dh
-    let (left, top, cw, ch) = crop.unwrap_or((0, 0, sw, sh));
-    let mut out = vec![0f32; dw * dh];
-    let xs: Vec<(usize, usize, f32, f32)> = (0..dw)
-        .map(|i| {
-            let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
-                .clamp(0.0, (cw as f64 - 1.0).max(0.0));
-            let x0 = u.floor() as usize;
-            let x1 = (x0 + 1).min(cw - 1);
-            let f = (u - x0 as f64) as f32;
-            (x0 + left, x1 + left, f, 1.0 - f)
-        })
-        .collect();
-    for j in 0..dh {
-        let v = ((j as f64 + 0.5) * ch as f64 / dh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
-        let y0 = v.floor() as usize;
-        let y1 = (y0 + 1).min(ch - 1);
-        let fy = (v - y0 as f64) as f32;
-        let omy = 1.0 - fy;
-        let row0 = (y0 + top) * sw;
-        let row1 = (y1 + top) * sw;
-        for (i, &(x0, x1, fx, omx)) in xs.iter().enumerate() {
+/// Sampling tables are precomputed once so repeated resizes of the same geometry reuse them.
+struct BilinearTable {
+    xs: Vec<(usize, usize, f32, f32)>,
+    ys: Vec<(usize, usize, f32, f32)>,
+}
+
+impl BilinearTable {
+    /// `crop = (left, top, cw, ch)` region of the source resampled into `dw x dh`.
+    fn new(sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> Self {
+        let (left, top, cw, ch) = crop.unwrap_or((0, 0, sw, sh));
+        let xs = (0..dw)
+            .map(|i| {
+                let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
+                    .clamp(0.0, (cw as f64 - 1.0).max(0.0));
+                let x0 = u.floor() as usize;
+                let x1 = (x0 + 1).min(cw - 1);
+                let f = (u - x0 as f64) as f32;
+                (x0 + left, x1 + left, f, 1.0 - f)
+            })
+            .collect();
+        let ys = (0..dh)
+            .map(|j| {
+                let v = ((j as f64 + 0.5) * ch as f64 / dh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
+                let y0 = v.floor() as usize;
+                let y1 = (y0 + 1).min(ch - 1);
+                let fy = (v - y0 as f64) as f32;
+                (y0 + top, y1 + top, fy, 1.0 - fy)
+            })
+            .collect();
+        Self { xs, ys }
+    }
+
+    /// Write output row `j` into `dst` (length >= xs.len()). Same arithmetic as the original
+    /// loop, so outputs are bit-identical.
+    #[inline]
+    fn row(&self, src: &[f32], sw: usize, j: usize, dst: &mut [f32]) {
+        let (y0, y1, fy, omy) = self.ys[j];
+        let row0 = y0 * sw;
+        let row1 = y1 * sw;
+        for (i, &(x0, x1, fx, omx)) in self.xs.iter().enumerate() {
             let p00 = src[row0 + x0];
             let p10 = src[row0 + x1];
             let p01 = src[row1 + x0];
             let p11 = src[row1 + x1];
             let t = p00 * omx + p10 * fx;
             let b = p01 * omx + p11 * fx;
-            out[j * dw + i] = t * omy + b * fy;
+            dst[i] = t * omy + b * fy;
         }
     }
-    out
 }
 
 fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
@@ -533,12 +549,22 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let g = &ctx.geom;
     let ow = ctx.ow as usize;
     let oh = ctx.oh as usize;
+    let crop = Some((g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize));
+
+    // Sampling tables depend only on geometry, not on the detection: compute once and reuse.
+    let to_canvas = BilinearTable::new(wm, hm, canvas_w, canvas_h, None);
+    let to_orig = BilinearTable::new(canvas_w, canvas_h, ow, oh, crop);
+    // Reused per-detection buffers; only `mask` is sized `ow * oh`.
+    let mut logits = vec![0f32; hm * wm];
+    let mut canvas_rows = vec![0f32; canvas_h * canvas_w];
+    let mut canvas_row_ready = vec![false; canvas_h];
+    let mut mask = vec![0u8; ow * oh];
 
     let mut detections = Vec::with_capacity(keep.len());
     for &i in &keep {
         let cd = &cands[i];
         // combine coefficients with prototypes -> logits Hm x Wm
-        let mut logits = vec![0f32; hm * wm];
+        logits.fill(0.0);
         for j in 0..nm {
             let coef = at(4 + nc + j, cd.anchor);
             let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
@@ -546,28 +572,49 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
                 logits[p] += coef * plane[p];
             }
         }
-        // Step 3: upsample to canvas H x W
-        let canvas_logits = bilinear_f32(&logits, wm, hm, canvas_w, canvas_h, None);
-        // Step 4: crop letterbox content (w' x h') then resize to original
-        let cropped = bilinear_f32(
-            &canvas_logits,
-            canvas_w,
-            canvas_h,
-            ow,
-            oh,
-            Some((g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize)),
-        );
-        // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center
+        // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
+        // Only pixels whose center lies in the bbox can be foreground; everything else stays 0.
+        // Each original pixel is independent, so restricting to that window is bit-identical.
+        // A one-pixel margin absorbs f32 rounding in the window bounds; the exact condition is
+        // still applied per pixel below.
         let b = cd.bbox;
-        let mut mask = vec![0u8; ow * oh];
-        for y in 0..oh {
-            let cy = y as f32 + 0.5;
-            for x in 0..ow {
-                let cx = x as f32 + 0.5;
-                let v = cropped[y * ow + x];
-                let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
-                if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
-                    mask[y * ow + x] = 1;
+        let x_lo = (((b[0] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, ow as i64) as usize;
+        let x_hi = (((b[2] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, ow as i64) as usize;
+        let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
+        let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
+        mask.fill(0);
+        if x_lo < x_hi && y_lo < y_hi {
+            // Upsample only the canvas rows the window needs, once per detection.
+            // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
+            canvas_row_ready.fill(false);
+            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
+                for r in [cy0, cy1] {
+                    if !canvas_row_ready[r] {
+                        let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
+                        to_canvas.row(&logits, wm, r, row);
+                        canvas_row_ready[r] = true;
+                    }
+                }
+            }
+            for y in y_lo..y_hi {
+                let (y0, y1, fy, omy) = to_orig.ys[y];
+                let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
+                let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
+                let cy = y as f32 + 0.5;
+                for x in x_lo..x_hi {
+                    let (x0, x1, fx, omx) = to_orig.xs[x];
+                    let p00 = row0[x0];
+                    let p10 = row0[x1];
+                    let p01 = row1[x0];
+                    let p11 = row1[x1];
+                    let t = p00 * omx + p10 * fx;
+                    let bb = p01 * omx + p11 * fx;
+                    let v = t * omy + bb * fy;
+                    let cx = x as f32 + 0.5;
+                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
+                        mask[y * ow + x] = 1;
+                    }
                 }
             }
         }
@@ -718,5 +765,223 @@ mod tests {
         assert!(k1.x.is_finite() && k1.y.is_finite());
         let k2 = &d.keypoints[2];
         assert_eq!(k2.visibility, 0.7);
+    }
+
+    /// Reference implementation of the original per-detection full-image segmentation path,
+    /// used to verify the windowed/resampled path is byte-identical.
+    struct RefCase<'a> {
+        pd: &'a ProfileData,
+        params: &'a Params,
+        dets: &'a [f32],
+        protos: &'a [f32],
+        nc: usize,
+        n_anchors: usize,
+        hm: usize,
+        wm: usize,
+    }
+
+    fn reference_mask_rle(case: &RefCase<'_>, ow: usize, oh: usize) -> Vec<Vec<u8>> {
+        let RefCase { pd, params, dets, protos, nc, n_anchors, hm, wm } = *case;
+        let g = geom::letterbox_geom(ow as u32, oh as u32, pd.input.width, pd.input.height);
+        let canvas_w = pd.input.width as usize;
+        let canvas_h = pd.input.height as usize;
+        let nm = 32usize;
+        let c = 4 + nc + nm;
+        let at = |ch: usize, anchor: usize| dets[ch * n_anchors + anchor];
+        let ctx = DecodeCtx { pd, ow: ow as f32, oh: oh as f32, geom: g, params };
+        let cands = decode_boxes(&ctx, dets, &[1, c, n_anchors], 0, nc, nm).unwrap();
+        let keep = nms(&cands, params.iou_threshold as f32, params.max_det, params.agnostic_nms, false);
+        let mut out = Vec::new();
+        for &i in &keep {
+            let cd = &cands[i];
+            let mut logits = vec![0f32; hm * wm];
+            for j in 0..nm {
+                let coef = at(4 + nc + j, cd.anchor);
+                let plane = &protos[j * hm * wm..(j + 1) * hm * wm];
+                for p in 0..hm * wm {
+                    logits[p] += coef * plane[p];
+                }
+            }
+            // Original full-image bilinear loop, kept verbatim as an independent reference.
+            let mut canvas_logits = vec![0f32; canvas_w * canvas_h];
+            {
+                let xs: Vec<(usize, usize, f32, f32)> = (0..canvas_w)
+                    .map(|i| {
+                        let u = ((i as f64 + 0.5) * wm as f64 / canvas_w as f64 - 0.5)
+                            .clamp(0.0, (wm as f64 - 1.0).max(0.0));
+                        let x0 = u.floor() as usize;
+                        let x1 = (x0 + 1).min(wm - 1);
+                        let f = (u - x0 as f64) as f32;
+                        (x0, x1, f, 1.0 - f)
+                    })
+                    .collect();
+                for j in 0..canvas_h {
+                    let v = ((j as f64 + 0.5) * hm as f64 / canvas_h as f64 - 0.5).clamp(0.0, (hm as f64 - 1.0).max(0.0));
+                    let y0 = v.floor() as usize;
+                    let y1 = (y0 + 1).min(hm - 1);
+                    let fy = (v - y0 as f64) as f32;
+                    let omy = 1.0 - fy;
+                    let row0 = y0 * wm;
+                    let row1 = y1 * wm;
+                    for (i, &(x0, x1, fx, omx)) in xs.iter().enumerate() {
+                        let p00 = logits[row0 + x0];
+                        let p10 = logits[row0 + x1];
+                        let p01 = logits[row1 + x0];
+                        let p11 = logits[row1 + x1];
+                        let t = p00 * omx + p10 * fx;
+                        let b = p01 * omx + p11 * fx;
+                        canvas_logits[j * canvas_w + i] = t * omy + b * fy;
+                    }
+                }
+            }
+            let (left, top, cw, ch) = (g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize);
+            let mut cropped = vec![0f32; ow * oh];
+            {
+                let xs: Vec<(usize, usize, f32, f32)> = (0..ow)
+                    .map(|i| {
+                        let u = ((i as f64 + 0.5) * cw as f64 / ow as f64 - 0.5)
+                            .clamp(0.0, (cw as f64 - 1.0).max(0.0));
+                        let x0 = u.floor() as usize;
+                        let x1 = (x0 + 1).min(cw - 1);
+                        let f = (u - x0 as f64) as f32;
+                        (x0 + left, x1 + left, f, 1.0 - f)
+                    })
+                    .collect();
+                for j in 0..oh {
+                    let v = ((j as f64 + 0.5) * ch as f64 / oh as f64 - 0.5).clamp(0.0, (ch as f64 - 1.0).max(0.0));
+                    let y0 = v.floor() as usize;
+                    let y1 = (y0 + 1).min(ch - 1);
+                    let fy = (v - y0 as f64) as f32;
+                    let omy = 1.0 - fy;
+                    let row0 = (y0 + top) * canvas_w;
+                    let row1 = (y1 + top) * canvas_w;
+                    for (i, &(x0, x1, fx, omx)) in xs.iter().enumerate() {
+                        let p00 = canvas_logits[row0 + x0];
+                        let p10 = canvas_logits[row0 + x1];
+                        let p01 = canvas_logits[row1 + x0];
+                        let p11 = canvas_logits[row1 + x1];
+                        let t = p00 * omx + p10 * fx;
+                        let b = p01 * omx + p11 * fx;
+                        cropped[j * ow + i] = t * omy + b * fy;
+                    }
+                }
+            }
+            let b = cd.bbox;
+            let mut mask = vec![0u8; ow * oh];
+            for y in 0..oh {
+                let cy = y as f32 + 0.5;
+                for x in 0..ow {
+                    let cx = x as f32 + 0.5;
+                    let v = cropped[y * ow + x];
+                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
+                        mask[y * ow + x] = 1;
+                    }
+                }
+            }
+            out.push(geom::rle_encode(ow, oh, &mask));
+        }
+        out
+    }
+
+    fn seg_inputs(
+        labels: &[&str],
+        canvas: (u32, u32),
+        anchors: &[[f32; 4]],
+        scores: &[f32],
+        protos: &[f32],
+        hm: usize,
+        wm: usize,
+    ) -> (ProfileData, Vec<f32>, Vec<f32>) {
+        let pd = ProfileData {
+            input: InputSpec { height: canvas.1, width: canvas.0, color_format: ColorFormat::Rgb },
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            keypoint_names: vec![],
+        };
+        let nc = labels.len();
+        let nm = 32usize;
+        let a = anchors.len();
+        let c = 4 + nc + nm;
+        let mut dets = vec![0f32; c * a];
+        for (ai, b) in anchors.iter().enumerate() {
+            dets[ai] = b[0];
+            dets[a + ai] = b[1];
+            dets[2 * a + ai] = b[2];
+            dets[3 * a + ai] = b[3];
+            dets[4 * a + ai] = scores[ai];
+            for j in 0..nm {
+                dets[(4 + nc + j) * a + ai] = ((ai * 7 + j * 3) as f32 % 11.0 - 5.0) / 3.0;
+            }
+        }
+        (pd, dets, protos[..nm * hm * wm].to_vec())
+    }
+
+    #[test]
+    fn segmentation_window_matches_full_resample_bit_exact() {
+        // Deterministic pseudo-random prototypes.
+        let (hm, wm) = (8usize, 8usize);
+        let nm = 32usize;
+        let mut protos = vec![0f32; nm * hm * wm];
+        let mut seed = 0x12345678u32;
+        for p in protos.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *p = ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 6.0;
+        }
+        let anchors = [
+            [16.0, 16.0, 20.0, 14.0],  // interior
+            [0.0, 0.0, 8.0, 8.0],      // touches top-left edge
+            [60.0, 60.0, 12.0, 12.0],  // touches bottom-right edge (clamped)
+            [30.5, 30.25, 6.5, 6.5],   // non-integer geometry
+        ];
+        let scores = [0.9, 0.8, 0.7, 0.6];
+        let (pd, dets, protos) = seg_inputs(&["a"], (64, 64), &anchors, &scores, &protos, hm, wm);
+        let params = params(Some(0.25));
+        let mut outs = RawOutputs::new();
+        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
+        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
+        for (ow, oh) in [(64usize, 64usize), (97, 53), (128, 72), (31, 17)] {
+            let r = decode(Task::Segmentation, &pd, &params, &outs, 0, ow as u32, oh as u32).unwrap();
+            let expected = reference_mask_rle(
+                &RefCase { pd: &pd, params: &params, dets: &dets, protos: &protos, nc: 1, n_anchors: 4, hm, wm },
+                ow,
+                oh,
+            );
+            assert_eq!(r.detections.len(), expected.len());
+            for (d, exp) in r.detections.iter().zip(&expected) {
+                assert_eq!(d.mask_rle.as_ref().unwrap(), exp, "mismatch at {ow}x{oh}");
+            }
+        }
+    }
+
+    #[test]
+    fn segmentation_extreme_bbox_windows_do_not_panic() {
+        let (hm, wm) = (8usize, 8usize);
+        let mut protos = vec![0f32; 32 * hm * wm];
+        for (i, p) in protos.iter_mut().enumerate() {
+            *p = if i % 5 == 0 { 2.0 } else { -1.0 };
+        }
+        // Degenerate / inverted / out-of-range anchors after restore.
+        let anchors = [
+            [1.0, 1.0, 0.5, 0.5],      // tiny box, valid
+            [64.0, 64.0, 2.0, 2.0],    // far corner, mostly outside
+            [0.0, 0.0, 0.01, 0.01],    // rounds to degenerate window
+            [32.0, 32.0, 100.0, 100.0],// huge, exceeds canvas
+        ];
+        let scores = [0.9, 0.8, 0.7, 0.6];
+        let (pd, dets, protos) = seg_inputs(&["a"], (64, 64), &anchors, &scores, &protos, hm, wm);
+        let params = params(Some(0.25));
+        let mut outs = RawOutputs::new();
+        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
+        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
+        let r = decode(Task::Segmentation, &pd, &params, &outs, 0, 40, 30).unwrap();
+        let expected = reference_mask_rle(
+            &RefCase { pd: &pd, params: &params, dets: &dets, protos: &protos, nc: 1, n_anchors: 4, hm, wm },
+            40,
+            30,
+        );
+        assert_eq!(r.detections.len(), expected.len());
+        for (d, exp) in r.detections.iter().zip(&expected) {
+            assert_eq!(d.mask_rle.as_ref().unwrap(), exp);
+        }
     }
 }
