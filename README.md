@@ -10,7 +10,7 @@ Vleny 推理引擎，Rust crate `dlengine` 0.1.0。以独立进程运行，通�
 
 ## 版本
 
-软件版本独立编号，不与协议或 Profile 版本对应；每次发版登记所支持的协议与 Profile 版本。
+软件版本独立编号，不与协议或 Profile 版本对应。
 
 | 版本 | 支持的协议版本 | 支持的 Profile 版本 |
 |---|---|---|
@@ -24,7 +24,7 @@ just build
 ```
 
 - **构建**：`just build` 编译 release，并把 ONNX Runtime DLL 放到 exe 同目录（没有 `just` 时直接 `cargo build --release`）。
-  - Rust edition 2021；`protoc` 优先取 `VLENY_PROTOC`，否则取常规的 `PROTOC`，均未设置时由 `protoc-bin-vendored` 提供；`ort` 以 `load-dynamic` 编译，不下载、不链接 ONNX Runtime。
+  - Rust edition 2021；`protoc` 优先取 `VLENY_PROTOC`，否则取常规的 `PROTOC`，均未设置时由 `protoc-bin-vendored` 提供；`ort` 以 `load-dynamic` 编译。
 - **启动**：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
 ```json
@@ -232,7 +232,6 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 
 - 仅监听 loopback 明文 TCP（`127.0.0.1` 或 `::1`）；非回环地址拒绝启动（exit 1）；不支持 TLS。
 - `RegisterShmPool` 与 shm 载荷仅接受回环连接。`RegisterShmPool` 由运行时传输层调用，业务调用方不得直接调用。
-- 运行时不发起任何外部网络请求：不下载依赖、模型或 ONNX Runtime，不检查更新；模型仅来自本地路径或流式上传的 `.vlenym` 包，ONNX external data 一律拒绝。构建期 `just` 首次获取 ONNX Runtime 时会从 GitHub 下载并校验 SHA-256，之后复用本地缓存（`VLENY_ORT_CACHE` 可指定缓存目录）。
 
 ## 系统信息与上限
 
@@ -311,7 +310,6 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
   2. `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`（取自 ONNX Runtime 官方 GPU 包 `onnxruntime-win-x64-gpu_cuda<N>-<版本>.zip` 的 `lib/` 目录，下载后校验 SHA-256）
   3. 仅 `vc=1` 时：`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（VC++ 143 运行库，取自本机 Visual Studio 的 `VC/Redist`）；默认不带，宿主机需自行安装 Visual C++ Redistributable
 - `just release [0|1]` 打包 CUDA 13 与 CUDA 12 两个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
-- 三个 ORT DLL 必须来自同一个官方包：`onnxruntime.dll` 运行时加载 `onnxruntime_providers_shared.dll`，并通过它把主机接口表交给 CUDA provider；版本不一致会导致接口不匹配（`just` 从同一 zip 解出三者并校验 SHA-256）。
 - GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9：
   - CUDA 大版本须与 ORT GPU 包一致：`onnxruntime-win-x64-gpu_cuda13-*` 需 CUDA 13.0+，`onnxruntime-win-x64-gpu_cuda12-*` 需 CUDA 12.8+。
   - `ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime 1.24+（API 24）；`just` 当前固定 ORT 1.32.0，GPU 包按上述命名发布。
