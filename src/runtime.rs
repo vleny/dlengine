@@ -172,7 +172,7 @@ fn ort_library_name() -> &'static str {
 }
 
 fn ort_library_path() -> PathBuf {
-    if let Some(p) = non_empty_env_path("ORT_DYLIB_PATH") {
+    if let Some(p) = non_empty_env_path("VLENY_ORT_DYLIB_PATH") {
         return p;
     }
     let name = ort_library_name();

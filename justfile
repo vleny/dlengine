@@ -11,8 +11,8 @@ version := replace_regex(read('Cargo.toml'), '(?s)^.*?\nversion = "([^"]+)".*$',
 # Supported protocol and Profile versions, shown in every release's notes.
 supported_versions := "支持的协议版本：推理协议 v1（dl.engine.v1，protocol_version=1.0，endpoint_version=1）；支持的 Profile 版本：v1.0（yolov8 / yolov11 × classification、detection、segmentation、obb、pose）"
 ort_version := "1.32.0"
-# CUDA 13 is the default ORT GPU build; set DLENGINE_ORT_CUDA=12 on CUDA 12 hosts.
-default_cuda := env('DLENGINE_ORT_CUDA', '13')
+# CUDA 13 is the default ORT GPU build; set VLENY_ORT_CUDA=12 on CUDA 12 hosts.
+default_cuda := env('VLENY_ORT_CUDA', '13')
 
 # List recipes.
 default:
@@ -140,7 +140,7 @@ _ort_dlls dir cuda:
     esac
 
     version="{{ ort_version }}"
-    cache_root="${DLENGINE_ORT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dlengine/ort}"
+    cache_root="${VLENY_ORT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dlengine/ort}"
     if command -v cygpath >/dev/null 2>&1; then
         cache_root=$(cygpath -u "$cache_root")
     fi

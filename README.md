@@ -34,7 +34,7 @@ just build
 - **连接**：客户端读取端点文件后连接 `dl.engine.v1.InferenceService`，无需约定端口。
 - **退出**：收到 Ctrl-C 或 SIGTERM 时优雅退出，并删除端点文件（仅当文件仍指向本实例地址）；强杀或崩溃不删。
 - **单实例**：默认只允许一个实例使用同一状态目录与端点路径（OS 文件锁 `<state_dir>/.dlengine.lock`、`<endpoint>.lock`，进程退出或崩溃自动释放）。被占用时启动失败（exit 1）并打印现有实例的 pid、端点路径与监听地址；需要多开时显式指定不同的 `--endpoint` 与 `VLENY_ENGINE_STATE_DIR`。
-- **运行时依赖**：ONNX Runtime 动态库按 `ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
+- **运行时依赖**：ONNX Runtime 动态库按 `VLENY_ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
 ## 模型
 
@@ -223,14 +223,14 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
 | `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
-| `ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先 |
+| `VLENY_ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先 |
 | `CUDA_PATH`、`CUDNN_HOME` | – | 用于把 CUDA/cuDNN 运行时目录前置到 `PATH`；未设置时依赖系统 `PATH` |
 
 ### 网络与访问边界
 
 - 仅监听 loopback 明文 TCP（`127.0.0.1` 或 `::1`）；非回环地址拒绝启动（exit 1）；不支持 TLS。
 - `RegisterShmPool` 与 shm 载荷仅接受回环连接。`RegisterShmPool` 由运行时传输层调用，业务调用方不得直接调用。
-- 运行时不发起任何外部网络请求：不下载依赖、模型或 ONNX Runtime，不检查更新；模型仅来自本地路径或流式上传的 `.vlenym` 包，ONNX external data 一律拒绝。构建期 `just` 首次获取 ONNX Runtime 时会从 GitHub 下载并校验 SHA-256，之后复用本地缓存（`DLENGINE_ORT_CACHE` 可指定缓存目录）。
+- 运行时不发起任何外部网络请求：不下载依赖、模型或 ONNX Runtime，不检查更新；模型仅来自本地路径或流式上传的 `.vlenym` 包，ONNX external data 一律拒绝。构建期 `just` 首次获取 ONNX Runtime 时会从 GitHub 下载并校验 SHA-256，之后复用本地缓存（`VLENY_ORT_CACHE` 可指定缓存目录）。
 
 ## 系统信息与上限
 
@@ -320,7 +320,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 ## 开发
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)。
-- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `DLENGINE_ORT_CACHE` 覆盖）；之后的每次编译、调试、发布、`just clean` 与切换 worktree 都直接复用缓存，不会重复下载。
+- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）；之后的每次编译、调试、发布、`just clean` 与切换 worktree 都直接复用缓存，不会重复下载。
 
 | 命令 | 作用 |
 |---|---|
