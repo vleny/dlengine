@@ -43,14 +43,18 @@ clean:
     cargo clean
     rm -rf -- dist
 
-# Bundle dlengine.exe with the ONNX Runtime and VC++ runtime DLLs into dist/.
+# Bundle dlengine.exe and the ONNX Runtime DLLs into dist/. Set vc=1 to also bundle the VC++ runtime DLLs.
 [group('release')]
 [script('sh', '-eu')]
 [windows]
-package cuda=default_cuda: (_ort_dlls "target/release" cuda)
+package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
     case "{{ cuda }}" in
         12|13) ;;
         *) echo "unsupported CUDA variant '{{ cuda }}': use 12 or 13" >&2; exit 1 ;;
+    esac
+    case "{{ vc }}" in
+        0|1) ;;
+        *) echo "unsupported VC++ runtime option '{{ vc }}': use 0 or 1" >&2; exit 1 ;;
     esac
     cargo build --release --locked
 
@@ -62,39 +66,45 @@ package cuda=default_cuda: (_ort_dlls "target/release" cuda)
     cp "target/release/onnxruntime.dll" "target/release/onnxruntime_providers_shared.dll" \
         "target/release/onnxruntime_providers_cuda.dll" "$stage/"
 
-    # ONNX Runtime imports the VC++ 143 runtime; ship it app-local so a clean host needs no
-    # Visual C++ Redistributable install. Any MSVC build machine has it in the VS install.
-    vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-    if [ ! -f "$vswhere" ]; then
-        echo "vswhere.exe not found at $vswhere; install Visual Studio Build Tools" >&2
-        exit 1
+    # ONNX Runtime imports the VC++ 143 runtime. By default the host provides it via the
+    # Visual C++ Redistributable; `vc=1` ships it app-local from the VS install.
+    if [ "{{ vc }}" = "1" ]; then
+        vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+        if [ ! -f "$vswhere" ]; then
+            echo "vswhere.exe not found at $vswhere; install Visual Studio Build Tools" >&2
+            exit 1
+        fi
+        vs_root=$("$vswhere" -latest -products '*' -property installationPath | tr -d '\r' | head -n1)
+        if [ -z "$vs_root" ]; then
+            echo "no Visual Studio installation found by vswhere" >&2
+            exit 1
+        fi
+        crt=$(ls -d "$(cygpath -u "$vs_root")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1 || true)
+        if [ -z "$crt" ]; then
+            echo "VC++ runtime not found under $vs_root/VC/Redist" >&2
+            exit 1
+        fi
+        for dll in msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll; do
+            cp "$crt/$dll" "$stage/$dll"
+        done
     fi
-    vs_root=$("$vswhere" -latest -products '*' -property installationPath | tr -d '\r' | head -n1)
-    if [ -z "$vs_root" ]; then
-        echo "no Visual Studio installation found by vswhere" >&2
-        exit 1
-    fi
-    crt=$(ls -d "$(cygpath -u "$vs_root")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -n1 || true)
-    if [ -z "$crt" ]; then
-        echo "VC++ runtime not found under $vs_root/VC/Redist" >&2
-        exit 1
-    fi
-    for dll in msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll; do
-        cp "$crt/$dll" "$stage/$dll"
-    done
 
     rm -f -- "dist/${name}.zip"
     tar_exe="/c/Windows/System32/tar.exe"
     "$tar_exe" -a -cf "dist/${name}.zip" -C dist "$name"
     echo "dist/${name}.zip"
 
-# Package both CUDA variants and upload them to the GitHub release for v<version>.
+# Package both CUDA variants and upload them to the GitHub release for v<version>. Set vc=1 to bundle the VC++ runtime DLLs.
 [group('release')]
 [script('sh', '-eu')]
-release:
+release vc="0":
+    case "{{ vc }}" in
+        0|1) ;;
+        *) echo "unsupported VC++ runtime option '{{ vc }}': use 0 or 1" >&2; exit 1 ;;
+    esac
     tag="v{{ version }}"
-    just package 13
-    just package 12
+    just package 13 "{{ vc }}"
+    just package 12 "{{ vc }}"
     (cd dist && sha256sum \
         "dlengine-{{ version }}-windows-x64-cuda13.zip" \
         "dlengine-{{ version }}-windows-x64-cuda12.zip" > SHA256SUMS)
