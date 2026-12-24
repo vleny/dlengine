@@ -33,6 +33,7 @@ just build
 
 - **连接**：客户端读取端点文件后连接 `dl.engine.v1.InferenceService`，无需约定端口。
 - **退出**：收到 Ctrl-C 或 SIGTERM 时优雅退出，并删除端点文件（仅当文件仍指向本实例地址）；强杀或崩溃不删。
+- **单实例**：默认只允许一个实例使用同一状态目录与端点路径（OS 文件锁 `<state_dir>/.dlengine.lock`、`<endpoint>.lock`，进程退出或崩溃自动释放）。被占用时启动失败（exit 1）并打印现有实例的 pid、端点路径与监听地址；需要多开时显式指定不同的 `--endpoint` 与 `VLENY_ENGINE_STATE_DIR`。
 - **运行时依赖**：ONNX Runtime 动态库按 `ORT_DYLIB_PATH`（非空）→ exe 同目录（Windows `onnxruntime.dll`，其他 `libonnxruntime.so` / `libonnxruntime.dylib`）→ 系统搜索顺序解析。库在首个模型加载时懒加载：缺失不阻止进程启动，但该模型加载失败并进入终态 `MODEL_FAILED`。
 
 ## 模型
@@ -79,19 +80,28 @@ just build
 
 | 取值 | 行为 |
 |---|---|
-| `auto`（默认） | 尝试 CUDA 0；失败回退 CPU，stderr 记 `dlengine: CUDA unavailable (...); falling back to CPU` |
+| `auto`（默认） | 允许 CUDA 0；不可用或失败回退 CPU，stderr 记 `dlengine: CUDA unavailable (...); falling back to CPU` |
 | `cpu` | 仅 CPU，不创建 CUDA EP |
-| `cuda` / `cuda:N` | 尝试指定卡；失败回退 CPU，stderr 记 `dlengine: CUDA device cuda:{N} failed (...); falling back to CPU` |
+| `cuda` / `cuda:N` | 允许指定卡；失败回退 CPU，stderr 记 `dlengine: CUDA device cuda:{N} failed (...); falling back to CPU` |
+| `cuda:0,cuda:1` | 允许逗号分隔的多卡列表（去重）；每张模型按剩余显存预算最多的一卡放置 |
 
+- 多卡放置：候选卡中选剩余预算最多且当前空闲显存足够的一张；预算不足时先按 LRU 淘汰该卡上无 in-flight 的 `READY` 模型再试。
+- 指定卡创建会话失败时依次尝试其余候选卡（stderr 记 `trying another device`），全部失败或均无预算才回退 CPU（`no CUDA device can hold model ...; falling back to CPU`）。
 - 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
+- CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 memory pattern 与 conv workspace；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
+- 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider` 才判定 CUDA 不可用并回退；API 不可用或无子图信息时按 CUDA 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`。
 - 启动及 ORT 环境初始化时，把 `CUDA_PATH/bin/x64`、`CUDA_PATH/bin`（存在时）与 `CUDNN_HOME`（含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
 
-- 常驻上限 `VLENY_MAX_RESIDENT_MODELS`（默认 4，按 `READY` 模型数量而非显存容量）。
-- 加载新模型前按 LRU 淘汰一个 `READY` 且无 in-flight 的模型（置 `IDLE` 释放会话）；无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
-- 重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
+- **显存预算**：每张卡预算 = `总显存 × VLENY_VRAM_BUDGET_FRACTION`（默认 `0.85`）− 512 MiB 预留；单模型估算 = ONNX 文件字节数 + 512 MiB 会话开销，按副本数线性累计（权重不跨会话共享）。CPU 模型不计显存预算，默认不限个数。
+- **模型个数上限**：`VLENY_MAX_RESIDENT_MODELS` 默认 `0`（不限）；设为正整数时按 `READY` 模型数量执行上限。
+- **淘汰**：加载新模型前，显存预算不足或达到模型个数上限时，按 LRU 淘汰对应卡上/全局中无 in-flight 的 `READY` 模型（置 `IDLE` 并释放会话，随后 `cuCtxSynchronize` 等 GPU 内存归还）。
+  - 预算不足且无可淘汰模型时回退 CPU 加载（stderr 记 `no CUDA device can hold model ...; falling back to CPU`）。
+  - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
+- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。
+- **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
 - proto 中的 `MODEL_STATE_WARMING` 当前实现未赋值。
 
 ## 推理
@@ -177,7 +187,7 @@ just build
 | `--listen HOST:PORT`（别名 `--addr`） | `127.0.0.1:0` | 按最后一个 `:` 拆分；host 须为合法 IP（IPv6 可写 `[::1]:PORT`），缺 `:` 或端口非法 exit 2 |
 | `--port PORT` | 取 `--listen` 中的端口 | 须为 0–65535；与 `--listen` 同时给出时以 `--port` 为准 |
 | `--endpoint PATH` | 见环境变量 | 必须为绝对路径，否则 stderr 报错并 exit 2 |
-| `--device auto\|cpu\|cuda[:N]` | `auto` | 非法值 stderr 报错并 exit 2 |
+| `--device auto\|cpu\|cuda[:N][,cuda[:N]...]` | `auto` | 非法值 stderr 报错并 exit 2 |
 | `--version`、`-V` | – | 打印 `dlengine-0.1.0`，exit 0 |
 | `--help`、`-h` | – | 打印用法，exit 0 |
 
@@ -192,7 +202,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 |---|---|---|
 | `-m`、`--model PATH` | 必填 | 本地 `.vlenym` 模型包 |
 | `-s`、`--source PATH` | 必填，可重复 | 图像文件或目录；目录不递归，扫描 `jpg/jpeg/png/webp/bmp/tif/tiff/jp2` 并按路径排序，空目录报错；多图按顺序作为一次请求的多个 item，最多 64 张 |
-| `--device auto\|cpu\|cuda[:N]` | `auto` | 同 server 模式 |
+| `--device auto\|cpu\|cuda[:N][,cuda[:N]...]` | `auto` | 同 server 模式 |
 | `--conf CONF` | manifest 或引擎默认 | 有限数 ∈[0,1]；classification 返回分数严格大于阈值的全部类别，其余任务为置信度阈值 |
 | `--iou IOU` | manifest 或 `0.5` | 有限数 ∈[0,1]；detection/segmentation/obb/pose 的 NMS IoU 阈值 |
 | `--max-det N` | manifest 或 `1000` | 正整数，每图最大结果数 |
@@ -208,8 +218,11 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | 变量 | 默认 / 取值 | 说明 |
 |---|---|---|
 | `VLENY_ENDPOINT_PATH` | Windows `%LOCALAPPDATA%\vleny\engine-endpoint.json`（否则 `temp_dir()/vleny/engine-endpoint.json`）；Unix `$XDG_RUNTIME_DIR/vleny/engine-endpoint.json`（非空），否则 `/tmp/vleny-<uid>/engine-endpoint.json` | `--endpoint` 未指定时使用；必须为绝对路径，空串同样报错 exit 2 |
-| `VLENY_ENGINE_STATE_DIR` | Windows `%LOCALAPPDATA%\vleny\dlengine`；否则 `$XDG_STATE_HOME/vleny/dlengine`；否则 `$HOME/.local/state/vleny/dlengine`；否则 `temp_dir()/vleny-dlengine` | 模型持久化目录，模型置于其下 `models/` |
-| `VLENY_MAX_RESIDENT_MODELS` | `4` | 常驻 `READY` 模型上限；解析失败按 4 |
+| `VLENY_ENGINE_STATE_DIR` | Windows `%LOCALAPPDATA%\vleny\dlengine`；否则 `$XDG_STATE_HOME/vleny/dlengine`；否则 `$HOME/.local/state/vleny/dlengine`；否则 `temp_dir()/vleny-dlengine` | 模型持久化目录，模型置于其下 `models/`；同一目录同时只允许一个实例 |
+| `VLENY_MAX_RESIDENT_MODELS` | `0`（不限） | `READY` 模型数量上限；`0` 表示不限，解析失败按 0 |
+| `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
+| `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
+| `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
 | `ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先 |
 | `CUDA_PATH`、`CUDNN_HOME` | – | 用于把 CUDA/cuDNN 运行时目录前置到 `PATH`；未设置时依赖系统 `PATH` |
 
@@ -224,8 +237,8 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 ### `GetSystemInfo`
 
 - 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
-- `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
-- `vram_used_bytes`：`READY` 模型 ONNX 文件字节数之和（CPU 模型计 0）。
+- `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为最近一次加载的实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
+- `vram_used_bytes`：各 `READY` 模型每副本估算显存之和（`vram_bytes × 副本数`；CPU 模型计 0）；`models[].vram_bytes` 为该模型全部副本的估算值之和。
 - `limits`：见下表。
 
 ### 协议上限（`limits`）
@@ -255,7 +268,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 |---|---|
 | 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（stderr `dlengine: ...`） |
-| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；服务错误 |
+| 1 | `predict` 的模型/图像/推理错误；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ... without TLS`；端点发布失败；单实例锁被占用；服务错误 |
 
 ### 错误码与 gRPC 状态
 
@@ -279,6 +292,10 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 ### stderr 速查
 
 - `dlengine: CUDA unavailable (...); falling back to CPU` / `dlengine: CUDA device cuda:N failed (...); falling back to CPU`：CUDA 不可用，已用 CPU 重建会话。
+- `dlengine: CUDA device cuda:N failed (...); trying another device`：多卡列表中该卡创建会话失败，继续尝试其余候选卡。
+- `dlengine: no CUDA device can hold model ...; falling back to CPU`：候选卡显存预算或空闲显存不足，回退 CPU。
+- `dlengine: cannot add replica for model ...`：并发扩容副本失败（如 OOM），已有副本继续服务。
+- `dlengine: another dlengine instance is already using state directory ...` / `... already using endpoint ...`：单实例锁被占用（exit 1），消息含现有实例的 pid、端点路径与监听地址。
 - `Failed to load ONNX Runtime from \`{path}\`: ...`：ORT 动态库缺失或不可加载，出现在模型失败原因中（`MODEL_FAILED`）。
 - `model.sha256 mismatch on load`：持久化副本被改动，模型进入终态错误。
 

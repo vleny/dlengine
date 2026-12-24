@@ -69,6 +69,10 @@ pub enum ModelState {
 }
 
 impl ModelState {
+    fn is_ready(&self) -> bool {
+        matches!(self, ModelState::Ready)
+    }
+
     pub fn proto(&self) -> pb::ModelState {
         match self {
             ModelState::Idle => pb::ModelState::Idle,
@@ -85,13 +89,30 @@ pub enum SourceInput {
     Bytes(Vec<u8>),
 }
 
-pub use crate::runtime::{Backend, DeviceRequest};
+pub use crate::runtime::{Backend, DeviceRequest, LoadTarget};
+
+/// Fixed per-session CUDA memory overhead added to the weight estimate (bytes).
+pub const CUDA_SESSION_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
+/// VRAM kept free on each device for the driver and other processes (bytes).
+pub const CUDA_VRAM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub struct SlotInner {
     pub state: ModelState,
-    pub session: Option<Arc<Mutex<Backend>>>,
+    /// Resident backend sessions for this model. Non-empty when `state` is `Ready`; the first
+    /// entry is the primary replica created at load time, further entries are replicas added
+    /// on demand when concurrent requests contend for the model.
+    pub replicas: Vec<Arc<Replica>>,
+    /// Estimated VRAM of one replica (0 for CPU models).
     pub vram_bytes: u64,
+    /// Device the replicas run on (`None` when idle or on CPU).
+    pub device: Option<crate::runtime::BackendDevice>,
     pub last_used: Instant,
+    /// Number of replica expansions currently in progress.
+    pub replicas_loading: usize,
+    /// Last transient load failure; cleared when a load starts again.
+    pub load_error: Option<String>,
+    /// Set when an on-demand replica expansion failed; prevents retrying on every request.
+    pub replica_failed: bool,
 }
 
 pub struct ModelSlot {
@@ -148,12 +169,62 @@ pub struct CollectionSlot {
     pub cv: Condvar,
 }
 
+/// Per-device placement state: VRAM budget and what is currently committed to the device.
+pub struct DeviceBudget {
+    /// Estimated total bytes of the device.
+    pub total_bytes: u64,
+    /// Estimated bytes of resident (ready or loading) sessions on the device.
+    pub committed_bytes: u64,
+    /// Number of resident sessions on the device.
+    pub sessions: usize,
+}
+
+/// Placement / residency policy derived from the environment.
+#[derive(Debug, Clone)]
+pub struct ResidencyPolicy {
+    /// Maximum number of resident models (`VLENY_MAX_RESIDENT_MODELS`, 0 = unlimited).
+    pub max_resident_models: usize,
+    /// Maximum resident sessions per model (`VLENY_MODEL_REPLICAS`, default 2).
+    pub max_replicas: usize,
+    /// Fraction of device VRAM used as the budget (`VLENY_VRAM_BUDGET_FRACTION`, default 0.85).
+    pub vram_budget_fraction: f64,
+}
+
+impl ResidencyPolicy {
+    pub fn from_env() -> Self {
+        let max_resident_models = std::env::var("VLENY_MAX_RESIDENT_MODELS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_replicas = std::env::var("VLENY_MODEL_REPLICAS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(2);
+        let vram_budget_fraction = std::env::var("VLENY_VRAM_BUDGET_FRACTION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .unwrap_or(0.85);
+        Self { max_resident_models, max_replicas, vram_budget_fraction }
+    }
+
+    /// VRAM budget for a device with `total` bytes.
+    pub fn device_budget(&self, total: u64) -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        let scaled = (total as f64 * self.vram_budget_fraction) as u64;
+        scaled.saturating_sub(CUDA_VRAM_RESERVE_BYTES)
+    }
+}
+
 pub struct Engine {
     pub models: Mutex<BTreeMap<String, Arc<ModelSlot>>>,
     pub collections: Mutex<BTreeMap<String, Arc<CollectionSlot>>>,
     pub shm: Mutex<ShmRegistry>,
     pub store_dir: PathBuf,
-    pub max_resident: usize,
+    pub policy: ResidencyPolicy,
     pub backend_name: String,
     pub device_request: DeviceRequest,
     /// Actual device of the most recently loaded backend (`None` until a session exists or
@@ -162,6 +233,11 @@ pub struct Engine {
     /// Serializes registration and unload so two concurrent LoadModel/UnloadModel calls for the
     /// same model_id cannot interleave their persistence writes.
     pub registry_lock: Mutex<()>,
+    /// Serializes residency changes (loading sessions, adding replicas, evicting) so VRAM
+    /// budget checks and placement decisions see a consistent set of resident sessions.
+    pub residency_lock: Mutex<()>,
+    /// Committed VRAM estimate per CUDA ordinal for sessions currently loading or resident.
+    pub device_committed: Mutex<BTreeMap<usize, u64>>,
     /// Total result bytes stored across all collections.
     pub collection_bytes: AtomicUsize,
     /// Total payload bytes reserved by pending Submit snapshots.
@@ -320,16 +396,13 @@ impl Engine {
 
     pub fn new_with_device_and_store(device_request: DeviceRequest, store_dir: PathBuf) -> Arc<Engine> {
         let _ = std::fs::create_dir_all(store_dir.join("models"));
-        let max_resident = std::env::var("VLENY_MAX_RESIDENT_MODELS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(4);
+        let policy = ResidencyPolicy::from_env();
         let initial_device = match device_request {
             DeviceRequest::Cpu => Some(crate::runtime::BackendDevice {
                 name: "CPU".to_string(),
                 vram_total_bytes: 0,
                 is_cuda: false,
+                ordinal: None,
             }),
             _ => None,
         };
@@ -338,11 +411,13 @@ impl Engine {
             collections: Mutex::new(BTreeMap::new()),
             shm: Mutex::new(ShmRegistry::new()),
             store_dir,
-            max_resident,
+            policy,
             backend_name: "ONNX Runtime".to_string(),
             device_request,
             active_device: Mutex::new(initial_device),
             registry_lock: Mutex::new(()),
+            residency_lock: Mutex::new(()),
+            device_committed: Mutex::new(BTreeMap::new()),
             collection_bytes: AtomicUsize::new(0),
             collection_pending_bytes: AtomicUsize::new(0),
             collection_pending: AtomicUsize::new(0),
@@ -396,9 +471,13 @@ impl Engine {
                     original_path: original_path.clone(),
                     inner: Mutex::new(SlotInner {
                         state: ModelState::Error { reason, message: message.clone() },
-                        session: None,
+                        replicas: Vec::new(),
                         vram_bytes: 0,
+                        device: None,
                         last_used: Instant::now(),
+                        replicas_loading: 0,
+                    load_error: None,
+                    replica_failed: false,
                     }),
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
@@ -465,7 +544,16 @@ impl Engine {
                 onnx_path,
                 persist_dir: d,
                 original_path,
-                inner: Mutex::new(SlotInner { state: ModelState::Idle, session: None, vram_bytes: 0, last_used: Instant::now() }),
+                inner: Mutex::new(SlotInner {
+                    state: ModelState::Idle,
+                    replicas: Vec::new(),
+                    vram_bytes: 0,
+                    device: None,
+                    last_used: Instant::now(),
+                    replicas_loading: 0,
+                    load_error: None,
+                    replica_failed: false,
+                }),
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
             });
@@ -525,6 +613,24 @@ impl Engine {
         let _reg = lock(&self.registry_lock);
         let removed = lock(&self.models).remove(model_id);
         if let Some(slot) = removed {
+            // Release residency bookkeeping for the removed slot's replicas.
+            let (vram, ordinal) = {
+                let mut inner = lock(&slot.inner);
+                let vram = inner.vram_bytes.saturating_mul(inner.replicas.len() as u64);
+                let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
+                inner.replicas.clear();
+                inner.vram_bytes = 0;
+                inner.device = None;
+                (vram, ordinal)
+            };
+            if let Some(ord) = ordinal {
+                let mut committed = lock(&self.device_committed);
+                let e = committed.entry(ord).or_insert(0);
+                *e = e.saturating_sub(vram);
+                drop(committed);
+                crate::runtime::cuda_synchronize(ord);
+            }
+            slot.cv.notify_all();
             // Tombstone first: rename the persist dir to a `.trash-*` name (skipped by
             // restore_persisted) so a failed delete can never resurrect the model on restart.
             let trash = slot.persist_dir.parent().map(|parent| {
@@ -658,7 +764,16 @@ impl Engine {
             onnx_path,
             persist_dir: dir,
             original_path,
-            inner: Mutex::new(SlotInner { state: ModelState::Idle, session: None, vram_bytes: 0, last_used: Instant::now() }),
+            inner: Mutex::new(SlotInner {
+                state: ModelState::Idle,
+                replicas: Vec::new(),
+                vram_bytes: 0,
+                device: None,
+                last_used: Instant::now(),
+                replicas_loading: 0,
+                    load_error: None,
+                    replica_failed: false,
+            }),
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
         });
@@ -684,17 +799,50 @@ impl Engine {
         });
         Ok(resp)
     }
+}
 
-    /// Ensure a model slot is loaded and warmed, returning the backend session.
-    pub fn ensure_ready(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Arc<Mutex<Backend>>, CErr> {
+/// One resident backend session of a model. `busy` marks a replica handed to a request.
+pub struct Replica {
+    pub backend: Mutex<Backend>,
+    pub busy: std::sync::atomic::AtomicBool,
+}
+
+impl Replica {
+    fn new(backend: Backend) -> Arc<Self> {
+        Arc::new(Self { backend: Mutex::new(backend), busy: std::sync::atomic::AtomicBool::new(false) })
+    }
+}
+
+/// Holds a replica busy for the duration of one request and releases it on drop.
+pub struct ReplicaGuard {
+    slot: Arc<ModelSlot>,
+    replica: Arc<Replica>,
+}
+
+impl ReplicaGuard {
+    pub fn backend(&self) -> &Mutex<Backend> {
+        &self.replica.backend
+    }
+}
+
+impl Drop for ReplicaGuard {
+    fn drop(&mut self) {
+        self.replica.busy.store(false, Ordering::SeqCst);
+        self.slot.cv.notify_all();
+    }
+}
+
+impl Engine {
+    /// Ensure a model slot is loaded and warmed (primary replica only).
+    pub fn ensure_ready(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<()> {
         loop {
             {
                 let mut inner = lock(&slot.inner);
                 match &inner.state {
                     ModelState::Ready => {
-                        if let Some(s) = inner.session.clone() {
+                        if !inner.replicas.is_empty() {
                             inner.last_used = Instant::now();
-                            return Ok(s);
+                            return Ok(());
                         }
                     }
                     ModelState::Error { message, .. } => {
@@ -706,58 +854,230 @@ impl Engine {
                         continue;
                     }
                     ModelState::Idle => {
-                        inner.state = ModelState::Loading;
-                    }
-                }
-            }
-            // Perform load outside the lock (single loader per slot; others wait on Condvar).
-            // A panic inside the backend (or ORT bindings, e.g. an ORT DLL older than API 24)
-            // must not leave the slot stuck in `Loading` forever.
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_load(slot))) {
-                Ok(r) => r,
-                Err(_) => Err(LoadFail::Transient("backend load panicked".to_string())),
-            };
-            let mut inner = lock(&slot.inner);
-            match result {
-                Ok(backend) => {
-                    let device = backend.device_info().clone();
-                    inner.session = Some(Arc::new(Mutex::new(backend)));
-                    inner.state = ModelState::Ready;
-                    inner.vram_bytes = if device.is_cuda { estimate_vram(slot) } else { 0 };
-                    inner.last_used = Instant::now();
-                    {
-                        let mut active = lock(&self.active_device);
-                        // Auto/CUDA mode may pick CPU when CUDA is unavailable; a CPU-only
-                        // request keeps CPU even if a stale CUDA record somehow exists.
-                        if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
-                            *active = Some(device);
+                        if let Some(msg) = &inner.load_error {
+                            return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
                         }
+                        inner.state = ModelState::Loading;
+                        drop(inner);
+                        self.load_primary(slot);
+                        continue;
                     }
-                    slot.cv.notify_all();
-                    return Ok(inner.session.clone().unwrap());
-                }
-                Err(LoadFail::Terminal(reason, msg)) => {
-                    inner.state = ModelState::Error { reason, message: msg.clone() };
-                    inner.vram_bytes = 0;
-                    drop(inner);
-                    Self::persist_error_state(self, slot, reason, &msg);
-                    slot.cv.notify_all();
-                    return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {msg}", slot.model_id)));
-                }
-                Err(LoadFail::Transient(msg)) => {
-                    inner.state = ModelState::Idle;
-                    inner.session = None;
-                    slot.cv.notify_all();
-                    return Err(CErr::new(Code::EngineUnavailable, msg));
                 }
             }
         }
     }
 
-    fn do_load(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Backend, LoadFail> {
-        // Enforce LRU if at capacity.
-        self.evict_if_needed(slot).map_err(LoadFail::Transient)?;
+    /// Acquire an idle replica for one request, loading the model and expanding the replica
+    /// pool on demand when every existing replica is busy.
+    pub fn acquire_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<ReplicaGuard> {
+        loop {
+            // Make sure the model is resident.
+            {
+                let mut inner = lock(&slot.inner);
+                match &inner.state {
+                    ModelState::Ready => {
+                        inner.last_used = Instant::now();
+                    }
+                    ModelState::Error { message, .. } => {
+                        return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
+                    }
+                    ModelState::Loading | ModelState::Warming => {
+                        let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+                        drop(g);
+                        continue;
+                    }
+                    ModelState::Idle => {
+                        if let Some(msg) = &inner.load_error {
+                            return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
+                        }
+                        inner.state = ModelState::Loading;
+                        drop(inner);
+                        self.load_primary(slot);
+                        continue;
+                    }
+                }
+            }
+            // Try to claim an idle replica.
+            {
+                let inner = lock(&slot.inner);
+                for r in &inner.replicas {
+                    if r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        return Ok(ReplicaGuard { slot: slot.clone(), replica: r.clone() });
+                    }
+                }
+            }
+            // Every replica is busy: expand on demand if allowed.
+            if self.can_add_replica(slot) {
+                match self.add_replica(slot) {
+                    Ok(Some(replica)) => {
+                        replica.busy.store(true, Ordering::SeqCst);
+                        return Ok(ReplicaGuard { slot: slot.clone(), replica });
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // Wait for a replica to become free (or for the slot state to change). A previous
+            // transient load failure left the slot Idle with an error; report it rather than
+            // retrying forever.
+            let inner = lock(&slot.inner);
+            if let Some(msg) = &inner.load_error {
+                return Err(CErr::new(Code::EngineUnavailable, msg.clone()));
+            }
+            if !inner.state.is_ready() {
+                drop(inner);
+                continue;
+            }
+            let (g, _) = slot.cv.wait_timeout(inner, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            drop(g);
+        }
+    }
 
+    /// Whether another replica may be added for `slot` (count limit and VRAM budget).
+    fn can_add_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> bool {
+        let inner = lock(&slot.inner);
+        if !inner.state.is_ready() || inner.replicas_loading > 0 || inner.replica_failed {
+            return false;
+        }
+        if inner.replicas.len() >= self.policy.max_replicas {
+            return false;
+        }
+        let Some(device) = &inner.device else { return false };
+        let Some(ordinal) = device.ordinal else {
+            // CPU model: no VRAM budget to check.
+            return true;
+        };
+        let committed = *lock(&self.device_committed).get(&ordinal).unwrap_or(&0);
+        let info = crate::runtime::cuda_device_info(ordinal);
+        let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
+        budget.saturating_sub(committed) >= inner.vram_bytes
+    }
+
+    /// Add one replica to `slot` (synchronously, under `residency_lock`). Returns `None` when
+    /// the slot was unloaded, evicted, or the budget no longer allows another replica.
+    fn add_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> CResult<Option<Arc<Replica>>> {
+        let _residency = lock(&self.residency_lock);
+        let (ordinal, device, need_vram) = {
+            let mut inner = lock(&slot.inner);
+            if !inner.state.is_ready() {
+                return Ok(None);
+            }
+            if inner.replicas.len() >= self.policy.max_replicas || inner.replicas_loading > 0 {
+                return Ok(None);
+            }
+            let Some(device) = inner.device.clone() else { return Ok(None) };
+            let ordinal = device.ordinal;
+            if let Some(ord) = ordinal {
+                let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
+                let info = crate::runtime::cuda_device_info(ord);
+                let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
+                if budget.saturating_sub(committed) < inner.vram_bytes {
+                    return Ok(None);
+                }
+            }
+            inner.replicas_loading += 1;
+            (ordinal, device, inner.vram_bytes)
+        };
+        let result = if let Some(ord) = ordinal {
+            let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
+            let info = crate::runtime::cuda_device_info(ord);
+            let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
+            let remaining = budget.saturating_sub(committed);
+            let target = LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining.max(need_vram)) };
+            self.load_backend(slot, &target).map_err(|msg| CErr::new(Code::EngineUnavailable, msg))
+        } else {
+            self.load_backend(slot, &LoadTarget::Cpu).map_err(|msg| CErr::new(Code::EngineUnavailable, msg))
+        };
+        let mut inner = lock(&slot.inner);
+        inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+        match result {
+            Ok(backend) => {
+                if !inner.state.is_ready() || inner.device.as_ref().and_then(|d| d.ordinal) != device.ordinal {
+                    // Slot was evicted or changed device while we loaded; drop the backend.
+                    slot.cv.notify_all();
+                    return Ok(None);
+                }
+                let vram = backend_vram_estimate(slot, backend.device_info());
+                if let Some(ord) = ordinal {
+                    let mut committed = lock(&self.device_committed);
+                    *committed.entry(ord).or_insert(0) += vram;
+                }
+                inner.vram_bytes = vram;
+                let replica = Replica::new(backend);
+                inner.replicas.push(replica.clone());
+                slot.cv.notify_all();
+                Ok(Some(replica))
+            }
+            Err(e) => {
+                // Expansion failed (e.g. out of memory): keep the existing replicas serving and
+                // let this request wait for one of them instead of failing.
+                eprintln!("dlengine: cannot add replica for model `{}`: {}", slot.model_id, e.message);
+                inner.replica_failed = true;
+                slot.cv.notify_all();
+                Ok(None)
+            }
+        }
+    }
+
+    fn load_primary(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
+        let _residency = lock(&self.residency_lock);
+        // Another thread may have finished loading while we waited for the residency lock.
+        {
+            let inner = lock(&slot.inner);
+            if matches!(inner.state, ModelState::Ready | ModelState::Error { .. }) {
+                return;
+            }
+        }
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.do_load(slot))) {
+            Ok(r) => r,
+            Err(_) => Err(LoadFail::Transient("backend load panicked".to_string())),
+        };
+        let mut inner = lock(&slot.inner);
+        match result {
+            Ok(backend) => {
+                let device = backend.device_info().clone();
+                let vram = backend_vram_estimate(slot, &device);
+                if let Some(ordinal) = device.ordinal {
+                    let mut committed = lock(&self.device_committed);
+                    *committed.entry(ordinal).or_insert(0) += vram;
+                }
+                inner.replicas = vec![Replica::new(backend)];
+                inner.vram_bytes = vram;
+                inner.device = Some(device.clone());
+                inner.state = ModelState::Ready;
+                inner.last_used = Instant::now();
+                inner.load_error = None;
+                inner.replica_failed = false;
+                {
+                    let mut active = lock(&self.active_device);
+                    if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
+                        *active = Some(device);
+                    }
+                }
+                slot.cv.notify_all();
+            }
+            Err(LoadFail::Terminal(reason, msg)) => {
+                inner.state = ModelState::Error { reason, message: msg.clone() };
+                inner.vram_bytes = 0;
+                inner.replicas.clear();
+                inner.device = None;
+                inner.load_error = None;
+                drop(inner);
+                Self::persist_error_state(self, slot, reason, &msg);
+                slot.cv.notify_all();
+            }
+            Err(LoadFail::Transient(msg)) => {
+                inner.state = ModelState::Idle;
+                inner.replicas.clear();
+                inner.device = None;
+                inner.load_error = Some(msg.clone());
+                slot.cv.notify_all();
+                eprintln!("dlengine: model `{}` failed to load: {msg}", slot.model_id);
+            }
+        }
+    }
+
+    fn do_load(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Result<Backend, LoadFail> {
         // Re-verify stored private copy identity.
         let onnx_bytes = std::fs::read(&slot.onnx_path).map_err(|e| {
             LoadFail::Terminal(pb::ModelFailureReason::Package, format!("cannot read stored model.onnx: {e}"))
@@ -774,20 +1094,104 @@ impl Engine {
             return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
         }
         drop(onnx_bytes);
-        let (h, w) = (slot.manifest.profile_data.input.height as usize, slot.manifest.profile_data.input.width as usize);
-        Backend::load(&slot.onnx_path, h, w, 1, self.device_request).map_err(|(terminal, msg)| {
-            if terminal {
-                LoadFail::Terminal(pb::ModelFailureReason::Backend, msg)
-            } else {
-                LoadFail::Transient(msg)
+
+        let candidates = self.device_request.cuda_candidates();
+        if candidates.is_empty() {
+            self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
+            return self.load_backend(slot, &LoadTarget::Cpu).map_err(|m| LoadFail::Terminal(pb::ModelFailureReason::Backend, m));
+        }
+
+        // Pick the allowed CUDA device with the most remaining budget that can hold one replica.
+        // If session creation fails on that device, retry the remaining allowed devices before
+        // falling back to CPU.
+        let estimate = estimate_model_vram(slot);
+        let mut remaining_candidates = candidates;
+        let mut errors: Vec<String> = Vec::new();
+        let mut last_cuda_error: Option<(usize, String)> = None;
+        loop {
+            let chosen = loop {
+                let mut best: Option<(usize, u64)> = None;
+                errors.clear();
+                for ordinal in &remaining_candidates {
+                    let Some(info) = crate::runtime::cuda_device_info(*ordinal) else {
+                        errors.push(format!("cuda:{ordinal}: device not found"));
+                        continue;
+                    };
+                    let budget = self.policy.device_budget(info.total_bytes);
+                    let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
+                    let remaining = budget.saturating_sub(committed);
+                    let free_ok = info
+                        .free_bytes
+                        .is_none_or(|free| free >= estimate.saturating_add(CUDA_VRAM_RESERVE_BYTES));
+                    if remaining >= estimate && free_ok {
+                        if best.is_none_or(|(_, best_rem)| remaining > best_rem) {
+                            best = Some((*ordinal, remaining));
+                        }
+                    } else {
+                        errors.push(format!(
+                            "cuda:{ordinal}: insufficient VRAM (need {estimate}, remaining budget {remaining}, free {:?})",
+                            info.free_bytes
+                        ));
+                    }
+                }
+                if let Some((ordinal, remaining)) = best {
+                    break Some((ordinal, remaining));
+                }
+                // Try evicting LRU models on the allowed devices to make room.
+                if self.evict_for_vram(&remaining_candidates, estimate) {
+                    continue;
+                }
+                break None;
+            };
+            let Some((ordinal, remaining)) = chosen else { break };
+            self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
+            let target = LoadTarget::Cuda { ordinal, vram_limit: Some(remaining.max(estimate)) };
+            match self.load_backend(slot, &target) {
+                Ok(backend) => return Ok(backend),
+                Err(cuda_err) => {
+                    remaining_candidates.retain(|o| *o != ordinal);
+                    if remaining_candidates.is_empty() {
+                        last_cuda_error = Some((ordinal, cuda_err));
+                        break;
+                    }
+                    eprintln!("dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); trying another device");
+                    last_cuda_error = Some((ordinal, cuda_err));
+                }
             }
-        })
+        }
+
+        if let Some((ordinal, cuda_err)) = last_cuda_error {
+            if matches!(self.device_request, DeviceRequest::Auto) {
+                eprintln!("dlengine: CUDA unavailable ({cuda_err}); falling back to CPU");
+            } else {
+                eprintln!("dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); falling back to CPU");
+            }
+        } else if !errors.is_empty() {
+            eprintln!(
+                "dlengine: no CUDA device can hold model `{}` ({}); falling back to CPU",
+                slot.model_id,
+                errors.join("; ")
+            );
+        }
+        self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
+        self.load_backend(slot, &LoadTarget::Cpu).map_err(|m| LoadFail::Terminal(pb::ModelFailureReason::Backend, m))
     }
 
-    fn evict_if_needed(&self, current: &Arc<ModelSlot>) -> Result<(), String> {
+    /// Load a backend session on `target`; returns a human-readable error message.
+    fn load_backend(self: &Arc<Self>, slot: &Arc<ModelSlot>, target: &LoadTarget) -> Result<Backend, String> {
+        let (h, w) = (
+            slot.manifest.profile_data.input.height as usize,
+            slot.manifest.profile_data.input.width as usize,
+        );
+        Backend::load(&slot.onnx_path, h, w, 1, target).map_err(|(_, msg)| msg)
+    }
+
+    /// Enforce `policy.max_resident_models` (0 = unlimited) by evicting LRU idle models.
+    fn evict_for_model_limit(&self, current: &Arc<ModelSlot>) -> Result<(), String> {
+        if self.policy.max_resident_models == 0 {
+            return Ok(());
+        }
         loop {
-            // Count resident models plus slots currently loading (including `current` and any
-            // other loader racing with us): each Loading slot is about to add one resident.
             let (resident, loading) = {
                 let models = lock(&self.models);
                 let mut resident = Vec::new();
@@ -801,36 +1205,101 @@ impl Engine {
                 }
                 (resident, loading)
             };
-            if resident.len() + loading <= self.max_resident {
+            if resident.len() + loading <= self.policy.max_resident_models {
                 return Ok(());
             }
-            // pick LRU with no in-flight requests, excluding current
-            let mut candidates: Vec<(Instant, Arc<ModelSlot>)> = resident
-                .iter()
-                .filter(|s| s.in_flight.load(Ordering::SeqCst) == 0 && !Arc::ptr_eq(s, current))
-                .map(|s| (lock(&s.inner).last_used, s.clone()))
-                .collect();
-            candidates.sort_by_key(|(t, _)| *t);
-            let mut evicted = false;
-            for (_, cand) in candidates {
-                let mut inner = lock(&cand.inner);
-                if matches!(inner.state, ModelState::Ready) && cand.in_flight.load(Ordering::SeqCst) == 0 {
-                    inner.session = None;
-                    inner.state = ModelState::Idle;
-                    inner.vram_bytes = 0;
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
-                if resident.len() < self.max_resident {
-                    // Only loaders remain to count; wait for a Loading slot to settle and retry.
+            if !self.evict_one(current) {
+                if resident.len() < self.policy.max_resident_models {
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
                 return Err("no evictable model: all resident models have in-flight requests".into());
             }
         }
+    }
+
+    /// Evict LRU idle models on `devices` until `need` bytes of budget are free.
+    fn evict_for_vram(&self, devices: &[usize], need: u64) -> bool {
+        let mut freed_any = false;
+        loop {
+            let mut best: Option<(usize, Instant, Arc<ModelSlot>)> = None;
+            for ordinal in devices {
+                let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
+                let info = crate::runtime::cuda_device_info(*ordinal);
+                let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
+                if budget.saturating_sub(committed) >= need {
+                    return true;
+                }
+                let models = lock(&self.models);
+                for s in models.values() {
+                    if s.in_flight.load(Ordering::SeqCst) != 0 {
+                        continue;
+                    }
+                    let inner = lock(&s.inner);
+                    if !inner.state.is_ready() {
+                        continue;
+                    }
+                    if inner.device.as_ref().and_then(|d| d.ordinal) != Some(*ordinal) {
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|(_, t, _)| inner.last_used < *t) {
+                        best = Some((*ordinal, inner.last_used, s.clone()));
+                    }
+                }
+            }
+            let Some((ordinal, _, victim)) = best else { return freed_any };
+            if self.evict_slot(&victim, ordinal) {
+                freed_any = true;
+            } else {
+                return freed_any;
+            }
+        }
+    }
+
+    /// Evict the LRU idle model other than `current`.
+    fn evict_one(&self, current: &Arc<ModelSlot>) -> bool {
+        let mut best: Option<(Instant, Arc<ModelSlot>)> = None;
+        {
+            let models = lock(&self.models);
+            for s in models.values() {
+                if Arc::ptr_eq(s, current) || s.in_flight.load(Ordering::SeqCst) != 0 {
+                    continue;
+                }
+                let inner = lock(&s.inner);
+                if inner.state.is_ready() && best.as_ref().is_none_or(|(t, _)| inner.last_used < *t) {
+                    best = Some((inner.last_used, s.clone()));
+                }
+            }
+        }
+        let Some((_, victim)) = best else { return false };
+        let ordinal = lock(&victim.inner).device.as_ref().and_then(|d| d.ordinal);
+        self.evict_slot(&victim, ordinal.unwrap_or(usize::MAX))
+    }
+
+    fn evict_slot(&self, victim: &Arc<ModelSlot>, ordinal: usize) -> bool {
+        let vram = {
+            let mut inner = lock(&victim.inner);
+            if !inner.state.is_ready() || victim.in_flight.load(Ordering::SeqCst) != 0 {
+                return false;
+            }
+            let vram = inner.vram_bytes * inner.replicas.len() as u64;
+            inner.replicas.clear();
+            inner.state = ModelState::Idle;
+            inner.vram_bytes = 0;
+            inner.device = None;
+            vram
+        };
+        if ordinal != usize::MAX {
+            {
+                let mut committed = lock(&self.device_committed);
+                let e = committed.entry(ordinal).or_insert(0);
+                *e = e.saturating_sub(vram);
+            }
+            // Sessions were dropped; wait for queued GPU work to finish so memory is returned.
+            crate::runtime::cuda_synchronize(ordinal);
+        }
+        victim.cv.notify_all();
+        true
     }
 
     pub fn expire_collections(&self, colls: &mut BTreeMap<String, Arc<CollectionSlot>>) {
@@ -860,7 +1329,11 @@ impl Engine {
         for slot in models.values() {
             let inner = lock(&slot.inner);
             let state = inner.state.clone();
-            let vram = if matches!(state, ModelState::Ready) { inner.vram_bytes } else { 0 };
+            let vram = if matches!(state, ModelState::Ready) {
+                inner.vram_bytes.saturating_mul(inner.replicas.len() as u64)
+            } else {
+                0
+            };
             vram_used = vram_used.saturating_add(vram);
             let last_error = match &state {
                 ModelState::Error { reason, message } => Some(pb::ModelFailure { reason: *reason as i32, message: message.clone() }),
@@ -917,8 +1390,20 @@ pub enum LoadFail {
     Transient(String),
 }
 
-fn estimate_vram(slot: &ModelSlot) -> u64 {
-    std::fs::metadata(&slot.onnx_path).map(|m| m.len()).unwrap_or(0)
+/// Estimated VRAM needed to hold one replica of a model: ONNX file size plus fixed session
+/// overhead (CUDA arena, cuBLAS/cuDNN handles, workspace).
+pub fn estimate_model_vram(slot: &ModelSlot) -> u64 {
+    let file = std::fs::metadata(&slot.onnx_path).map(|m| m.len()).unwrap_or(0);
+    file.saturating_add(CUDA_SESSION_OVERHEAD_BYTES)
+}
+
+/// Estimated VRAM occupied by one resident replica on `device` (0 on CPU).
+fn backend_vram_estimate(slot: &ModelSlot, device: &crate::runtime::BackendDevice) -> u64 {
+    if device.is_cuda {
+        estimate_model_vram(slot)
+    } else {
+        0
+    }
 }
 
 fn empty_graph() -> crate::onnx_check::GraphInfo {
@@ -1447,14 +1932,14 @@ pub fn execute_prepared(
     slot.in_flight.fetch_add(1, Ordering::SeqCst);
     let _guard = InFlightGuard(&slot.in_flight);
 
-    let session = engine.ensure_ready(&slot)?;
-    let result = run_inference(&slot, &session, &prepared, request_id)?;
+    let guard = engine.acquire_replica(&slot)?;
+    let result = run_inference(&slot, &guard, &prepared, request_id)?;
     Ok((result, lease))
 }
 
 fn run_inference(
     slot: &Arc<ModelSlot>,
-    session: &Arc<Mutex<Backend>>,
+    guard: &ReplicaGuard,
     prepared: &PreparedRequest,
     request_id: &str,
 ) -> CResult<pb::InferResult> {
@@ -1498,7 +1983,7 @@ fn run_inference(
             buf[i * per..(i + 1) * per].copy_from_slice(&p.tensor);
         }
         let t0 = Instant::now();
-        let outs = run_session(session, &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+        let outs = run_session(guard.backend(), &buf, &[n_items, 3, target_h as usize, target_w as usize])?;
         infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         drop(buf);
         // Outputs are borrowed for decoding and sliced per batch index, never cloned per item.
@@ -1519,7 +2004,7 @@ fn run_inference(
                 })?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let t0 = Instant::now();
-            let outs = run_session(session, &p.tensor, &[1, 3, target_h as usize, target_w as usize])?;
+            let outs = run_session(guard.backend(), &p.tensor, &[1, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             drop(p);
             let mapped = map_outputs(slot, &outs);
@@ -1592,15 +2077,13 @@ fn decode_item(
 }
 
 fn run_session(
-    session: &Arc<Mutex<Backend>>,
+    session: &Mutex<Backend>,
     input: &[f32],
     shape: &[usize],
 ) -> CResult<RawSessionOutputs> {
-    let sess = session.clone();
-    let shape = shape.to_vec();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let mut guard = lock(&sess);
-        guard.run(input, &shape)
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = lock(session);
+        guard.run(input, shape)
     }));
     match res {
         Ok(r) => r,

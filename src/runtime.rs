@@ -7,56 +7,78 @@
 //! output extraction.
 
 use crate::err::{CErr, CResult, Code};
-use ort::environment::Environment;
+use ort::environment::{Environment, GlobalThreadPoolOptions};
+use ort::ep::{ArenaExtendStrategy, CUDA};
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
 use ort::value::TensorRef;
 use std::path::{Path, PathBuf};
+
 use std::sync::Mutex;
 
 const CUDA_EP_NAME: &str = "CUDAExecutionProvider";
 const RECORD_EP_ASSIGNMENT_KEY: &str = "session.record_ep_graph_assignment_info";
 
-/// Requested execution device from `--device`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Requested execution device(s) from `--device`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceRequest {
     /// Try CUDA device 0 first, then fall back to CPU.
     Auto,
     /// CPU only.
     Cpu,
-    /// Explicit CUDA device ordinal, falling back to CPU when initialization fails.
-    Cuda(usize),
+    /// One or more CUDA device ordinals (tried in order, falling back to CPU when all fail).
+    Cuda(Vec<usize>),
 }
 
 impl DeviceRequest {
-    /// Parse `auto`, `cpu`, `cuda` or `cuda:N`.
+    /// Parse `auto`, `cpu`, `cuda`, `cuda:N`, or a comma-separated list of `cuda[:N]` entries.
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "auto" => return Ok(Self::Auto),
-            "cpu" => return Ok(Self::Cpu),
-            "cuda" => return Ok(Self::Cuda(0)),
-            _ => {}
+        let t = s.trim();
+        if t == "auto" {
+            return Ok(Self::Auto);
         }
-        let Some(rest) = s.strip_prefix("cuda:") else {
+        if t == "cpu" {
+            return Ok(Self::Cpu);
+        }
+        let mut ordinals: Vec<usize> = Vec::new();
+        for part in t.split(',') {
+            let part = part.trim();
+            let ordinal = if part == "cuda" {
+                0
+            } else if let Some(rest) = part.strip_prefix("cuda:") {
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!(
+                        "invalid device `{s}`: expected auto, cpu, cuda[:N], or a comma-separated list of cuda[:N]"
+                    ));
+                }
+                let ordinal: usize = rest
+                    .parse()
+                    .map_err(|_| format!("invalid CUDA device `{s}`: device index is out of range"))?;
+                if ordinal > i32::MAX as usize {
+                    return Err(format!("invalid CUDA device `{s}`: device index is out of range"));
+                }
+                ordinal
+            } else {
+                return Err(format!(
+                    "invalid device `{s}`: expected auto, cpu, cuda[:N], or a comma-separated list of cuda[:N]"
+                ));
+            };
+            if !ordinals.contains(&ordinal) {
+                ordinals.push(ordinal);
+            }
+        }
+        if ordinals.is_empty() {
             return Err(format!("invalid device `{s}`: expected auto, cpu, or cuda[:N]"));
-        };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid CUDA device `{s}`: expected cuda or cuda:N"));
         }
-        let ordinal: usize = rest
-            .parse()
-            .map_err(|_| format!("invalid CUDA device `{s}`: device index is out of range"))?;
-        if ordinal > i32::MAX as usize {
-            return Err(format!("invalid CUDA device `{s}`: device index is out of range"));
-        }
-        Ok(Self::Cuda(ordinal))
+        Ok(Self::Cuda(ordinals))
     }
 
-    fn cuda_ordinal(self) -> Option<usize> {
+    /// CUDA ordinals to try, in order. Empty for `cpu`.
+    pub fn cuda_candidates(&self) -> Vec<usize> {
         match self {
-            Self::Cuda(n) => Some(n),
-            Self::Auto => Some(0),
-            Self::Cpu => None,
+            Self::Cpu => Vec::new(),
+            Self::Auto => vec![0],
+            Self::Cuda(v) => v.clone(),
         }
     }
 }
@@ -67,6 +89,7 @@ pub struct BackendDevice {
     pub name: String,
     pub vram_total_bytes: u64,
     pub is_cuda: bool,
+    pub ordinal: Option<usize>,
 }
 
 fn non_empty_env_path(name: &str) -> Option<PathBuf> {
@@ -173,38 +196,61 @@ fn environment() -> Result<Environment, String> {
     // PATH must already be prepared by the caller before any threads are spawned
     // (`std::env::set_var` is not thread-safe); see `prepare_cuda_environment`.
     let lib = ort_library_path();
+    // One shared global intra-op thread pool sized to the machine, so multiple CPU sessions
+    // (model replicas) do not each spawn a full set of threads. Sessions created with
+    // `with_independent_thread_pool` (CUDA sessions) ignore it.
+    let pool = GlobalThreadPoolOptions::default()
+        .with_intra_threads(cpu_thread_count())
+        .and_then(|p| p.with_spin_control(false))
+        .map_err(|e| format!("Failed to configure the ONNX Runtime thread pool: {e}"))?;
     let built = ort::init_from(&lib)
         .map_err(|e| format!("Failed to load ONNX Runtime from `{}`: {e}", lib.display()))?
         .with_name("dlengine")
         .with_telemetry(false)
+        .with_global_thread_pool(pool)
         .build()
         .map_err(|e| format!("Failed to create the ONNX Runtime environment: {e}"))?;
     *env = Some(built.clone());
     Ok(built)
 }
 
-fn configure_builder(env: &Environment) -> Result<SessionBuilder, String> {
-    let num_threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    let builder = Session::builder(env)
+fn cpu_thread_count() -> usize {
+    std::env::var("VLENY_CPU_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
+}
+
+fn configure_builder(env: &Environment, independent_pool: bool) -> Result<SessionBuilder, String> {
+    let mut builder = Session::builder(env)
         .map_err(|e| format!("Failed to create session builder: {e}"))?;
-    builder
+    builder = builder
         .with_optimization_level(GraphOptimizationLevel::All)
         .map_err(|e| format!("Failed to set optimization level: {e}"))?
-        .with_intra_threads(num_threads)
-        .map_err(|e| format!("Failed to set intra-op thread count: {e}"))?
         .with_inter_threads(1)
         .map_err(|e| format!("Failed to set inter-op thread count: {e}"))?
         // Memory pattern only applies to fixed shapes; graphs with dynamic dimensions must
         // not reuse a pattern across differently shaped runs.
         .with_memory_pattern(false)
-        .map_err(|e| format!("Failed to disable memory pattern: {e}"))
+        .map_err(|e| format!("Failed to disable memory pattern: {e}"))?;
+    if independent_pool {
+        // CUDA kernels do not use the CPU thread pool; keep a minimal private pool so this
+        // session never competes for the shared CPU pool.
+        builder = builder
+            .with_independent_thread_pool()
+            .map_err(|e| format!("Failed to use an independent thread pool: {e}"))?
+            .with_intra_threads(1)
+            .map_err(|e| format!("Failed to set intra-op thread count: {e}"))?;
+    }
+    Ok(builder)
 }
 
 fn build_cpu_session(env: &Environment, path: &Path) -> Result<Session, String> {
     // `ort` enables ORT's automatic EP selection by default; pin the policy to CPU explicitly
     // so the fallback session never picks another accelerator. A CPU-only session registers no
     // provider factory, leaving ORT to add the implicit CPU EP after applying this policy.
-    let mut builder = configure_builder(env)?;
+    let mut builder = configure_builder(env, false)?;
     builder = builder
         .with_auto_device(AutoDevicePolicy::PreferCPU)
         .map_err(|e| format!("Failed to select CPU execution provider: {e}"))?;
@@ -213,16 +259,27 @@ fn build_cpu_session(env: &Environment, path: &Path) -> Result<Session, String> 
         .map_err(|e| format!("Failed to load model on CPU: {e}"))
 }
 
-fn build_cuda_session(env: &Environment, path: &Path, ordinal: usize) -> Result<Session, String> {
-    let cuda = ort::ep::CUDA::default()
+fn build_cuda_session(
+    env: &Environment,
+    path: &Path,
+    ordinal: usize,
+    vram_limit: Option<u64>,
+) -> Result<Session, String> {
+    let mut cuda = CUDA::default()
         .with_device_id(ordinal as i32)
-        .build()
-        .error_on_failure();
-    let mut builder = configure_builder(env)?;
+        // Heuristic kernel search avoids the EXHAUSTIVE cuDNN autotune, which spikes memory
+        // and conflicts when sessions are created on the same GPU from multiple threads.
+        .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+        .with_conv_max_workspace(false)
+        .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested);
+    if let Some(limit) = vram_limit {
+        cuda = cuda.with_memory_limit(limit.min(usize::MAX as u64) as usize);
+    }
+    let mut builder = configure_builder(env, true)?;
     builder = builder
         .with_config_entry(RECORD_EP_ASSIGNMENT_KEY, "1")
         .map_err(|e| format!("Failed to enable EP graph assignment tracking: {e}"))?
-        .with_execution_providers([cuda])
+        .with_execution_providers([cuda.build().error_on_failure()])
         .map_err(|e| format!("Failed to initialize CUDA execution provider: {e}"))?;
     builder
         .commit_from_file(path)
@@ -287,8 +344,18 @@ fn session_uses_cuda(session: &Session) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Information about one CUDA device queried through the driver API.
+#[derive(Debug, Clone)]
+pub struct CudaDeviceInfo {
+    pub ordinal: usize,
+    pub name: String,
+    pub total_bytes: u64,
+    pub free_bytes: Option<u64>,
+}
+
 #[cfg(windows)]
-fn query_cuda_device(ordinal: usize) -> Option<(String, u64)> {
+mod cuda_driver {
+    use super::CudaDeviceInfo;
     use std::ffi::{c_char, c_void, CStr, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
@@ -297,14 +364,30 @@ fn query_cuda_device(ordinal: usize) -> Option<(String, u64)> {
 
     type CuInit = unsafe extern "system" fn(u32) -> i32;
     type CuDeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
+    type CuDeviceGetCount = unsafe extern "system" fn(*mut i32) -> i32;
     type CuDeviceGetName = unsafe extern "system" fn(*mut c_char, i32, i32) -> i32;
     type CuDeviceTotalMem = unsafe extern "system" fn(*mut usize, i32) -> i32;
+    type CuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> i32;
+    type CuDevicePrimaryCtxRetain = unsafe extern "system" fn(*mut *mut c_void, i32) -> i32;
+    type CuDevicePrimaryCtxRelease = unsafe extern "system" fn(i32) -> i32;
+    type CuCtxPushCurrent = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuCtxPopCurrent = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+    type CuCtxSetCurrent = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuCtxSynchronize = unsafe extern "system" fn() -> i32;
 
     struct CudaDriver {
         cu_init: CuInit,
         cu_device_get: CuDeviceGet,
+        cu_device_get_count: Option<CuDeviceGetCount>,
         cu_device_get_name: CuDeviceGetName,
         cu_device_total_mem: CuDeviceTotalMem,
+        cu_mem_get_info: Option<CuMemGetInfo>,
+        cu_primary_ctx_retain: Option<CuDevicePrimaryCtxRetain>,
+        cu_primary_ctx_release: Option<CuDevicePrimaryCtxRelease>,
+        cu_ctx_push_current: Option<CuCtxPushCurrent>,
+        cu_ctx_pop_current: Option<CuCtxPopCurrent>,
+        cu_ctx_set_current: Option<CuCtxSetCurrent>,
+        cu_ctx_synchronize: Option<CuCtxSynchronize>,
     }
 
     static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
@@ -317,88 +400,282 @@ fn query_cuda_device(ordinal: usize) -> Option<(String, u64)> {
         Some(std::mem::transmute_copy(&addr))
     }
 
-    let driver: &CudaDriver = DRIVER.get_or_init(|| {
-        let wide: Vec<u16> = OsStr::new("nvcuda.dll")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if handle.is_null() {
-            return None;
-        }
-        // SAFETY: all symbolic lookups use NUL-terminated ASCII names and the matching
-        // function pointer type; `cuDeviceTotalMem_v2` is the 64-bit ABI entry point.
-        let loaded = unsafe {
-            let cu_init: Option<CuInit> = symbol(handle, b"cuInit\0");
-            let cu_device_get: Option<CuDeviceGet> = symbol(handle, b"cuDeviceGet\0");
-            let cu_device_get_name: Option<CuDeviceGetName> =
-                symbol(handle, b"cuDeviceGetName\0");
-            let cu_device_total_mem: Option<CuDeviceTotalMem> = symbol(handle, b"cuDeviceTotalMem_v2\0")
-                .or_else(|| symbol(handle, b"cuDeviceTotalMem\0"));
-            match (cu_init, cu_device_get, cu_device_get_name, cu_device_total_mem) {
-                (Some(cu_init), Some(cu_device_get), Some(cu_device_get_name), Some(cu_device_total_mem)) => {
-                    Some(CudaDriver { cu_init, cu_device_get, cu_device_get_name, cu_device_total_mem })
+    fn driver() -> Option<&'static CudaDriver> {
+        DRIVER
+            .get_or_init(|| {
+                let wide: Vec<u16> = OsStr::new("nvcuda.dll")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if handle.is_null() {
+                    return None;
                 }
-                _ => None,
-            }
-        };
-        if loaded.is_none() {
-            // The driver may be absent or too old; do not keep a dangling module reference.
-            unsafe { FreeLibrary(handle) };
-        }
-        loaded
-    }).as_ref()?;
-
-    if ordinal > i32::MAX as usize {
-        return None;
+                // SAFETY: all symbolic lookups use NUL-terminated ASCII names and the matching
+                // function pointer types; the `_v2` entry points are the 64-bit ABI variants.
+                let loaded = unsafe {
+                    let cu_init: Option<CuInit> = symbol(handle, b"cuInit\0");
+                    let cu_device_get: Option<CuDeviceGet> = symbol(handle, b"cuDeviceGet\0");
+                    let cu_device_get_count: Option<CuDeviceGetCount> = symbol(handle, b"cuDeviceGetCount\0");
+                    let cu_device_get_name: Option<CuDeviceGetName> = symbol(handle, b"cuDeviceGetName\0");
+                    let cu_device_total_mem: Option<CuDeviceTotalMem> =
+                        symbol(handle, b"cuDeviceTotalMem_v2\0").or_else(|| symbol(handle, b"cuDeviceTotalMem\0"));
+                    let cu_mem_get_info: Option<CuMemGetInfo> = symbol(handle, b"cuMemGetInfo_v2\0")
+                        .or_else(|| symbol(handle, b"cuMemGetInfo\0"));
+                    let cu_primary_ctx_retain: Option<CuDevicePrimaryCtxRetain> =
+                        symbol(handle, b"cuDevicePrimaryCtxRetain\0");
+                    let cu_primary_ctx_release: Option<CuDevicePrimaryCtxRelease> =
+                        symbol(handle, b"cuDevicePrimaryCtxRelease_v2\0")
+                            .or_else(|| symbol(handle, b"cuDevicePrimaryCtxRelease\0"));
+                    let cu_ctx_push_current: Option<CuCtxPushCurrent> = symbol(handle, b"cuCtxPushCurrent_v2\0")
+                        .or_else(|| symbol(handle, b"cuCtxPushCurrent\0"));
+                    let cu_ctx_pop_current: Option<CuCtxPopCurrent> = symbol(handle, b"cuCtxPopCurrent_v2\0")
+                        .or_else(|| symbol(handle, b"cuCtxPopCurrent\0"));
+                    let cu_ctx_set_current: Option<CuCtxSetCurrent> = symbol(handle, b"cuCtxSetCurrent\0");
+                    let cu_ctx_synchronize: Option<CuCtxSynchronize> = symbol(handle, b"cuCtxSynchronize\0");
+                    match (cu_init, cu_device_get, cu_device_get_name, cu_device_total_mem) {
+                        (Some(cu_init), Some(cu_device_get), Some(cu_device_get_name), Some(cu_device_total_mem)) => {
+                            Some(CudaDriver {
+                                cu_init,
+                                cu_device_get,
+                                cu_device_get_count,
+                                cu_device_get_name,
+                                cu_device_total_mem,
+                                cu_mem_get_info,
+                                cu_primary_ctx_retain,
+                                cu_primary_ctx_release,
+                                cu_ctx_push_current,
+                                cu_ctx_pop_current,
+                                cu_ctx_set_current,
+                                cu_ctx_synchronize,
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+                if loaded.is_none() {
+                    // The driver may be absent or too old; do not keep a dangling module reference.
+                    unsafe { FreeLibrary(handle) };
+                }
+                loaded
+            })
+            .as_ref()
     }
-    // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
-    unsafe {
-        if (driver.cu_init)(0) != 0 {
+
+    /// Query a CUDA device's name, total memory and (when the driver API allows it) free
+    /// memory through the device's primary context, which ONNX Runtime also uses.
+    pub fn query(ordinal: usize) -> Option<CudaDeviceInfo> {
+        let driver = driver()?;
+        if ordinal > i32::MAX as usize {
             return None;
         }
-        let mut dev: i32 = 0;
-        if (driver.cu_device_get)(&mut dev, ordinal as i32) != 0 {
+        // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
+        unsafe {
+            if (driver.cu_init)(0) != 0 {
+                return None;
+            }
+            let mut dev: i32 = 0;
+            if (driver.cu_device_get)(&mut dev, ordinal as i32) != 0 {
+                return None;
+            }
+            let mut name_buf = [0 as c_char; 256];
+            let name = if (driver.cu_device_get_name)(name_buf.as_mut_ptr(), name_buf.len() as i32, dev) == 0 {
+                CStr::from_ptr(name_buf.as_ptr()).to_string_lossy().into_owned()
+            } else {
+                String::new()
+            };
+            let mut total: usize = 0;
+            let total_bytes = if (driver.cu_device_total_mem)(&mut total, dev) == 0 {
+                total as u64
+            } else {
+                0
+            };
+            let free_bytes = query_free_bytes(driver, dev, total_bytes);
+            Some(CudaDeviceInfo { ordinal, name, total_bytes, free_bytes })
+        }
+    }
+
+    unsafe fn query_free_bytes(driver: &CudaDriver, dev: i32, total_bytes: u64) -> Option<u64> {
+        let mem_get_info = driver.cu_mem_get_info?;
+        let retain = driver.cu_primary_ctx_retain?;
+        let release = driver.cu_primary_ctx_release?;
+        let push = driver.cu_ctx_push_current?;
+        let pop = driver.cu_ctx_pop_current?;
+        // cuMemGetInfo requires a current context; retain the primary context ORT uses,
+        // push it for the query, then pop and release our reference.
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        if retain(&mut ctx, dev) != 0 || ctx.is_null() {
             return None;
         }
-        let mut name_buf = [0 as c_char; 256];
-        let name = if (driver.cu_device_get_name)(name_buf.as_mut_ptr(), name_buf.len() as i32, dev) == 0 {
-            CStr::from_ptr(name_buf.as_ptr()).to_string_lossy().into_owned()
-        } else {
-            String::new()
-        };
+        if push(ctx) != 0 {
+            release(dev);
+            return None;
+        }
+        let mut free: usize = 0;
         let mut total: usize = 0;
-        let total_bytes = if (driver.cu_device_total_mem)(&mut total, dev) == 0 {
-            total as u64
-        } else {
-            0
+        let status = mem_get_info(&mut free, &mut total);
+        let mut popped: *mut c_void = std::ptr::null_mut();
+        let _ = pop(&mut popped);
+        release(dev);
+        if status != 0 {
+            return None;
+        }
+        // WDDM reports a process budget rather than physical free memory; never exceed the
+        // device total.
+        let free = free as u64;
+        let total = (total as u64).max(total_bytes);
+        Some(if total > 0 { free.min(total) } else { free })
+    }
+
+    pub fn device_count() -> Option<usize> {
+        let driver = driver()?;
+        let get_count = driver.cu_device_get_count?;
+        // SAFETY: driver function pointer called with the CUDA driver API signature.
+        unsafe {
+            if (driver.cu_init)(0) != 0 {
+                return None;
+            }
+            let mut count: i32 = 0;
+            if get_count(&mut count) != 0 || count < 0 {
+                return None;
+            }
+            Some(count as usize)
+        }
+    }
+
+    /// Wait for queued work on the device to finish so freed memory is returned before the
+    /// next placement decision.
+    pub fn synchronize(ordinal: usize) {
+        let Some(driver) = driver() else { return };
+        let (Some(retain), Some(push), Some(pop), Some(release), Some(sync)) = (
+            driver.cu_primary_ctx_retain,
+            driver.cu_ctx_push_current,
+            driver.cu_ctx_pop_current,
+            driver.cu_primary_ctx_release,
+            driver.cu_ctx_synchronize,
+        ) else {
+            return;
         };
-        Some((name, total_bytes))
+        if ordinal > i32::MAX as usize {
+            return;
+        }
+        // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
+        unsafe {
+            let mut dev: i32 = 0;
+            if (driver.cu_device_get)(&mut dev, ordinal as i32) != 0 {
+                return;
+            }
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            if retain(&mut ctx, dev) != 0 || ctx.is_null() {
+                return;
+            }
+            if push(ctx) == 0 {
+                let _ = sync();
+                let mut popped: *mut c_void = std::ptr::null_mut();
+                let _ = pop(&mut popped);
+            }
+            release(dev);
+        }
+    }
+
+    /// Make the device's primary context current on the calling thread. Sessions for several
+    /// GPUs may be run from the same blocking thread; ONNX Runtime's CUDA EP caches per-thread
+    /// state and expects the thread's current device to match the session's device.
+    pub fn set_current_device(ordinal: usize) -> bool {
+        let Some(driver) = driver() else { return false };
+        let (Some(retain), Some(set_current)) = (driver.cu_primary_ctx_retain, driver.cu_ctx_set_current) else {
+            return false;
+        };
+        if ordinal > i32::MAX as usize {
+            return false;
+        }
+        // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
+        unsafe {
+            let mut dev: i32 = 0;
+            if (driver.cu_device_get)(&mut dev, ordinal as i32) != 0 {
+                return false;
+            }
+            // Retain the primary context once per device for the process lifetime; releasing it
+            // would reset a context shared with ONNX Runtime.
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            if retain(&mut ctx, dev) != 0 || ctx.is_null() {
+                return false;
+            }
+            set_current(ctx) == 0
+        }
     }
 }
 
-#[cfg(not(windows))]
-fn query_cuda_device(_ordinal: usize) -> Option<(String, u64)> {
-    None
+/// Query a CUDA device (name, total memory, free memory). `None` when the driver is absent
+/// or the ordinal is invalid.
+pub fn cuda_device_info(ordinal: usize) -> Option<CudaDeviceInfo> {
+    #[cfg(windows)]
+    {
+        cuda_driver::query(ordinal)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ordinal;
+        None
+    }
+}
+
+/// Number of CUDA devices reported by the driver, if it can be queried.
+pub fn cuda_device_count() -> Option<usize> {
+    #[cfg(windows)]
+    {
+        cuda_driver::device_count()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Wait for work queued on a CUDA device to finish after sessions were dropped.
+pub fn cuda_synchronize(ordinal: usize) {
+    #[cfg(windows)]
+    {
+        cuda_driver::synchronize(ordinal);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ordinal;
+    }
+}
+
+/// Set the calling thread's current CUDA device to the primary context of `ordinal`.
+pub fn set_current_cuda_device(ordinal: usize) -> bool {
+    #[cfg(windows)]
+    {
+        cuda_driver::set_current_device(ordinal)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ordinal;
+        false
+    }
 }
 
 fn cuda_backend_device(ordinal: usize) -> BackendDevice {
-    match query_cuda_device(ordinal) {
-        Some((name, total)) if !name.is_empty() => BackendDevice {
-            name: format!("{name} (CUDA:{ordinal})"),
-            vram_total_bytes: total,
+    match cuda_device_info(ordinal) {
+        Some(info) if !info.name.is_empty() => BackendDevice {
+            name: format!("{} (CUDA:{ordinal})", info.name),
+            vram_total_bytes: info.total_bytes,
             is_cuda: true,
+            ordinal: Some(ordinal),
         },
         _ => BackendDevice {
             name: format!("CUDA:{ordinal}"),
             vram_total_bytes: 0,
             is_cuda: true,
+            ordinal: Some(ordinal),
         },
     }
 }
 
 fn cpu_backend_device() -> BackendDevice {
-    BackendDevice { name: "CPU".to_string(), vram_total_bytes: 0, is_cuda: false }
+    BackendDevice { name: "CPU".to_string(), vram_total_bytes: 0, is_cuda: false, ordinal: None }
 }
 
 pub struct Backend {
@@ -408,39 +685,37 @@ pub struct Backend {
     device: BackendDevice,
 }
 
+/// Where a session should be created.
+#[derive(Debug, Clone)]
+pub enum LoadTarget {
+    Cpu,
+    Cuda { ordinal: usize, vram_limit: Option<u64> },
+}
+
 /// Raw graph outputs as `(name, shape, flat_data)` in graph output order.
 pub type RawOutputs = Vec<(String, Vec<usize>, Vec<f32>)>;
 
 impl Backend {
-    /// Load an ONNX model and run one warmup pass at `[batch, 3, height, width]`.
-    /// Errors carry `(terminal, message)`: deterministic backend failures are terminal,
-    /// resource/IO failures are transient.
+    /// Load an ONNX model on an explicit target device and run one warmup pass at
+    /// `[batch, 3, height, width]`. Errors carry `(terminal, message)`: deterministic backend
+    /// failures are terminal, resource/IO failures are transient.
     pub fn load(
         path: &Path,
         height: usize,
         width: usize,
         batch: usize,
-        device: DeviceRequest,
+        target: &LoadTarget,
     ) -> Result<Self, (bool, String)> {
         let env = environment().map_err(|msg| (true, msg))?;
-
-        if let Some(ordinal) = device.cuda_ordinal() {
-            match Self::load_cuda(&env, path, height, width, batch, ordinal) {
-                Ok(backend) => return Ok(backend),
-                Err(cuda_err) => {
-                    if matches!(device, DeviceRequest::Cuda(_)) {
-                        eprintln!(
-                            "dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); falling back to CPU"
-                        );
-                    } else {
-                        eprintln!("dlengine: CUDA unavailable ({cuda_err}); falling back to CPU");
-                    }
-                }
+        match target {
+            LoadTarget::Cpu => {
+                Self::load_cpu(&env, path, height, width, batch).map_err(|msg| (true, msg))
+            }
+            LoadTarget::Cuda { ordinal, vram_limit } => {
+                Self::load_cuda(&env, path, height, width, batch, *ordinal, *vram_limit)
+                    .map_err(|msg| (true, msg))
             }
         }
-
-        Self::load_cpu(&env, path, height, width, batch)
-            .map_err(|msg| (true, msg))
     }
 
     fn load_cuda(
@@ -450,8 +725,9 @@ impl Backend {
         width: usize,
         batch: usize,
         ordinal: usize,
+        vram_limit: Option<u64>,
     ) -> Result<Self, String> {
-        let session = build_cuda_session(env, path, ordinal)?;
+        let session = build_cuda_session(env, path, ordinal, vram_limit)?;
         if !session_uses_cuda(&session)? {
             return Err("CUDA execution provider was not assigned any graph nodes".to_string());
         }
@@ -508,6 +784,9 @@ impl Backend {
     /// Run a raw forward pass with a flat NCHW `f32` tensor and return every graph output as
     /// `(name, shape, flat_data)` in graph output order.
     pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<RawOutputs> {
+        if let Some(ordinal) = self.device.ordinal {
+            set_current_cuda_device(ordinal);
+        }
         let shape_i64: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let tensor = TensorRef::from_array_view((shape_i64, input))
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create input tensor: {e}")))?;

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod err;
 pub mod geom;
 pub mod imaging;
+pub mod instance;
 pub mod manifest;
 pub mod onnx_check;
 pub mod proto;

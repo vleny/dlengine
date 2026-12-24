@@ -141,6 +141,16 @@ fn main() {
         eprintln!("dlengine: {e}");
         std::process::exit(2);
     }
+    // Single-instance guard: hold advisory locks on the state directory and endpoint path for
+    // the whole server lifetime. Running several instances requires distinct state dirs and
+    // endpoint paths.
+    let _instance_lock = match dlengine::instance::acquire(&engine::default_store_dir(), &endpoint_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("dlengine: {e}");
+            std::process::exit(1);
+        }
+    };
     // Make CUDA/cuDNN runtime DLLs discoverable before the runtime threads (and any ORT
     // sessions) exist, since it mutates the process environment.
     runtime::prepare_cuda_environment();
@@ -175,7 +185,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         eprintln!("dlengine: cannot publish endpoint descriptor `{}`: {e}", endpoint_path.display());
         std::process::exit(1);
     }
-    let engine = Engine::new_with_device(cli.device);
+    let engine = Engine::new_with_device(cli.device.clone());
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());

@@ -33,7 +33,7 @@ pub struct Cli {
     /// Absolute path of the endpoint descriptor to publish (server mode).
     #[arg(long, value_name = "PATH")]
     pub endpoint: Option<PathBuf>,
-    /// Execution device: auto, cpu, or cuda[:N].
+    /// Execution device: auto, cpu, cuda[:N], or a comma-separated list of cuda[:N].
     #[arg(long, value_name = "DEVICE", default_value = "auto", value_parser = parse_device)]
     pub device: DeviceRequest,
     /// Print the engine version and exit.
@@ -77,7 +77,7 @@ pub struct PredictArgs {
     #[arg(short, long, value_name = "PATH", required = true, action = clap::ArgAction::Append)]
     pub source: Vec<PathBuf>,
 
-    /// Execution device: auto, cpu, or cuda[:N].
+    /// Execution device: auto, cpu, cuda[:N], or a comma-separated list of cuda[:N].
     #[arg(long, value_name = "DEVICE", default_value = "auto", value_parser = parse_device)]
     pub device: DeviceRequest,
 
@@ -208,7 +208,7 @@ fn run_predict_inner(args: &PredictArgs) -> Result<InferOutcome, String> {
 }
 
 async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) -> Result<InferOutcome, String> {
-    let engine = Engine::new_with_device_and_store(args.device, state_dir);
+    let engine = Engine::new_with_device_and_store(args.device.clone(), state_dir);
     let model_path = args.model.to_string_lossy().into_owned();
     let model = {
         let engine = engine.clone();
