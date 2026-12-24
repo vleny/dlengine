@@ -280,12 +280,12 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
     let mut scores: Vec<ClassScore> = Vec::new();
     match ctx.params.conf_threshold {
         None => {
-            // top-1, tie -> smaller class_id, NaN never wins
+            // top-1, tie -> smaller class_id, non-finite scores never win
             let mut best = f32::NEG_INFINITY;
             let mut best_i = 0usize;
             let mut any = false;
             for (i, &s) in row.iter().enumerate() {
-                if s.is_nan() {
+                if !s.is_finite() {
                     continue;
                 }
                 if !any || s > best {
@@ -303,7 +303,7 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
             let mut items: Vec<(usize, f32)> = row
                 .iter()
                 .enumerate()
-                .filter(|(_, &s)| !s.is_nan() && s > t)
+                .filter(|(_, &s)| s.is_finite() && s > t)
                 .map(|(i, &s)| (i, s))
                 .collect();
             items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -446,8 +446,14 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
                 let kx = at(4 + nc + 3 * k, c0.anchor);
                 let ky = at(4 + nc + 3 * k + 1, c0.anchor);
                 let kv = at(4 + nc + 3 * k + 2, c0.anchor);
-                let (x, y) = scale_xy(kx, ky, ctx.ow, ctx.oh, &ctx.geom);
-                kpts.push(Kpt { name: ctx.pd.keypoint_names[k].clone(), x, y, visibility: kv });
+                // non-finite coordinates make the keypoint invisible; non-finite visibility -> 0
+                let (x, y, visibility) = if kx.is_finite() && ky.is_finite() {
+                    let (x, y) = scale_xy(kx, ky, ctx.ow, ctx.oh, &ctx.geom);
+                    (x, y, if kv.is_finite() { kv } else { 0.0 })
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                kpts.push(Kpt { name: ctx.pd.keypoint_names[k].clone(), x, y, visibility });
             }
             Detection {
                 class_id: c0.class_id as i32,
@@ -619,4 +625,98 @@ pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult
         out.insert(p.name.clone(), pv);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{ColorFormat, InputSpec};
+
+    fn profile(task_labels: &[&str], kpts: &[&str]) -> ProfileData {
+        ProfileData {
+            input: InputSpec { height: 64, width: 64, color_format: ColorFormat::Rgb },
+            labels: task_labels.iter().map(|s| s.to_string()).collect(),
+            keypoint_names: kpts.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn params(conf_threshold: Option<f64>) -> Params {
+        Params { conf_threshold, iou_threshold: 0.5, max_det: 1000, agnostic_nms: false }
+    }
+
+    fn outputs(role: &str, shape: &[usize], data: Vec<f32>) -> RawOutputs<'static> {
+        let mut m = RawOutputs::new();
+        m.insert(role.to_string(), (shape.to_vec(), Cow::Owned(data)));
+        m
+    }
+
+    #[test]
+    fn classification_excludes_non_finite_scores() {
+        let pd = profile(&["a", "b"], &[]);
+        let outs = outputs("scores", &[1, 2], vec![f32::INFINITY, 0.5]);
+        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        assert_eq!(r.scores.len(), 1);
+        assert_eq!(r.scores[0].class_id, 1);
+        assert_eq!(r.scores[0].score, 0.5);
+        assert!(r.scores[0].score.is_finite());
+
+        // threshold mode: +Inf is above any threshold but must still be rejected
+        let r = decode(Task::Classification, &pd, &params(Some(0.25)), &outs, 0, 64, 64).unwrap();
+        assert_eq!(r.scores.len(), 1);
+        assert_eq!(r.scores[0].class_id, 1);
+        assert!(r.scores.iter().all(|s| s.score.is_finite()));
+
+        // all non-finite -> empty result, no panic
+        let outs = outputs("scores", &[1, 2], vec![f32::INFINITY, f32::NAN]);
+        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        assert!(r.scores.is_empty());
+        let r = decode(Task::Classification, &pd, &params(Some(0.25)), &outs, 0, 64, 64).unwrap();
+        assert!(r.scores.is_empty());
+    }
+
+    #[test]
+    fn pose_keypoints_with_non_finite_values_are_sanitized() {
+        let pd = profile(&["person"], &["k0", "k1", "k2"]);
+        let nk = 3;
+        let c = 4 + 1 + 3 * nk;
+        let mut data = vec![0f32; c];
+        data[0] = 32.0; // cx
+        data[1] = 32.0; // cy
+        data[2] = 16.0; // w
+        data[3] = 16.0; // h
+        data[4] = 0.9; // score
+        let base = 4 + 1;
+        // k0: NaN x/y, finite visibility -> invisible
+        data[base] = f32::NAN;
+        data[base + 1] = f32::NAN;
+        data[base + 2] = 0.8;
+        // k1: finite x/y, +Inf visibility -> visibility 0
+        data[base + 3] = 10.0;
+        data[base + 4] = 20.0;
+        data[base + 5] = f32::INFINITY;
+        // k2: finite x/y and visibility -> unchanged
+        data[base + 6] = 10.0;
+        data[base + 7] = 20.0;
+        data[base + 8] = 0.7;
+
+        let outs = outputs("pose_detections", &[1, c, 1], data);
+        let r = decode(Task::Pose, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        assert_eq!(r.detections.len(), 1);
+        let d = &r.detections[0];
+        assert_eq!(d.keypoints.len(), nk);
+        for (k, kpt) in d.keypoints.iter().enumerate() {
+            assert_eq!(kpt.name, pd.keypoint_names[k]);
+            assert!(kpt.x.is_finite() && kpt.y.is_finite() && kpt.visibility.is_finite());
+        }
+        assert!(d.score.is_finite());
+        assert!(d.bbox.unwrap().iter().all(|v| v.is_finite()));
+
+        let k0 = &d.keypoints[0];
+        assert_eq!((k0.x, k0.y, k0.visibility), (0.0, 0.0, 0.0));
+        let k1 = &d.keypoints[1];
+        assert_eq!(k1.visibility, 0.0);
+        assert!(k1.x.is_finite() && k1.y.is_finite());
+        let k2 = &d.keypoints[2];
+        assert_eq!(k2.visibility, 0.7);
+    }
 }
