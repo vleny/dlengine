@@ -62,23 +62,89 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Query a running engine's status via GetSystemInfo
     Status(StatusArgs),
-    /// Pack a local ONNX model and manifest.json into a .vlenym package (offline)
-    Pack(PackArgs),
+    /// Pack a local ONNX model into a .vlenym package, presetting manifest fields from ONNX
+    /// metadata and asking interactively for anything missing (offline)
+    Pack(Box<PackArgs>),
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct PackArgs {
     /// Local ONNX model file to embed as `model.onnx`.
-    #[arg(long, value_name = "PATH")]
+    #[arg(value_name = "ONNX")]
     pub onnx: PathBuf,
 
-    /// Local manifest.json describing the model package.
+    /// Existing manifest.json. When omitted, `pack` presets fields from ONNX metadata and graph
+    /// shapes, then asks for anything still missing on the terminal (or uses the --pack-* flags).
     #[arg(long, value_name = "PATH")]
-    pub manifest: PathBuf,
+    pub manifest: Option<PathBuf>,
 
-    /// Output `.vlenym` package path.
+    /// Output `.vlenym` package path; defaults to the ONNX file with a `.vlenym` extension.
     #[arg(short, long, value_name = "PATH")]
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+
+    /// Model family: yolov8 or yolov11 (overrides preset metadata).
+    #[arg(long, value_name = "FAMILY")]
+    pub family: Option<String>,
+
+    /// Task type: classification, detection, segmentation, obb or pose.
+    #[arg(long, value_name = "TASK")]
+    pub task: Option<String>,
+
+    /// Profile version such as 1.0.
+    #[arg(long, value_name = "VERSION")]
+    pub profile_version: Option<String>,
+
+    /// Comma-separated class labels in class_id order (overrides ONNX names metadata).
+    #[arg(long, value_name = "LABELS")]
+    pub labels: Option<String>,
+
+    /// Read class labels from a file, one label per line.
+    #[arg(long, value_name = "PATH")]
+    pub labels_file: Option<PathBuf>,
+
+    /// Comma-separated keypoint names in order (pose task).
+    #[arg(long, value_name = "NAMES")]
+    pub keypoint_names: Option<String>,
+
+    /// Input height in pixels (overrides ONNX input shape / imgsz metadata).
+    #[arg(long, value_name = "N")]
+    pub height: Option<u32>,
+
+    /// Input width in pixels (overrides ONNX input shape / imgsz metadata).
+    #[arg(long, value_name = "N")]
+    pub width: Option<u32>,
+
+    /// Input channel order: RGB or BGR.
+    #[arg(long, value_name = "FORMAT")]
+    pub color_format: Option<String>,
+
+    /// Graph output tensor name bound to role `detections` (or `pose_detections` for pose).
+    #[arg(long, value_name = "TENSOR")]
+    pub detections_output: Option<String>,
+
+    /// Graph output tensor name bound to role `prototypes` (segmentation).
+    #[arg(long, value_name = "TENSOR")]
+    pub prototypes_output: Option<String>,
+
+    /// Graph output tensor name bound to role `scores` (classification).
+    #[arg(long, value_name = "TENSOR")]
+    pub scores_output: Option<String>,
+
+    /// Package inference.params overrides as a JSON object, e.g. '{"conf_threshold":0.4}'.
+    #[arg(long, value_name = "JSON")]
+    pub params: Option<String>,
+
+    /// Also write the generated manifest.json to this path (conflicts with --manifest).
+    #[arg(long, value_name = "PATH", conflicts_with = "manifest")]
+    pub manifest_out: Option<PathBuf>,
+
+    /// Force interactive prompts even when stdin is not a terminal.
+    #[arg(short, long, conflicts_with = "non_interactive")]
+    pub interactive: bool,
+
+    /// Never prompt; fail when a required field cannot be preset or passed by flag.
+    #[arg(long, conflicts_with = "interactive")]
+    pub non_interactive: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -138,9 +204,7 @@ fn parse_listen(s: &str) -> Result<(String, u16), String> {
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid listen port `{port}`"));
     }
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("invalid listen port `{port}`"))?;
+    let port: u16 = port.parse().map_err(|_| format!("invalid listen port `{port}`"))?;
     Ok((host.to_string(), port))
 }
 
@@ -230,8 +294,8 @@ fn expand_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     for src in sources {
         if src.is_dir() {
             let mut entries: Vec<PathBuf> = Vec::new();
-            for entry in std::fs::read_dir(src)
-                .map_err(|e| format!("cannot read source directory `{}`: {e}", src.display()))?
+            for entry in
+                std::fs::read_dir(src).map_err(|e| format!("cannot read source directory `{}`: {e}", src.display()))?
             {
                 let Ok(entry) = entry else { continue };
                 let p = entry.path();
@@ -256,9 +320,7 @@ fn expand_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             return Err(format!("source `{}` does not exist", src.display()));
         }
         if out.len() > MAX_SOURCE_ITEMS {
-            return Err(format!(
-                "too many input images; at most {MAX_SOURCE_ITEMS} per run"
-            ));
+            return Err(format!("too many input images; at most {MAX_SOURCE_ITEMS} per run"));
         }
     }
     if out.is_empty() {
@@ -326,8 +388,7 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
     // Pre-check sizes before reading so an oversized file is rejected without allocating it.
     let mut total_size: u64 = 0;
     for path in &files {
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
         let len = meta.len();
         if len > engine::MAX_ITEM_PAYLOAD_BYTES {
             return Err(format!("image `{}` exceeds the 128 MiB payload limit", path.display()));
@@ -343,8 +404,7 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         dims.reserve(files.len());
     }
     for path in &files {
-        let data = std::fs::read(path)
-            .map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
+        let data = std::fs::read(path).map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
         if data.len() as u64 > engine::MAX_ITEM_PAYLOAD_BYTES {
             return Err(format!("image `{}` exceeds the 128 MiB payload limit", path.display()));
         }
@@ -370,8 +430,7 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         let engine = engine.clone();
         let req = std::sync::Arc::clone(&req);
         tokio::task::spawn_blocking(move || {
-            engine::execute_prepared(&engine, &req, "", false, false, Instant::now())
-                .map(|(result, _lease)| result)
+            engine::execute_prepared(&engine, &req, "", false, false, Instant::now()).map(|(result, _lease)| result)
         })
         .await
         .map_err(|e| format!("task join error: {e}"))?
@@ -501,12 +560,7 @@ fn print_json(outcome: &InferOutcome) -> Result<(), String> {
             sha256: &outcome.model.sha256,
             profile_version: &outcome.model.profile_version,
         },
-        results: outcome
-            .files
-            .iter()
-            .zip(outcome.result.results.iter())
-            .map(|(f, item)| json_item(f, item))
-            .collect(),
+        results: outcome.files.iter().zip(outcome.result.results.iter()).map(|(f, item)| json_item(f, item)).collect(),
         timing: JsonTiming {
             total_ns: timing.map_or(0, |t| t.total_ns),
             wait_ns: timing.map_or(0, |t| t.wait_ns),
@@ -515,8 +569,7 @@ fn print_json(outcome: &InferOutcome) -> Result<(), String> {
             postprocess_ns: timing.map_or(0, |t| t.postprocess_ns),
         },
     };
-    let s = serde_json::to_string_pretty(&doc)
-        .map_err(|e| format!("cannot serialize JSON output: {e}"))?;
+    let s = serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize JSON output: {e}"))?;
     write_stdout(&format!("{s}\n"))
 }
 
@@ -525,9 +578,7 @@ fn write_stdout(s: &str) -> Result<(), String> {
     use std::io::Write;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    lock.write_all(s.as_bytes())
-        .and_then(|()| lock.flush())
-        .map_err(|e| format!("cannot write output: {e}"))
+    lock.write_all(s.as_bytes()).and_then(|()| lock.flush()).map_err(|e| format!("cannot write output: {e}"))
 }
 
 fn print_text(outcome: &InferOutcome) -> Result<(), String> {
@@ -605,8 +656,7 @@ fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), Stri
         }
         ExportFormat::Coco => {
             let doc = export::coco_document(&outcome.files, &dims, &outcome.result.results, &outcome.model.labels);
-            let s = serde_json::to_string_pretty(&doc)
-                .map_err(|e| format!("cannot serialize COCO output: {e}"))?;
+            let s = serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize COCO output: {e}"))?;
             write_stdout(&format!("{s}\n"))
         }
         ExportFormat::Yolo => {
@@ -628,11 +678,9 @@ fn print_export(outcome: &InferOutcome, format: ExportFormat) -> Result<(), Stri
 fn print_render(outcome: &InferOutcome) -> Result<(), String> {
     let mut out = String::new();
     for ((file, item), data) in outcome.files.iter().zip(&outcome.result.results).zip(&outcome.images) {
-        let png = export::render_png(data, item)
-            .map_err(|e| format!("cannot render `{}`: {e}", file.display()))?;
+        let png = export::render_png(data, item).map_err(|e| format!("cannot render `{}`: {e}", file.display()))?;
         let path = export::render_output_path(file);
-        std::fs::write(&path, &png)
-            .map_err(|e| format!("cannot write rendered image `{}`: {e}", path.display()))?;
+        std::fs::write(&path, &png).map_err(|e| format!("cannot write rendered image `{}`: {e}", path.display()))?;
         out.push_str(&format!("{}\n", path.display()));
     }
     write_stdout(&out)

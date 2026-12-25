@@ -244,7 +244,7 @@ fn main() {
         Some(Command::Inspect(args)) => std::process::exit(dlengine::inspect::run(args)),
         Some(Command::Doctor(args)) => std::process::exit(dlengine::doctor::run(args)),
         Some(Command::Status(args)) => std::process::exit(dlengine::status::run_status(args)),
-        Some(Command::Pack(args)) => std::process::exit(dlengine::pack::run(args)),
+        Some(Command::Pack(args)) => std::process::exit(dlengine::pack::run(args.as_ref())),
         None => {}
     }
     let endpoint_path = match cli.endpoint.clone() {

@@ -267,20 +267,36 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 - 引擎未运行或无法连接时 stderr 输出 `dlengine: ...` 并以 exit 1 退出（端点文件不存在、描述符非法、连接失败、RPC 错误分别给出不同提示）。
 - 退出码：0 查询成功；1 端点文件缺失/非法、连接失败、RPC 错误或输出写入失败；2 参数错误（含 `--endpoint`/环境变量端点路径非绝对路径）。
 
-**Pack 子命令**（离线打包）：把一个本地 ONNX 模型与 `manifest.json` 打成规范的 `.vlenym` 包——`model.onnx` 以 ZSTD 压缩、`manifest.json` 原样存入；打包前校验 manifest 的 `model.sha256` 必须与 ONNX 实际 SHA-256 一致（不一致时报告两个值并失败），打包后用与 `LoadModel` 相同的 `load_package` 校验生成字节，确保产物可直接加载。完全离线，不加载 ONNX Runtime。
+**Pack 子命令**（离线打包）：把一个本地 ONNX 模型打成规范的 `.vlenym` 包——`model.onnx` 以 ZSTD 压缩、`manifest.json` 原样存入。默认从 ONNX 元数据（`task`/`head`、`names`、`imgsz`、`kpt_shape`/`kpt_names`、Ultralytics 导出的 `description` 等）与图输入/输出形状推断并预设 manifest 字段，自动计算 `model.sha256`；在终端中运行时以预览展示每个字段及来源并询问确认，元数据缺失的字段会交互式询问；也可用选项直接覆盖。打包后用与 `LoadModel` 相同的 `load_package` 校验生成字节，确保产物可直接加载。完全离线，不加载 ONNX Runtime。
 
 ```bash
-dlengine pack --onnx /path/model.onnx --manifest /path/manifest.json -o /path/model.vlenym
+dlengine pack /path/model.onnx -o /path/model.vlenym
+dlengine pack /path/model.onnx --non-interactive --manifest-out /path/manifest.json
+dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vlenym
 ```
 
 | 选项 | 默认 | 说明 |
 |---|---|---|
-| `--onnx PATH` | 必填 | 本地 ONNX 模型文件，嵌入为 `model.onnx`（≤4 GiB） |
-| `--manifest PATH` | 必填 | 本地 `manifest.json`（≤16 MiB），其中 `model.sha256` 必须等于 ONNX 实际 SHA-256 |
-| `-o`、`--output PATH` | 必填 | 输出 `.vlenym` 路径；不能与 `--onnx`/`--manifest` 相同；先写临时文件再原子改名 |
+| `ONNX`（位置参数） | 必填 | 本地 ONNX 模型文件，嵌入为 `model.onnx`（≤4 GiB） |
+| `-o`、`--output PATH` | `<onnx>.vlenym` | 输出 `.vlenym` 路径；不能与输入文件相同；先写临时文件再原子改名 |
+| `--manifest PATH` | – | 使用已有 `manifest.json`（≤16 MiB）而不自动生成；`model.sha256` 必须等于 ONNX 实际 SHA-256；不能与生成类选项同用 |
+| `--manifest-out PATH` | – | 将生成的 manifest 另存为 JSON 文件（与 `--manifest` 互斥） |
+| `--family NAME` | 元数据或 `yolov8` | `yolov8` 或 `yolov11` |
+| `--task TYPE` | 元数据或输出形状 | `classification`、`detection`、`segmentation`、`obb`、`pose` |
+| `--profile-version VER` | `1.0` | Profile 版本，仅支持主版本 `1` |
+| `--labels LIST` / `--labels-file PATH` | ONNX `names` 元数据 | 逗号分隔类别名，或每行一个类别名；数量须与输出形状一致的类别数相符 |
+| `--keypoint-names LIST` | `kpt_names` 元数据或 COCO-17 / `keypoint_0..N-1` | 逗号分隔关键点名称，仅 pose 模型 |
+| `--height N` / `--width N` | 输入形状或 `imgsz` 元数据 | 输入尺寸（非分类须为 32 的倍数）；须与静态输入形状一致 |
+| `--color-format FMT` | `RGB` | `RGB` 或 `BGR` |
+| `--detections-output NAME` | 按输出形状匹配 | 检测/姿态输出张量名（segmentation 时为 detections 输出） |
+| `--prototypes-output NAME` | 按输出形状匹配 | segmentation 的 prototypes 输出张量名 |
+| `--scores-output NAME` | 按输出形状匹配 | classification 的 scores 输出张量名 |
+| `--params JSON` | 无（Profile 默认） | `inference.params` 覆盖项 JSON 对象，如 `'{"conf_threshold":0.25}'` |
+| `-i`、`--interactive` / `--non-interactive` | 仅 stdin 为终端时交互 | 强制开启/关闭交互询问；非交互时缺字段直接报错 |
 
+- 无元数据的 ONNX 仍可从图形状与默认值推断；仅在字段确实无法确定（如类别名）且非交互时报错。
 - 成功时 stdout 输出生成文件路径、字节数与 `model.onnx` SHA-256；失败时 stderr 输出 `dlengine: <原因>`（manifest 非法、SHA-256 不一致、包校验失败、IO 失败等）。
-- 退出码：0 打包成功；1 校验/IO 失败；2 参数错误。
+- 退出码：0 打包成功；1 校验/IO 失败或用户中止；2 参数错误。
 
 ### 环境变量
 

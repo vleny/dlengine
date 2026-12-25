@@ -2,7 +2,7 @@ use crate::err::{CErr, CResult};
 use crate::manifest::{Manifest, Task};
 use crate::proto::onnx as onnx_pb;
 use bytes::Buf;
-use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -457,10 +457,7 @@ fn decode_function(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::FunctionP
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            7 => push_fallible(
-                &mut m.node,
-                decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?,
-            )?,
+            7 => push_fallible(&mut m.node, decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?)?,
             11 => push_fallible(
                 &mut m.attribute_proto,
                 decode_submessage::<onnx_pb::AttributeProto>(buf, wire, depth, decode_attribute)?,
@@ -475,10 +472,7 @@ fn decode_graph(buf: &mut BufView<'_>, depth: u32, g: &mut onnx_pb::GraphProto) 
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            1 => push_fallible(
-                &mut g.node,
-                decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?,
-            )?,
+            1 => push_fallible(&mut g.node, decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?)?,
             5 => push_fallible(
                 &mut g.initializer,
                 decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?,
@@ -541,10 +535,9 @@ fn decode_attribute(buf: &mut BufView<'_>, depth: u32, a: &mut onnx_pb::Attribut
                 &mut a.tensors,
                 decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?,
             )?,
-            11 => push_fallible(
-                &mut a.graphs,
-                decode_submessage::<onnx_pb::GraphProto>(buf, wire, depth, decode_graph)?,
-            )?,
+            11 => {
+                push_fallible(&mut a.graphs, decode_submessage::<onnx_pb::GraphProto>(buf, wire, depth, decode_graph)?)?
+            }
             22 => {
                 let sub = decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?;
                 match &mut a.sparse_tensor {
@@ -803,10 +796,7 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
         }
         OnnxDecodeError::Invalid(m) => CErr::package("model.onnx", format!("invalid ONNX model: {m}")),
     })?;
-    let graph = model
-        .graph
-        .as_ref()
-        .ok_or_else(|| CErr::package("model.onnx", "ONNX model has no graph"))?;
+    let graph = model.graph.as_ref().ok_or_else(|| CErr::package("model.onnx", "ONNX model has no graph"))?;
 
     // opset: default domain must be present and supported
     let mut default_opset: Option<i64> = None;
@@ -814,25 +804,18 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
         let domain = op.domain.as_deref().unwrap_or("");
         if domain.is_empty() || domain == "ai.onnx" {
             if default_opset.is_some() {
-                return Err(CErr::package(
-                    "model.onnx",
-                    "ONNX model has multiple default-domain opset_import entries",
-                ));
+                return Err(CErr::package("model.onnx", "ONNX model has multiple default-domain opset_import entries"));
             }
             default_opset = Some(op.version.unwrap_or(0));
         }
     }
-    let opset = default_opset
-        .ok_or_else(|| CErr::package("model.onnx", "ONNX model has no default opset_import"))?;
+    let opset = default_opset.ok_or_else(|| CErr::package("model.onnx", "ONNX model has no default opset_import"))?;
     if !(1..=21).contains(&opset) {
         return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {opset}")));
     }
 
     if model_external(&model) {
-        return Err(CErr::package(
-            "model.onnx",
-            "ONNX model references external data, which is not allowed",
-        ));
+        return Err(CErr::package("model.onnx", "ONNX model references external data, which is not allowed"));
     }
 
     let mut init = BTreeSet::new();
@@ -844,17 +827,13 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
         if init.contains(&name) {
             continue;
         }
-        let info = info.ok_or_else(|| {
-            CErr::package("model.onnx", format!("graph input `{name}` is not a tensor"))
-        })?;
+        let info = info.ok_or_else(|| CErr::package("model.onnx", format!("graph input `{name}` is not a tensor")))?;
         inputs.push(info);
     }
     let mut outputs = Vec::new();
     for vi in &graph.output {
         let (name, info) = tensor_from_vi(vi);
-        let info = info.ok_or_else(|| {
-            CErr::package("model.onnx", format!("graph output `{name}` is not a tensor"))
-        })?;
+        let info = info.ok_or_else(|| CErr::package("model.onnx", format!("graph output `{name}` is not a tensor")))?;
         outputs.push(info);
     }
 
@@ -940,6 +919,157 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
     parse_onnx_buf(data, manifest)
 }
 
+/// Metadata extracted from an ONNX model without decoding weight payloads or validating against
+/// a manifest. Used by `dlengine pack` to preset manifest fields from the model itself.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedOnnx {
+    pub producer_name: Option<String>,
+    pub producer_version: Option<String>,
+    pub doc_string: Option<String>,
+    pub metadata_props: Vec<(String, String)>,
+    pub graph_name: Option<String>,
+    pub graph_doc_string: Option<String>,
+    pub graph_metadata_props: Vec<(String, String)>,
+    pub opset: Option<i64>,
+    /// Non-initializer graph input tensors.
+    pub inputs: Vec<TensorInfo>,
+    pub outputs: Vec<TensorInfo>,
+}
+
+#[derive(Default)]
+struct ExtractAcc {
+    ex: ExtractedOnnx,
+    initializer_names: BTreeSet<String>,
+    default_opset: Option<i64>,
+}
+
+fn decode_metadata_entry(
+    buf: &mut BufView<'_>,
+    wire: WireType,
+    depth: u32,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), OnnxDecodeError> {
+    let entry = decode_submessage::<onnx_pb::StringStringEntryProto>(buf, wire, depth, decode_string_entry)?;
+    if let (Some(k), Some(v)) = (entry.key, entry.value) {
+        push_fallible(out, (k, v))?;
+    }
+    Ok(())
+}
+
+fn decode_extract_tensor_name(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    name: &mut Option<String>,
+) -> Result<(), OnnxDecodeError> {
+    while buf.remaining() > 0 {
+        let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
+        match tag {
+            8 => *name = Some(decode_string(wire, buf)?),
+            _ => skip_value(tag, wire, buf, depth)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_extract_sparse_name(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    name: &mut Option<String>,
+) -> Result<(), OnnxDecodeError> {
+    while buf.remaining() > 0 {
+        let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
+        match tag {
+            1 => decode_submessage::<()>(buf, wire, depth, |b, d, _| decode_extract_tensor_name(b, d, name))?,
+            _ => skip_value(tag, wire, buf, depth)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_extract_graph(buf: &mut BufView<'_>, depth: u32, acc: &mut ExtractAcc) -> Result<(), OnnxDecodeError> {
+    while buf.remaining() > 0 {
+        let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
+        match tag {
+            1 => skip_value(tag, wire, buf, depth)?,
+            2 => acc.ex.graph_name = Some(decode_string(wire, buf)?),
+            5 => {
+                let mut name: Option<String> = None;
+                decode_submessage::<()>(buf, wire, depth, |b, d, _| decode_extract_tensor_name(b, d, &mut name))?;
+                if let Some(n) = name {
+                    acc.initializer_names.insert(n);
+                }
+            }
+            10 => acc.ex.graph_doc_string = Some(decode_string(wire, buf)?),
+            11 => {
+                let vi = decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?;
+                if let (_, Some(info)) = tensor_from_vi(&vi) {
+                    push_fallible(&mut acc.ex.inputs, info)?;
+                }
+            }
+            12 => {
+                let vi = decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?;
+                if let (_, Some(info)) = tensor_from_vi(&vi) {
+                    push_fallible(&mut acc.ex.outputs, info)?;
+                }
+            }
+            15 => {
+                let mut name: Option<String> = None;
+                decode_submessage::<()>(buf, wire, depth, |b, d, _| decode_extract_sparse_name(b, d, &mut name))?;
+                if let Some(n) = name {
+                    acc.initializer_names.insert(n);
+                }
+            }
+            16 => decode_metadata_entry(buf, wire, depth, &mut acc.ex.graph_metadata_props)?,
+            _ => skip_value(tag, wire, buf, depth)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_extract_model(buf: &mut BufView<'_>, depth: u32, acc: &mut ExtractAcc) -> Result<(), OnnxDecodeError> {
+    while buf.remaining() > 0 {
+        let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
+        match tag {
+            2 => acc.ex.producer_name = Some(decode_string(wire, buf)?),
+            3 => acc.ex.producer_version = Some(decode_string(wire, buf)?),
+            6 => acc.ex.doc_string = Some(decode_string(wire, buf)?),
+            7 => decode_submessage::<()>(buf, wire, depth, |b, d, _| decode_extract_graph(b, d, acc))?,
+            8 => {
+                let op = decode_submessage::<onnx_pb::OperatorSetIdProto>(buf, wire, depth, decode_opset_id)?;
+                let domain = op.domain.as_deref().unwrap_or("");
+                if (domain.is_empty() || domain == "ai.onnx") && acc.default_opset.is_none() {
+                    acc.default_opset = op.version;
+                }
+            }
+            14 => decode_metadata_entry(buf, wire, depth, &mut acc.ex.metadata_props)?,
+            _ => skip_value(tag, wire, buf, depth)?,
+        }
+    }
+    Ok(())
+}
+
+/// Extract model metadata, graph tensor shapes and node names from ONNX bytes without copying
+/// initializer payloads. This is a best-effort pre-scan for `dlengine pack`; the produced package
+/// is still fully validated by [`parse_onnx`] before packing succeeds.
+pub fn extract_onnx_metadata(data: &[u8]) -> CResult<ExtractedOnnx> {
+    let remaining = data.len();
+    let mut slice: &[u8] = data;
+    let mut view = BufView { inner: &mut slice, remaining };
+    let mut acc = ExtractAcc::default();
+    decode_extract_model(&mut view, MAX_DECODE_DEPTH, &mut acc).map_err(|e| match e {
+        OnnxDecodeError::OutOfMemory => {
+            CErr::path(crate::err::Code::EngineUnavailable, "model.onnx", "out of memory decoding ONNX model")
+        }
+        OnnxDecodeError::Invalid(m) => CErr::package("model.onnx", format!("invalid ONNX model: {m}")),
+    })?;
+    let mut ex = acc.ex;
+    let mut inputs = std::mem::take(&mut ex.inputs);
+    inputs.retain(|t| !acc.initializer_names.contains(&t.name));
+    ex.inputs = inputs;
+    ex.opset = acc.default_opset;
+    Ok(ex)
+}
+
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Sequential `Buf` over a file that hashes every consumed byte (including payloads skipped via
@@ -961,16 +1091,7 @@ impl HashingFileBuf {
         let total = file.metadata()?.len();
         let buf = crate::alloc::zeroed::<u8>(STREAM_CHUNK_BYTES)
             .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory allocating stream buffer"))?;
-        let mut me = Self {
-            file,
-            total,
-            pos: 0,
-            buf,
-            start: 0,
-            end: 0,
-            hasher: Sha256::new(),
-            error: None,
-        };
+        let mut me = Self { file, total, pos: 0, buf, start: 0, end: 0, hasher: Sha256::new(), error: None };
         me.refill()?;
         Ok(me)
     }
@@ -1023,19 +1144,11 @@ impl HashingFileBuf {
 
 impl Buf for HashingFileBuf {
     fn remaining(&self) -> usize {
-        if self.error.is_some() {
-            0
-        } else {
-            usize::try_from(self.total - self.pos).unwrap_or(usize::MAX)
-        }
+        if self.error.is_some() { 0 } else { usize::try_from(self.total - self.pos).unwrap_or(usize::MAX) }
     }
 
     fn chunk(&self) -> &[u8] {
-        if self.error.is_some() {
-            &[]
-        } else {
-            &self.buf[self.start..self.end]
-        }
+        if self.error.is_some() { &[] } else { &self.buf[self.start..self.end] }
     }
 
     fn advance(&mut self, cnt: usize) {
@@ -1092,20 +1205,10 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 fn input_indices(manifest: &Manifest) -> Vec<usize> {
-    manifest
-        .inputs
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.role == "image")
-        .map(|(i, _)| i)
-        .collect()
+    manifest.inputs.iter().enumerate().filter(|(_, b)| b.role == "image").map(|(i, _)| i).collect()
 }
 
-fn validate_profile_tensors(
-    manifest: &Manifest,
-    inputs: &[TensorInfo],
-    outputs: &[TensorInfo],
-) -> CResult<()> {
+fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs: &[TensorInfo]) -> CResult<()> {
     // exactly one graph input tensor equals the bound input
     if inputs.len() != 1 {
         return Err(CErr::package(
@@ -1135,7 +1238,7 @@ fn validate_profile_tensors(
     }
     match &t.dims[0] {
         Dim::Static(v) if *v != 1 => {
-            return Err(CErr::package(&in_path, format!("input batch dim must be 1 or dynamic, got {v}")))
+            return Err(CErr::package(&in_path, format!("input batch dim must be 1 or dynamic, got {v}")));
         }
         _ => {}
     }
@@ -1147,13 +1250,13 @@ fn validate_profile_tensors(
     // A symbolic dim (dim_param) is treated as accepting the size (dynamic axis).
     match t.dims.get(2) {
         Some(Dim::Static(v)) if *v != h => {
-            return Err(CErr::package(&in_path, format!("input tensor height must be {h}")))
+            return Err(CErr::package(&in_path, format!("input tensor height must be {h}")));
         }
         _ => {}
     }
     match t.dims.get(3) {
         Some(Dim::Static(v)) if *v != w => {
-            return Err(CErr::package(&in_path, format!("input tensor width must be {w}")))
+            return Err(CErr::package(&in_path, format!("input tensor width must be {w}")));
         }
         _ => {}
     }
@@ -1172,7 +1275,7 @@ fn validate_profile_tensors(
         }
         match &t.dims.first() {
             Some(Dim::Static(v)) if *v != 1 => {
-                return Err(CErr::package(&path, format!("output batch dim must be 1 or dynamic, got {v}")))
+                return Err(CErr::package(&path, format!("output batch dim must be 1 or dynamic, got {v}")));
             }
             _ => {}
         }
@@ -1196,7 +1299,7 @@ fn validate_profile_tensors(
                         return Err(CErr::package(
                             &path,
                             format!("detections tensor channels must be {} (4+nc)", 4 + nc),
-                        ))
+                        ));
                     }
                 }
             }
@@ -1210,7 +1313,7 @@ fn validate_profile_tensors(
                         return Err(CErr::package(
                             &path,
                             format!("detections tensor channels must be {} (4+nc+32)", 4 + nc + 32),
-                        ))
+                        ));
                     }
                 }
             }
@@ -1244,7 +1347,7 @@ fn validate_profile_tensors(
                         return Err(CErr::package(
                             &path,
                             format!("detections tensor channels must be {} (8+nc)", 8 + nc),
-                        ))
+                        ));
                     }
                 }
             }
@@ -1261,7 +1364,7 @@ fn validate_profile_tensors(
                         return Err(CErr::package(
                             &path,
                             format!("pose_detections tensor channels must be {} (4+nc+3*nk)", 4 + nc + 3 * nk),
-                        ))
+                        ));
                     }
                 }
             }
@@ -1270,4 +1373,3 @@ fn validate_profile_tensors(
     }
     Ok(())
 }
-
