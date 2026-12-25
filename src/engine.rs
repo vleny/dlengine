@@ -1080,7 +1080,9 @@ impl Engine {
                 let e = committed.entry(ord).or_insert(0);
                 *e = e.saturating_sub(vram);
             }
-            crate::runtime::cuda_synchronize(ord);
+            if !self.is_shutting_down() {
+                crate::runtime::cuda_synchronize(ord);
+            }
         }
         let _ = std::fs::remove_dir_all(&slot.persist_dir);
         slot.cv.notify_all();
@@ -2314,7 +2316,10 @@ impl Engine {
                 *e = e.saturating_sub(vram);
             }
             // Sessions were dropped; wait for queued GPU work to finish so memory is returned.
-            crate::runtime::cuda_synchronize(ordinal);
+            // Skip during shutdown: the unbounded device sync can stall the drain grace.
+            if !self.is_shutting_down() {
+                crate::runtime::cuda_synchronize(ordinal);
+            }
         }
         victim.cv.notify_all();
         true
