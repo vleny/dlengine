@@ -679,7 +679,7 @@ pub fn check_profile_data(v: &Value, task: Task) -> CResult<ProfileData> {
     Ok(ProfileData { input, labels, keypoint_names })
 }
 
-fn declared_roles(task: Task) -> &'static [&'static str] {
+pub(crate) fn declared_roles(task: Task) -> &'static [&'static str] {
     match task {
         Task::Classification => &["scores"],
         Task::Detection => &["detections"],
