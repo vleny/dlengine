@@ -597,6 +597,41 @@ fn model_dir_name(model_id: &str) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
+/// True when `name` is a directory name produced by `register_model`: the canonical 32-hex
+/// hash or a sibling `{hash}-{pid}-{counter}` name.
+fn is_engine_store_dir_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let Some(hash) = parts.next() else { return false };
+    let hash_ok = hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hash_ok {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => true,
+        (Some(pid), Some(counter), None) => digits(pid) && digits(counter),
+        _ => false,
+    }
+}
+
+/// True when a directory contains at least one known store file and nothing this engine does
+/// not write into a model store directory.
+fn looks_like_engine_dir(d: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(d) else { return false };
+    let mut saw_known = false;
+    for e in rd.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        if n == "model.onnx" || n == "meta.json" || n == "package.vlenym" {
+            saw_known = true;
+        } else if !n.starts_with('.') {
+            return false;
+        }
+    }
+    saw_known
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".{}.tmp-{}-{}",
@@ -754,23 +789,72 @@ impl Engine {
     fn restore_persisted(self: &Arc<Self>) {
         let dir = self.store_dir.join("models");
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        // Collect complete store directories per model_id first so duplicates can be resolved
+        // deterministically before any slot is built.
+        struct RestoreDir {
+            dir: PathBuf,
+            meta: Value,
+            mtime: Option<std::time::SystemTime>,
+            name: String,
+        }
+        let mut candidates: BTreeMap<String, Vec<RestoreDir>> = BTreeMap::new();
         for e in rd.flatten() {
             let d = e.path();
             let fname = e.file_name();
-            let fname = fname.to_string_lossy();
+            let fname = fname.to_string_lossy().into_owned();
             if fname.starts_with('.') {
                 // Leftover temp persistence dir or unload tombstone from an earlier run.
                 let _ = std::fs::remove_dir_all(&d);
                 continue;
             }
-            if !d.is_dir() {
+            // Only real directories: never follow symlinks into unrelated locations.
+            if !std::fs::symlink_metadata(&d).map(|m| m.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let Ok(txt) = std::fs::read_to_string(d.join("meta.json")) else { continue };
-            let Ok(meta) = serde_json::from_str::<Value>(&txt) else { continue };
+            let meta_path = d.join("meta.json");
+            let incomplete = |reason: &str| {
+                eprintln!("dlengine: ignoring model store dir `{fname}`: {reason}");
+                if is_engine_store_dir_name(&fname) && looks_like_engine_dir(&d) {
+                    if let Err(err) = std::fs::remove_dir_all(&d) {
+                        eprintln!("dlengine: cannot remove incomplete model store dir `{fname}`: {err}");
+                    }
+                }
+            };
+            let txt = match std::fs::read_to_string(&meta_path) {
+                Ok(t) => t,
+                Err(err) => {
+                    incomplete(&format!("cannot read meta.json: {err}"));
+                    continue;
+                }
+            };
+            let meta = match serde_json::from_str::<Value>(&txt) {
+                Ok(m) => m,
+                Err(err) => {
+                    incomplete(&format!("meta.json is not valid JSON: {err}"));
+                    continue;
+                }
+            };
             let model_id = meta["model_id"].as_str().unwrap_or("").to_string();
             if model_id.is_empty() {
+                incomplete("meta.json has no model_id");
                 continue;
+            }
+            let mtime = std::fs::metadata(&meta_path).and_then(|m| m.modified()).ok();
+            candidates.entry(model_id).or_default().push(RestoreDir { dir: d, meta, mtime, name: fname });
+        }
+        for (model_id, mut dirs) in candidates {
+            // Deterministic conflict rule: keep the directory whose meta.json was written most
+            // recently; ties are broken by directory name (descending). Losers are removed so
+            // they cannot linger as unreferenced orphans.
+            dirs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
+            let RestoreDir { dir: d, meta, name: keep_name, .. } = dirs.remove(0);
+            for RestoreDir { dir: loser, name: loser_name, .. } in dirs {
+                eprintln!(
+                    "dlengine: duplicate model store dir for model `{model_id}`: keeping `{keep_name}`, removing `{loser_name}`"
+                );
+                if let Err(err) = std::fs::remove_dir_all(&loser) {
+                    eprintln!("dlengine: cannot remove duplicate model store dir `{loser_name}`: {err}");
+                }
             }
             let sha = meta["sha256"].as_str().unwrap_or("").to_string();
             let manifest_v = meta.get("manifest").cloned().unwrap_or(Value::Null);
