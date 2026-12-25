@@ -14,7 +14,8 @@
 | `cases/manifest/`、`cases/vlenym/` | `model-v1.0-rc.2` |
 | `cases/geometry/` | `annotation-v1-rc.3` |
 | `cases/rle/`、`cases/endpoint/`、`cases/imaging/` | `inference-v1-rc.4` |
-| `cases/preprocess/`、`cases/decode/` | `profile-yolov8-detection-v1.0-rc.2` |
+| `cases/decode/` | `profile-yolov8-detection-v1.0-rc.2` |
+| `cases/preprocess/` | `profile-yolov8-detection-v1.0-rc.3` |
 
 ## 覆盖范围
 
@@ -48,7 +49,7 @@
 git -C ../dl-specifications archive model-v1.0-rc.2 conformance/cases/manifest | tar -x -C /tmp/spec-sync
 cp -r /tmp/spec-sync/conformance/cases/manifest conformance/cases/manifest
 # geometry → annotation-v1-rc.3；rle/endpoint/imaging → inference-v1-rc.4；
-# preprocess/decode → profile-yolov8-detection-v1.0-rc.2；vlenym → model-v1.0-rc.2
+# decode → profile-yolov8-detection-v1.0-rc.2；preprocess → profile-yolov8-detection-v1.0-rc.3；vlenym → model-v1.0-rc.2
 ```
 
 同步后更新本文件的用例数，并运行：
