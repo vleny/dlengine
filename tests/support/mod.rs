@@ -230,6 +230,203 @@ pub fn det_onnx() -> Vec<u8> {
     (0..hex_str.len()).step_by(2).map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap()).collect()
 }
 
+/// A dynamic-batch ONNX detection fixture: input `images` float32 `[N,3,64,64]`, output
+/// `output0` float32 `[N,6,2]` (two anchors, 4 box coords + 2 class scores). The output varies
+/// with each sample's mean pixel value (ReduceMean -> Reshape -> Mul/Add), so batched and solo
+/// results can be compared per sample. For a 64x64 input with mean pixel value `m` (0..1):
+/// `cx = 16 + m`, `cy = 16 + m`, `w = h = 8`, `cat = 0.5 + 0.1*m`, `dog = 0.5 + 0.2*m`.
+pub fn dyn_det_onnx() -> Vec<u8> {
+    use dlengine::proto::onnx as onnx_pb;
+    use onnx_pb::tensor_shape_proto::{dimension::Value as DimValue, Dimension};
+    use prost::Message as _;
+
+    fn vi(name: &str, dims: &[Option<i64>]) -> onnx_pb::ValueInfoProto {
+        let dim = dims
+            .iter()
+            .map(|d| Dimension {
+                denotation: None,
+                value: Some(match d {
+                    Some(v) => DimValue::DimValue(*v),
+                    None => DimValue::DimParam("batch".to_string()),
+                }),
+            })
+            .collect();
+        onnx_pb::ValueInfoProto {
+            name: Some(name.to_string()),
+            r#type: Some(onnx_pb::TypeProto {
+                denotation: None,
+                value: Some(onnx_pb::type_proto::Value::TensorType(onnx_pb::type_proto::Tensor {
+                    elem_type: Some(1),
+                    shape: Some(onnx_pb::TensorShapeProto { dim }),
+                })),
+            }),
+            doc_string: None,
+            metadata_props: Vec::new(),
+        }
+    }
+
+    fn f32_tensor(name: &str, dims: Vec<i64>, data: &[f32]) -> onnx_pb::TensorProto {
+        let mut raw = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        onnx_pb::TensorProto {
+            dims,
+            data_type: Some(onnx_pb::tensor_proto::DataType::Float as i32),
+            segment: None,
+            float_data: Vec::new(),
+            int32_data: Vec::new(),
+            string_data: Vec::new(),
+            int64_data: Vec::new(),
+            name: Some(name.to_string()),
+            doc_string: None,
+            raw_data: Some(bytes::Bytes::from(raw)),
+            external_data: Vec::new(),
+            data_location: None,
+            double_data: Vec::new(),
+            uint64_data: Vec::new(),
+            metadata_props: Vec::new(),
+        }
+    }
+
+    fn i64_tensor(name: &str, dims: Vec<i64>, data: &[i64]) -> onnx_pb::TensorProto {
+        let mut raw = Vec::with_capacity(data.len() * 8);
+        for v in data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        onnx_pb::TensorProto {
+            dims,
+            data_type: Some(onnx_pb::tensor_proto::DataType::Int64 as i32),
+            segment: None,
+            float_data: Vec::new(),
+            int32_data: Vec::new(),
+            string_data: Vec::new(),
+            int64_data: Vec::new(),
+            name: Some(name.to_string()),
+            doc_string: None,
+            raw_data: Some(bytes::Bytes::from(raw)),
+            external_data: Vec::new(),
+            data_location: None,
+            double_data: Vec::new(),
+            uint64_data: Vec::new(),
+            metadata_props: Vec::new(),
+        }
+    }
+
+    fn attr_int(name: &str, v: i64) -> onnx_pb::AttributeProto {
+        onnx_pb::AttributeProto {
+            name: Some(name.to_string()),
+            ref_attr_name: None,
+            doc_string: None,
+            r#type: Some(onnx_pb::attribute_proto::AttributeType::Int as i32),
+            f: None,
+            i: Some(v),
+            s: None,
+            t: None,
+            g: None,
+            sparse_tensor: None,
+            tp: None,
+            floats: Vec::new(),
+            ints: Vec::new(),
+            strings: Vec::new(),
+            tensors: Vec::new(),
+            graphs: Vec::new(),
+            sparse_tensors: Vec::new(),
+            type_protos: Vec::new(),
+        }
+    }
+
+    fn attr_ints(name: &str, vals: &[i64]) -> onnx_pb::AttributeProto {
+        onnx_pb::AttributeProto {
+            name: Some(name.to_string()),
+            ref_attr_name: None,
+            doc_string: None,
+            r#type: Some(onnx_pb::attribute_proto::AttributeType::Ints as i32),
+            f: None,
+            i: None,
+            s: None,
+            t: None,
+            g: None,
+            sparse_tensor: None,
+            tp: None,
+            floats: Vec::new(),
+            ints: vals.to_vec(),
+            strings: Vec::new(),
+            tensors: Vec::new(),
+            graphs: Vec::new(),
+            sparse_tensors: Vec::new(),
+            type_protos: Vec::new(),
+        }
+    }
+
+    fn node(op: &str, inputs: &[&str], outputs: &[&str], attributes: Vec<onnx_pb::AttributeProto>) -> onnx_pb::NodeProto {
+        onnx_pb::NodeProto {
+            input: inputs.iter().map(|s| s.to_string()).collect(),
+            output: outputs.iter().map(|s| s.to_string()).collect(),
+            name: Some(format!("{op}_node")),
+            op_type: Some(op.to_string()),
+            domain: Some(String::new()),
+            overload: None,
+            attribute: attributes,
+            doc_string: None,
+            metadata_props: Vec::new(),
+        }
+    }
+
+    // scale/base are [1, 6, 2]: channels are cx, cy, w, h, cat, dog; 2 anchors.
+    let scale = f32_tensor(
+        "scale",
+        vec![1, 6, 2],
+        &[1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.2, 0.2],
+    );
+    let base = f32_tensor(
+        "base",
+        vec![1, 6, 2],
+        &[16.0, 16.0, 16.0, 16.0, 8.0, 8.0, 8.0, 8.0, 0.5, 0.5, 0.5, 0.5],
+    );
+    let shape = i64_tensor("shape", vec![3], &[-1, 1, 1]);
+
+    let graph = onnx_pb::GraphProto {
+        node: vec![
+            node("ReduceMean", &["images"], &["mean"], vec![attr_ints("axes", &[1, 2, 3]), attr_int("keepdims", 0)]),
+            node("Reshape", &["mean", "shape"], &["mean3"], Vec::new()),
+            node("Mul", &["mean3", "scale"], &["scaled"], Vec::new()),
+            node("Add", &["scaled", "base"], &["output0"], Vec::new()),
+        ],
+        name: Some("dyn_det".to_string()),
+        initializer: vec![shape, scale, base],
+        sparse_initializer: Vec::new(),
+        doc_string: None,
+        input: vec![vi("images", &[None, Some(3), Some(64), Some(64)])],
+        output: vec![vi("output0", &[None, Some(6), Some(2)])],
+        value_info: Vec::new(),
+        quantization_annotation: Vec::new(),
+        metadata_props: Vec::new(),
+    };
+    let model = onnx_pb::ModelProto {
+        ir_version: Some(7),
+        opset_import: vec![onnx_pb::OperatorSetIdProto { domain: Some(String::new()), version: Some(17) }],
+        producer_name: None,
+        producer_version: None,
+        domain: None,
+        model_version: None,
+        doc_string: None,
+        graph: Some(graph),
+        metadata_props: Vec::new(),
+        training_info: Vec::new(),
+        functions: Vec::new(),
+    };
+    let mut buf = Vec::new();
+    model.encode(&mut buf).expect("encode dyn_det onnx");
+    buf
+}
+
+pub fn dyn_det_package() -> Vec<u8> {
+    let onnx = dyn_det_onnx();
+    let sha = sha256_hex(&onnx);
+    build_package(&onnx, &det_manifest(&sha), CompressionMethod::Zstd)
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(data))

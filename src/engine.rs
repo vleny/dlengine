@@ -52,6 +52,15 @@ pub const BASE_REPLICA_BACKOFF_MS: u64 = 1_000;
 /// Upper bound of the replica expansion backoff delay.
 pub const MAX_REPLICA_BACKOFF_MS: u64 = 30_000;
 
+/// Default maximum merged items in one cross-request dynamic batch (`VLENY_BATCH_MAX_ITEMS`).
+pub const DEFAULT_BATCH_MAX_ITEMS: usize = 64;
+
+/// Parse `VLENY_BATCH_MAX_ITEMS`: unset/invalid uses the default (64), `0` disables
+/// cross-request dynamic batching.
+pub fn parse_batch_max_items(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT_BATCH_MAX_ITEMS)
+}
+
 /// Parse `VLENY_REPLICA_IDLE_TTL_MS`: unset/invalid uses the default (60 s), `0` disables
 /// idle replica reclamation.
 pub fn parse_replica_idle_ttl(raw: Option<&str>) -> Option<Duration> {
@@ -266,6 +275,10 @@ pub struct SlotInner {
     /// Requests currently waiting for a free replica of this model, ordered by priority
     /// (see [`waiter_precedes`]).
     pub waiters: Vec<Waiter>,
+    /// Batch waiting entries for dynamic-batch models (parallel to `waiters`, keyed by waiter
+    /// sequence number). Only present when the model graph is batchable and cross-request
+    /// batching is enabled.
+    pub batch_entries: Vec<Arc<BatchEntry>>,
 }
 
 /// A request waiting for a free replica; priority is derived from its gRPC deadline.
@@ -330,9 +343,120 @@ impl Drop for WaiterGuard {
         {
             let mut inner = lock(&self.slot.inner);
             inner.waiters.retain(|w| w.seq != self.seq);
+            inner.batch_entries.retain(|e| e.waiter.seq != self.seq);
         }
         self.slot.cv.notify_all();
     }
+}
+
+/// A request waiting in the replica queue of a dynamic-batch model. The queue head claims its
+/// replica and may merge this request with other waiting requests into one batched run; the
+/// request thread waits on `cv` until the entry result is delivered.
+pub struct BatchEntry {
+    waiter: Waiter,
+    request_id: String,
+    cancel: Option<CancelToken>,
+    start: Instant,
+    /// True once a leader has taken `request`; the waiting thread then waits for `result`
+    /// instead of competing for a replica. Only mutated while `slot.inner` is locked.
+    claimed: AtomicBool,
+    state: Mutex<BatchEntryState>,
+    cv: Condvar,
+}
+
+struct BatchEntryState {
+    /// Prepared request, taken by the leader that claims this entry.
+    request: Option<PreparedRequest>,
+    /// Terminal result (or error) delivered by the leader / RAII guard.
+    result: Option<CResult<pb::InferResult>>,
+}
+
+/// One claimed request participating in a cross-request batch.
+struct BatchMember {
+    entry: Arc<BatchEntry>,
+    request: PreparedRequest,
+    /// Item offset of this member's items in the merged input tensor.
+    offset: usize,
+    preprocess_ns: u64,
+    /// True once a result (or error) was delivered or the member was removed from the batch.
+    delivered: bool,
+}
+
+/// Owns the claimed members of a batch. If the leader thread unwinds (panic) before delivering
+/// results, dropping this guard wakes every unfinished member with an error so no waiting thread
+/// blocks forever.
+struct BatchDelivery {
+    leader_entry: Arc<BatchEntry>,
+    members: Vec<BatchMember>,
+}
+
+impl BatchDelivery {
+    fn deliver(&mut self, idx: usize, result: CResult<pb::InferResult>) {
+        let m = &mut self.members[idx];
+        if m.delivered {
+            return;
+        }
+        m.delivered = true;
+        deliver_entry(&m.entry, result);
+    }
+
+    fn deliver_all_err(&mut self, err: &CErr) {
+        for i in 0..self.members.len() {
+            self.deliver(i, Err(err.clone()));
+        }
+    }
+
+}
+
+impl Drop for BatchDelivery {
+    fn drop(&mut self) {
+        let fallback = || CErr::new(Code::EngineUnavailable, "inference panicked");
+        for m in &mut self.members {
+            if !m.delivered {
+                m.delivered = true;
+                deliver_entry(&m.entry, Err(fallback()));
+            }
+        }
+        let leader_done = self.members.first().is_some_and(|m| m.delivered);
+        if !leader_done {
+            deliver_entry(&self.leader_entry, Err(fallback()));
+        }
+    }
+}
+
+/// Result of claiming the queue head's replica and assembling a cross-request batch.
+enum BatchPlan {
+    /// No member could be included (the leader itself aborted); its error is already delivered.
+    Empty,
+    /// Only the leader participates: run the existing single-request path.
+    Single(BatchMember),
+    /// At least one claimed member (possibly the leader plus others) executes as one batch.
+    Batch(BatchDelivery),
+}
+
+enum AcquireOutcome {
+    Replica(ReplicaGuard),
+    /// Another leader claimed this request's batch entry; wait for its result instead.
+    ClaimedByBatch,
+}
+
+/// Set the terminal result of a batch entry and wake its waiting thread.
+fn deliver_entry(entry: &BatchEntry, result: CResult<pb::InferResult>) {
+    let mut state = lock(&entry.state);
+    if state.result.is_none() {
+        state.result = Some(result);
+    }
+    drop(state);
+    entry.cv.notify_all();
+}
+
+/// Block until the leader that claimed `entry` delivers its result.
+fn wait_entry_result(entry: &BatchEntry) -> CResult<pb::InferResult> {
+    let mut state = lock(&entry.state);
+    while state.result.is_none() {
+        state = entry.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+    }
+    state.result.take().expect("batch entry result is set")
 }
 
 pub struct ModelSlot {
@@ -494,6 +618,11 @@ pub struct Engine {
     pub work_count: AtomicUsize,
     /// Wakes `wait_work_idle` when a task finishes.
     pub work_notify: tokio::sync::Notify,
+    /// Maximum merged items in one cross-request dynamic batch (`VLENY_BATCH_MAX_ITEMS`,
+    /// default 64, 0 disables cross-request batching). Resolved when the engine is created.
+    pub batch_max_items: AtomicUsize,
+    /// Number of cross-request batches executed (more than one request merged into one run).
+    pub batch_executions: AtomicU64,
 }
 
 /// Counts one accepted blocking task until dropped; brackets shutdown drain waits.
@@ -518,24 +647,36 @@ pub fn shutdown_grace() -> Duration {
 }
 
 /// Cooperative cancellation token shared between an RPC handler and its blocking work.
+/// Cloning is cheap and shares the same cancellation state (used to hand a token to a batch
+/// leader that executes waiting requests on their behalf).
+#[derive(Clone)]
 pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+struct CancelInner {
     cancelled: AtomicBool,
     notify: tokio::sync::Notify,
 }
 
 impl CancelToken {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { cancelled: AtomicBool::new(false), notify: tokio::sync::Notify::new() })
+        Arc::new(Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: tokio::sync::Notify::new(),
+            }),
+        })
     }
 
     pub fn cancel(&self) {
-        if !self.cancelled.swap(true, Ordering::SeqCst) {
-            self.notify.notify_waiters();
+        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            self.inner.notify.notify_waiters();
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.inner.cancelled.load(Ordering::SeqCst)
     }
 
     /// Resolves once the token is cancelled.
@@ -543,7 +684,7 @@ impl CancelToken {
         if self.is_cancelled() {
             return;
         }
-        let notified = self.notify.notified();
+        let notified = self.inner.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if self.is_cancelled() {
@@ -781,6 +922,10 @@ impl Engine {
             shutdown_deadline: Mutex::new(None),
             work_count: AtomicUsize::new(0),
             work_notify: tokio::sync::Notify::new(),
+            batch_max_items: AtomicUsize::new(parse_batch_max_items(
+                std::env::var("VLENY_BATCH_MAX_ITEMS").ok().as_deref(),
+            )),
+            batch_executions: AtomicU64::new(0),
         });
         engine.restore_persisted();
         engine
@@ -887,6 +1032,7 @@ impl Engine {
                         unloaded: false,
                         cleaned: false,
                         waiters: Vec::new(),
+                        batch_entries: Vec::new(),
                     }),
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
@@ -985,6 +1131,7 @@ impl Engine {
                     unloaded: false,
                     cleaned: false,
                     waiters: Vec::new(),
+                    batch_entries: Vec::new(),
                 }),
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
@@ -1301,6 +1448,7 @@ impl Engine {
                 unloaded: false,
                 cleaned: false,
                 waiters: Vec::new(),
+                batch_entries: Vec::new(),
             }),
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
@@ -1678,33 +1826,66 @@ impl Engine {
             inner.waiters.push(me);
         }
         let _queued = WaiterGuard { slot: slot.clone(), seq: me.seq };
+        match self.acquire_replica_queued(slot, &me, cancel, deadline, None)? {
+            AcquireOutcome::Replica(guard) => Ok(guard),
+            AcquireOutcome::ClaimedByBatch => {
+                Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+            }
+        }
+    }
+
+    /// Wait until this waiter (identified by `me`, already registered in `slot.waiters`) may
+    /// claim an idle replica or expand the pool. When `entry` is set and a queue head claims the
+    /// entry for a cross-request batch, returns [`AcquireOutcome::ClaimedByBatch`] instead.
+    fn acquire_replica_queued(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        me: &Waiter,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+        entry: Option<&Arc<BatchEntry>>,
+    ) -> CResult<AcquireOutcome> {
         loop {
             check_wait_abort(self, cancel, deadline)?;
+            if entry.is_some_and(|e| e.claimed.load(Ordering::SeqCst)) {
+                return Ok(AcquireOutcome::ClaimedByBatch);
+            }
             // Ensure the model is resident (handles Idle/Loading/Warming/Error).
             self.ensure_ready_inner(slot, cancel, deadline)?;
             // Cancellation may have arrived during the load; do not hand out a replica.
             check_wait_abort(self, cancel, deadline)?;
             // Only the highest-priority waiter may claim an idle replica or expand the pool.
-            let (is_head, claimed) = {
+            let (is_head, claimed, taken_by_batch) = {
                 let inner = lock(&slot.inner);
-                let head = is_queue_head(&inner.waiters, &me, Instant::now());
-                let claimed = if head {
-                    inner
-                        .replicas
-                        .iter()
-                        .find(|r| {
-                            !r.is_unhealthy()
-                                && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-                        })
-                        .cloned()
+                if entry.is_some_and(|e| e.claimed.load(Ordering::SeqCst)) {
+                    (false, None, true)
                 } else {
-                    None
-                };
-                (head, claimed)
+                    let head = is_queue_head(&inner.waiters, me, Instant::now());
+                    let claimed = if head {
+                        inner
+                            .replicas
+                            .iter()
+                            .find(|r| {
+                                !r.is_unhealthy()
+                                    && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                            })
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    (head, claimed, false)
+                }
             };
+            if taken_by_batch {
+                return Ok(AcquireOutcome::ClaimedByBatch);
+            }
             if let Some(replica) = claimed {
                 *lock(&replica.idle_since) = None;
-                return Ok(ReplicaGuard { slot: slot.clone(), replica: Some(replica), engine: Arc::clone(self) });
+                return Ok(AcquireOutcome::Replica(ReplicaGuard {
+                    slot: slot.clone(),
+                    replica: Some(replica),
+                    engine: Arc::clone(self),
+                }));
             }
             // Every replica is busy: expand on demand if allowed. Idle non-primary replicas are
             // reclaimed by the background reclaimer (server loop), not on this request path.
@@ -1713,7 +1894,11 @@ impl Engine {
                     Ok(Some(replica)) => {
                         *lock(&replica.idle_since) = None;
                         replica.busy.store(true, Ordering::SeqCst);
-                        return Ok(ReplicaGuard { slot: slot.clone(), replica: Some(replica), engine: Arc::clone(self) });
+                        return Ok(AcquireOutcome::Replica(ReplicaGuard {
+                            slot: slot.clone(),
+                            replica: Some(replica),
+                            engine: Arc::clone(self),
+                        }));
                     }
                     Ok(None) => {}
                     Err(e) => return Err(e),
@@ -1730,6 +1915,494 @@ impl Engine {
             }
             let _ = slot.cv.wait_timeout(inner, wait);
         }
+    }
+
+    /// Whether requests for `slot` participate in cross-request dynamic batching: the model
+    /// graph must be batchable and `VLENY_BATCH_MAX_ITEMS` must be non-zero.
+    fn batch_enabled(&self, slot: &ModelSlot) -> bool {
+        self.batch_max_items.load(Ordering::Relaxed) > 0 && slot.graph.batchable
+    }
+
+    /// Execute a prepared request, participating in cross-request dynamic batching when the
+    /// model is batchable. Returns the request's inference result.
+    fn execute_prepared_queued(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        prepared: PreparedRequest,
+        request_id: &str,
+        cancel: Option<&CancelToken>,
+        deadline: Option<Instant>,
+        start: Instant,
+    ) -> CResult<pb::InferResult> {
+        check_wait_abort(self, cancel, deadline)?;
+        if !self.batch_enabled(slot) {
+            let guard = self.acquire_replica_with(slot, cancel, deadline)?;
+            check_wait_abort(self, cancel, deadline)?;
+            let wait_ns = start.elapsed().as_nanos() as u64;
+            let mut result = run_inference(slot, &guard, self, &prepared, request_id, cancel, deadline)?;
+            if let Some(t) = result.timing.as_mut() {
+                t.wait_ns = wait_ns;
+            }
+            return Ok(result);
+        }
+        let me = Waiter { seq: next_waiter_seq(), arrived: Instant::now(), deadline };
+        let entry = Arc::new(BatchEntry {
+            waiter: me,
+            request_id: request_id.to_string(),
+            cancel: cancel.cloned(),
+            start,
+            claimed: AtomicBool::new(false),
+            state: Mutex::new(BatchEntryState { request: Some(prepared), result: None }),
+            cv: Condvar::new(),
+        });
+        {
+            let mut inner = lock(&slot.inner);
+            inner.waiters.push(me);
+            inner.batch_entries.push(entry.clone());
+        }
+        let queued = WaiterGuard { slot: slot.clone(), seq: me.seq };
+        let guard = match self.acquire_replica_queued(slot, &me, cancel, deadline, Some(&entry))? {
+            AcquireOutcome::ClaimedByBatch => return wait_entry_result(&entry),
+            AcquireOutcome::Replica(guard) => guard,
+        };
+        // The head now owns a replica: claim its own entry and assemble the batch from the
+        // waiting queue (still under the slot lock so queue order and claims are atomic).
+        let max_items = self.batch_max_items.load(Ordering::Relaxed);
+        let plan = self.assemble_batch(slot, &entry, max_items);
+        drop(queued);
+        slot.cv.notify_all();
+        match plan {
+            BatchPlan::Empty => {
+                drop(guard);
+                wait_entry_result(&entry)
+            }
+            BatchPlan::Single(member) => {
+                let wait_ns = start.elapsed().as_nanos() as u64;
+                let mut result =
+                    run_inference(slot, &guard, self, &member.request, request_id, cancel, deadline)?;
+                if let Some(t) = result.timing.as_mut() {
+                    t.wait_ns = wait_ns;
+                }
+                Ok(result)
+            }
+            BatchPlan::Batch(delivery) => self.run_batch(slot, &guard, delivery),
+        }
+    }
+
+    /// Under the slot lock, claim the leader entry and consecutive eligible same-model waiting
+    /// entries (in waiter priority order) into one batch. Entries that are already cancelled,
+    /// expired or past the shutdown grace are removed and receive their own error. Members that
+    /// would exceed `VLENY_BATCH_MAX_ITEMS` or the 512 MiB input tensor limit stop the scan so
+    /// lower-priority waiters are not bypassed.
+    fn assemble_batch(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        leader: &Arc<BatchEntry>,
+        max_items: usize,
+    ) -> BatchPlan {
+        let now = Instant::now();
+        let pd = &slot.manifest.profile_data;
+        let per_item_elems = 3usize
+            .checked_mul(pd.input.height as usize)
+            .and_then(|v| v.checked_mul(pd.input.width as usize));
+        let per_bytes = per_item_elems.and_then(|p| p.checked_mul(4));
+
+        let mut inner = lock(&slot.inner);
+        inner.waiters.retain(|w| w.seq != leader.waiter.seq);
+        inner.batch_entries.retain(|e| e.waiter.seq != leader.waiter.seq);
+
+        let leader_request = lock(&leader.state).request.take();
+        let mut members: Vec<BatchMember> = Vec::new();
+
+        if let Err(e) = check_wait_abort(self, leader.cancel.as_ref(), leader.waiter.deadline) {
+            // Leader aborted after claiming the replica: deliver its own error and leave the
+            // remaining waiters untouched (the next head will serve them).
+            deliver_entry(leader, Err(e));
+            return BatchPlan::Empty;
+        }
+        let Some(leader_req) = leader_request else {
+            deliver_entry(leader, Err(CErr::new(Code::EngineUnavailable, "inference panicked")));
+            return BatchPlan::Empty;
+        };
+        let Some(per) = per_bytes else {
+            // Cannot size the tensor: execute as a single request (run_inference reports the
+            // profile size error).
+            return BatchPlan::Single(BatchMember {
+                entry: leader.clone(),
+                request: leader_req,
+                offset: 0,
+                preprocess_ns: 0,
+                delivered: false,
+            });
+        };
+        let n = leader_req.items.len();
+        let leader_bytes = (n as u64).saturating_mul(per as u64);
+        let mut total_items = n;
+        let mut total_bytes = leader_bytes;
+        let can_merge = n <= max_items && leader_bytes <= MAX_TOTAL_PAYLOAD_BYTES;
+        members.push(BatchMember {
+            entry: leader.clone(),
+            request: leader_req,
+            offset: 0,
+            preprocess_ns: 0,
+            delivered: false,
+        });
+
+        if can_merge {
+            let mut sorted: Vec<Waiter> = inner.waiters.clone();
+            sorted.sort_by(|a, b| {
+                if waiter_precedes(a, b, now) {
+                    std::cmp::Ordering::Less
+                } else if waiter_precedes(b, a, now) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            });
+            let mut remove_seqs: Vec<u64> = Vec::new();
+            for w in sorted {
+                if w.seq == leader.waiter.seq {
+                    continue;
+                }
+                let Some(entry) = inner.batch_entries.iter().find(|e| e.waiter.seq == w.seq).cloned() else {
+                    continue;
+                };
+                if entry.claimed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Err(e) = check_wait_abort(self, entry.cancel.as_ref(), entry.waiter.deadline) {
+                    entry.claimed.store(true, Ordering::SeqCst);
+                    deliver_entry(&entry, Err(e));
+                    remove_seqs.push(w.seq);
+                    continue;
+                }
+                let req = lock(&entry.state).request.take();
+                let Some(req) = req else {
+                    entry.claimed.store(true, Ordering::SeqCst);
+                    deliver_entry(&entry, Err(CErr::new(Code::EngineUnavailable, "inference panicked")));
+                    remove_seqs.push(w.seq);
+                    continue;
+                };
+                let n = req.items.len();
+                let next_items = total_items.saturating_add(n);
+                let next_bytes = total_bytes.saturating_add((n as u64).saturating_mul(per as u64));
+                if next_items > max_items || next_bytes > MAX_TOTAL_PAYLOAD_BYTES {
+                    // Put the request back so the waiter keeps waiting (it was not claimed).
+                    lock(&entry.state).request = Some(req);
+                    break;
+                }
+                entry.claimed.store(true, Ordering::SeqCst);
+                members.push(BatchMember {
+                    entry: entry.clone(),
+                    request: req,
+                    offset: total_items,
+                    preprocess_ns: 0,
+                    delivered: false,
+                });
+                total_items = next_items;
+                total_bytes = next_bytes;
+                remove_seqs.push(w.seq);
+            }
+            if !remove_seqs.is_empty() {
+                inner.waiters.retain(|w| !remove_seqs.contains(&w.seq));
+                inner.batch_entries.retain(|e| !remove_seqs.contains(&e.waiter.seq));
+            }
+        }
+
+        if members.is_empty() {
+            BatchPlan::Empty
+        } else if members.len() == 1 {
+            BatchPlan::Single(members.pop().unwrap())
+        } else {
+            BatchPlan::Batch(BatchDelivery { leader_entry: leader.clone(), members })
+        }
+    }
+
+    /// Execute a cross-request batch on `guard`'s replica: acquire one tensor-budget permit and
+    /// scratch buffer sized for all members, preprocess each member's items, run one session
+    /// call, then decode each member's output slice with its own params and deliver results.
+    fn run_batch(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        guard: &ReplicaGuard,
+        mut delivery: BatchDelivery,
+    ) -> CResult<pb::InferResult> {
+        let pd = &slot.manifest.profile_data;
+        let per = 3usize
+            .checked_mul(pd.input.height as usize)
+            .and_then(|v| v.checked_mul(pd.input.width as usize))
+            .unwrap_or(0);
+        if per == 0 {
+            let e = CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+            delivery.deliver_all_err(&e);
+            return wait_entry_result(&delivery.leader_entry);
+        }
+
+        // Acquire one inference-budget permit for the whole batch. While waiting for the budget,
+        // members that cancel or time out are removed and the request is retried with the
+        // smaller tensor.
+        let permit = {
+            let res = crate::alloc::inference_budget().acquire_wait_shrink(
+                || {
+                    for m in delivery.members.iter_mut() {
+                        if m.delivered {
+                            continue;
+                        }
+                        if let Err(e) = check_wait_abort(self, m.entry.cancel.as_ref(), m.entry.waiter.deadline) {
+                            m.delivered = true;
+                            deliver_entry(&m.entry, Err(e));
+                        }
+                    }
+                    let mut offset = 0usize;
+                    let mut active = 0usize;
+                    for m in delivery.members.iter_mut() {
+                        if m.delivered {
+                            continue;
+                        }
+                        m.offset = offset;
+                        offset = offset.saturating_add(m.request.items.len());
+                        active += 1;
+                    }
+                    if active == 0 {
+                        return Err(CErr::new(Code::EngineUnavailable, "no active batch members"));
+                    }
+                    offset
+                        .checked_mul(per)
+                        .and_then(|len| len.checked_mul(std::mem::size_of::<f32>()))
+                        .ok_or_else(|| CErr::new(Code::EngineUnavailable, "inference tensor size overflow"))
+                },
+                || Ok(wait_budget(self, None, Duration::from_millis(20))),
+            );
+            match res {
+                Ok(p) => p,
+                Err(e) => {
+                    delivery.deliver_all_err(&e);
+                    return wait_entry_result(&delivery.leader_entry);
+                }
+            }
+        };
+
+        let batch_start = Instant::now();
+        let len: usize = delivery
+            .members
+            .iter()
+            .filter(|m| !m.delivered)
+            .map(|m| m.request.items.len())
+            .sum::<usize>()
+            .saturating_mul(per);
+        let bytes = len.saturating_mul(std::mem::size_of::<f32>());
+        let oom = || CErr::new(Code::EngineUnavailable, "out of memory allocating inference tensor");
+        let max_bytes = tensor_scratch_max_bytes();
+        if max_bytes == 0 || bytes > max_bytes {
+            let mut one_off: Vec<f32> = match crate::alloc::zeroed(len) {
+                Ok(v) => v,
+                Err(_) => {
+                    let e = oom();
+                    delivery.deliver_all_err(&e);
+                    return wait_entry_result(&delivery.leader_entry);
+                }
+            };
+            self.run_batch_inner(slot, guard, &mut delivery, &mut one_off[..len], batch_start, per, &permit)
+        } else {
+            let mut scratch = lock(&guard.replica().scratch);
+            if scratch.len() < len {
+                let additional = len - scratch.len();
+                if scratch.try_reserve_exact(additional).is_err() {
+                    drop(scratch);
+                    let e = oom();
+                    delivery.deliver_all_err(&e);
+                    return wait_entry_result(&delivery.leader_entry);
+                }
+                scratch.resize(len, 0.0);
+            }
+            self.run_batch_inner(slot, guard, &mut delivery, &mut scratch[..len], batch_start, per, &permit)
+        }
+    }
+
+    /// Inner batch execution once the tensor buffer and budget permit are held.
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch_inner(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        guard: &ReplicaGuard,
+        delivery: &mut BatchDelivery,
+        buf: &mut [f32],
+        batch_start: Instant,
+        per: usize,
+        _permit: &crate::alloc::BudgetPermit,
+    ) -> CResult<pb::InferResult> {
+        let manifest = &slot.manifest;
+        let pd = &manifest.profile_data;
+        let task = manifest.task;
+        let target_w = pd.input.width;
+        let target_h = pd.input.height;
+        let dst_color = pd.input.color_format;
+
+        // Active members own compact slices of the merged tensor (delivered members were
+        // dropped from the offsets when the budget was acquired).
+        let total_items = delivery
+            .members
+            .iter()
+            .filter(|m| !m.delivered)
+            .map(|m| m.offset + m.request.items.len())
+            .max()
+            .unwrap_or(0);
+
+        // Preprocess each member's items into its slice of the merged tensor. A preprocessing
+        // error or panic fails only that member.
+        for idx in 0..delivery.members.len() {
+            if delivery.members[idx].delivered {
+                continue;
+            }
+            let m = &mut delivery.members[idx];
+            let n = m.request.items.len();
+            let off = m.offset;
+            let rid = m.entry.request_id.clone();
+            let t0 = Instant::now();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stage_guard(&slot.model_id, &rid, STAGE_PREPROCESS, || {
+                    preprocess_batch(
+                        &m.request.items,
+                        &mut buf[off * per..(off + n) * per],
+                        per,
+                        target_w,
+                        target_h,
+                        dst_color,
+                        task,
+                        &rid,
+                    )
+                })
+            }));
+            m.preprocess_ns = t0.elapsed().as_nanos() as u64;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    buf[off * per..(off + n) * per].fill(0.0);
+                    m.delivered = true;
+                    deliver_entry(&m.entry, Err(e));
+                }
+                Err(_) => {
+                    buf[off * per..(off + n) * per].fill(0.0);
+                    m.delivered = true;
+                    deliver_entry(
+                        &m.entry,
+                        Err(CErr::new(Code::EngineUnavailable, "preprocessing panicked")),
+                    );
+                }
+            }
+        }
+
+        let active: Vec<usize> = delivery
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.delivered)
+            .map(|(i, _)| i)
+            .collect();
+        if active.is_empty() {
+            return wait_entry_result(&delivery.leader_entry);
+        }
+        if active.len() > 1 {
+            self.batch_executions.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "dlengine: cross-request batch for model `{}`: {} requests, {} items",
+                slot.model_id,
+                active.len(),
+                total_items
+            );
+        }
+
+        let leader_rid = delivery.leader_entry.request_id.clone();
+        let t0 = Instant::now();
+        let outs = match run_session(
+            guard,
+            slot,
+            &leader_rid,
+            &buf[..total_items * per],
+            &[total_items, 3, target_h as usize, target_w as usize],
+        ) {
+            Ok(outs) => outs,
+            Err(e) => {
+                delivery.deliver_all_err(&e);
+                return wait_entry_result(&delivery.leader_entry);
+            }
+        };
+        let infer_ns = t0.elapsed().as_nanos() as u64;
+        let mapped = match map_outputs(slot, &outs) {
+            Ok(m) => m,
+            Err(e) => {
+                delivery.deliver_all_err(&e);
+                return wait_entry_result(&delivery.leader_entry);
+            }
+        };
+
+        // Decode each member's slice of the shared outputs with its own DecodeParams. A
+        // postprocessing error, panic or oversized response fails only that member.
+        for idx in active {
+            let m = &mut delivery.members[idx];
+            if m.delivered {
+                continue;
+            }
+            let rid = m.entry.request_id.clone();
+            let n = m.request.items.len();
+            let off = m.offset;
+            let t0 = Instant::now();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stage_guard(&slot.model_id, &rid, STAGE_POSTPROCESS, || {
+                    decode_items_offset(
+                        slot,
+                        &m.request.params,
+                        &mapped,
+                        &m.request.items,
+                        off,
+                        preprocess_workers(n),
+                    )
+                })
+            }));
+            let post_ns = t0.elapsed().as_nanos() as u64;
+            match res {
+                Ok(Ok(items)) => {
+                    let pre_ns = m.preprocess_ns;
+                    let wait_ns = batch_start
+                        .saturating_duration_since(m.entry.start)
+                        .as_nanos() as u64;
+                    let total_ns = (batch_start.elapsed().as_nanos() as u64)
+                        .max(pre_ns.saturating_add(infer_ns).saturating_add(post_ns));
+                    let result = pb::InferResult {
+                        results: items,
+                        timing: Some(pb::InferTiming {
+                            total_ns,
+                            wait_ns,
+                            preprocess_ns: pre_ns,
+                            infer_ns,
+                            postprocess_ns: post_ns,
+                        }),
+                    };
+                    if prost::Message::encoded_len(&result) > MAX_RESPONSE_BYTES {
+                        m.delivered = true;
+                        deliver_entry(
+                            &m.entry,
+                            Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit")),
+                        );
+                    } else {
+                        m.delivered = true;
+                        deliver_entry(&m.entry, Ok(result));
+                    }
+                }
+                Ok(Err(e)) => {
+                    m.delivered = true;
+                    deliver_entry(&m.entry, Err(e));
+                }
+                Err(_) => {
+                    m.delivered = true;
+                    deliver_entry(
+                        &m.entry,
+                        Err(CErr::new(Code::EngineUnavailable, "postprocessing panicked")),
+                    );
+                }
+            }
+        }
+        wait_entry_result(&delivery.leader_entry)
     }
 
     /// Release non-primary replicas of `slot` that have been idle for at least
@@ -3312,14 +3985,7 @@ pub fn execute_bound(
     check_wait_abort(engine, cancel, deadline)?;
     let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
     let (prepared, shm_lease) = prepare_bound(engine, &slot, params, req, request_id, same_machine)?;
-    check_wait_abort(engine, cancel, deadline)?;
-    let guard = engine.acquire_replica_with(&slot, cancel, deadline)?;
-    check_wait_abort(engine, cancel, deadline)?;
-    let wait_ns = start.elapsed().as_nanos() as u64;
-    let mut result = run_inference(&slot, &guard, engine, &prepared, request_id, cancel, deadline)?;
-    if let Some(t) = result.timing.as_mut() {
-        t.wait_ns = wait_ns;
-    }
+    let result = engine.execute_prepared_queued(&slot, prepared, request_id, cancel, deadline, start)?;
     Ok((result, shm_lease))
 }
 
@@ -3765,8 +4431,21 @@ fn decode_items(
     items: &[PreparedItem],
     workers: usize,
 ) -> CResult<Vec<pb::ItemResult>> {
+    decode_items_offset(slot, params, outs, items, 0, workers)
+}
+
+/// Decode `items` from shared batch outputs starting at batch index `offset` (used by
+/// cross-request batches where each member owns the slice `[offset, offset + items.len())`).
+fn decode_items_offset(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    items: &[PreparedItem],
+    offset: usize,
+    workers: usize,
+) -> CResult<Vec<pb::ItemResult>> {
     let n = items.len();
-    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, i, &items[i]));
+    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, offset + i, &items[i]));
     let mut results = Vec::with_capacity(n);
     let mut errors: Vec<(usize, CErr)> = Vec::new();
     for (i, r) in slots.into_iter().enumerate() {

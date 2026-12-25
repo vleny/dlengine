@@ -67,6 +67,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
             unloaded: false,
             cleaned: false,
             waiters: Vec::new(),
+            batch_entries: Vec::new(),
         }),
         cv: Condvar::new(),
         in_flight: AtomicUsize::new(0),

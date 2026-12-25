@@ -124,6 +124,41 @@ impl ByteBudget {
             used = guard;
         }
     }
+
+    /// Reserve a variable amount of bytes, waiting while the budget is exhausted. `bytes` is
+    /// evaluated before every attempt and on every wakeup so the caller can shrink the request
+    /// (for example after dropping work that timed out) or fail with an error; `wait` returns how
+    /// long to wait before re-checking and fails when the caller must abort.
+    pub fn acquire_wait_shrink<B, F>(&'static self, mut bytes: B, mut wait: F) -> CResult<BudgetPermit>
+    where
+        B: FnMut() -> CResult<usize>,
+        F: FnMut() -> CResult<Duration>,
+    {
+        if self.max == 0 {
+            let _ = bytes()?;
+            return Ok(BudgetPermit { budget: self, bytes: 0 });
+        }
+        let mut used = lock(&self.used);
+        loop {
+            let n = bytes()?;
+            if n > self.max {
+                return Err(CErr::new(
+                    Code::EngineUnavailable,
+                    format!("memory request of {n} bytes exceeds the configured budget of {} bytes", self.max),
+                ));
+            }
+            if used.saturating_add(n) <= self.max {
+                *used += n;
+                return Ok(BudgetPermit { budget: self, bytes: n });
+            }
+            let dur = wait()?;
+            let (guard, _) = self
+                .cv
+                .wait_timeout(used, dur)
+                .unwrap_or_else(|p| p.into_inner());
+            used = guard;
+        }
+    }
 }
 
 /// Process-wide budget for concurrent inference input tensors (`VLENY_INFERENCE_BUDGET_BYTES`).
