@@ -272,7 +272,7 @@ fn environment() -> Result<Environment, String> {
 fn cpu_thread_count() -> usize {
     std::env::var("VLENY_CPU_THREADS")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|v| *v > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
 }
