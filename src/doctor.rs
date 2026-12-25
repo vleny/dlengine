@@ -133,6 +133,9 @@ fn check_env() -> Vec<Check> {
     if let Some(c) = check_positive_usize("VLENY_DECODE_BUDGET_BYTES", "536870912 (512 MiB)", true) {
         checks.push(c);
     }
+    if let Some(c) = check_positive_usize("VLENY_BATCH_MAX_ITEMS", "64", true) {
+        checks.push(c);
+    }
 
     if let Ok(raw) = std::env::var("VLENY_VRAM_BUDGET_FRACTION") {
         match raw.trim().parse::<f64>() {
