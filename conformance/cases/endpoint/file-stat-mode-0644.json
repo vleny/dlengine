@@ -1,6 +1,7 @@
 {
   "id": "file-stat-mode-0644",
   "category": "endpoint",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "validate_file_stat",

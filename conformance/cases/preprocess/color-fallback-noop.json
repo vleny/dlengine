@@ -1,7 +1,8 @@
 {
   "id": "color-fallback-noop",
   "category": "preprocess",
-  "spec_version": "1.0",
+  "spec_unit": "inference",
+  "spec_version": "1",
   "input": {
     "op": "color_fallback",
     "width": 1,

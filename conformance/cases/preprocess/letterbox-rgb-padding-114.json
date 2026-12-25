@@ -1,6 +1,7 @@
 {
   "id": "letterbox-rgb-padding-114",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "letterbox",

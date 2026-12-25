@@ -2,7 +2,7 @@
 
 use crate::decode::{self, Params as DecodeParams};
 use crate::imaging::{self, ImgFormat};
-use crate::manifest::ColorFormat;
+use crate::manifest::{validate_input_size, ColorFormat, InputSize, InputSpec};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::{ReadError, ShmRegistry};
@@ -37,10 +37,20 @@ pub struct PreparedRequest {
     pub model: Arc<ModelSlot>,
     pub params: DecodeParams,
     pub items: Vec<PreparedItem>,
+    pub input_size: InputSize,
+}
+
+/// Effective input size for a request: explicit `input_size` validated against the model
+/// declaration, or the model default size when unset.
+fn request_input_size(input: &InputSpec, req: &pb::InferRequest) -> CResult<InputSize> {
+    match &req.input_size {
+        Some(sz) => validate_input_size(input, sz.width, sz.height),
+        None => Ok(input.default_size()),
+    }
 }
 
 /// Validate request-level fields (after the registration snapshot has been bound) in the order
-/// required by §3.1: sha256 -> items count -> params -> request_id length.
+/// required by §3.1: sha256 -> items count -> params -> input_size -> request_id length.
 pub fn validate_bound_request(
     slot: &ModelSlot,
     req: &pb::InferRequest,
@@ -59,6 +69,7 @@ pub fn validate_bound_request(
         return Err(CErr::bad("items must contain 1..64 entries"));
     }
     let req_params = decode::validate_infer_params(slot.manifest.task, &req.params)?;
+    let _ = request_input_size(&slot.manifest.profile_data.input, req)?;
     if check_request_id_len && request_id.len() > MAX_REQUEST_ID_BYTES {
         return Err(CErr::bad_path("request_id", "request_id exceeds 256 bytes"));
     }
@@ -231,6 +242,7 @@ pub fn prepare_bound(
     same_machine: bool,
 ) -> CResult<(PreparedRequest, ShmLease)> {
     let target_color = slot.manifest.profile_data.input.color_format;
+    let input_size = request_input_size(&slot.manifest.profile_data.input, req)?;
 
     // Cheap structural pre-scan of encoded payloads. Pixel decoding happens in parallel
     // windows during the ordered validation pass below, so the first failing item index and
@@ -556,7 +568,7 @@ pub fn prepare_bound(
         }
     }
     Ok((
-        PreparedRequest { model: slot.clone(), params, items: out_items },
+        PreparedRequest { model: slot.clone(), params, items: out_items, input_size },
         lease,
     ))
 }

@@ -3,6 +3,7 @@
 use crate::err::{CErr, CResult};
 use crate::geom::{self, quad_iou_metrics, quad_metrics, LetterboxGeom, Quad, QuadMetrics};
 use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
+use crate::manifest::InputSize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -177,6 +178,7 @@ struct DecodeCtx<'a> {
     oh: f32,
     geom: LetterboxGeom,
     params: &'a Params,
+    input_size: InputSize,
 }
 
 fn decode_boxes(
@@ -263,6 +265,7 @@ fn output<'a, 'b>(outs: &'a RawOutputs<'b>, role: &str) -> CResult<&'a (Vec<usiz
         .ok_or_else(|| CErr::package("bindings", format!("required output role `{role}` missing from graph outputs")))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn decode(
     task: Task,
     pd: &ProfileData,
@@ -271,11 +274,12 @@ pub fn decode(
     batch_index: usize,
     orig_w: u32,
     orig_h: u32,
+    input_size: InputSize,
 ) -> CResult<ItemOutput> {
     let ow = orig_w as f32;
     let oh = orig_h as f32;
-    let geom = geom::letterbox_geom(orig_w, orig_h, pd.input.width, pd.input.height);
-    let ctx = DecodeCtx { pd, ow, oh, geom, params };
+    let geom = geom::letterbox_geom(orig_w, orig_h, input_size.width, input_size.height);
+    let ctx = DecodeCtx { pd, ow, oh, geom, params, input_size };
 
     match task {
         Task::Classification => decode_classification(&ctx, outs, batch_index),
@@ -603,8 +607,8 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let base = batch_index * c * a;
     let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
 
-    let canvas_w = ctx.pd.input.width as usize;
-    let canvas_h = ctx.pd.input.height as usize;
+    let canvas_w = ctx.input_size.width as usize;
+    let canvas_h = ctx.input_size.height as usize;
     let g = &ctx.geom;
     let ow = ctx.ow as usize;
     let oh = ctx.oh as usize;
@@ -783,7 +787,7 @@ mod tests {
 
     fn profile(task_labels: &[&str], kpts: &[&str]) -> ProfileData {
         ProfileData {
-            input: InputSpec { height: 64, width: 64, color_format: ColorFormat::Rgb },
+            input: InputSpec { height: 64, width: 64, color_format: ColorFormat::Rgb, dynamic: None },
             labels: task_labels.iter().map(|s| s.to_string()).collect(),
             keypoint_names: kpts.iter().map(|s| s.to_string()).collect(),
         }
@@ -803,23 +807,43 @@ mod tests {
     fn classification_excludes_non_finite_scores() {
         let pd = profile(&["a", "b"], &[]);
         let outs = outputs("scores", &[1, 2], vec![f32::INFINITY, 0.5]);
-        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64, pd.input.default_size()).unwrap();
         assert_eq!(r.scores.len(), 1);
         assert_eq!(r.scores[0].class_id, 1);
         assert_eq!(r.scores[0].score, 0.5);
         assert!(r.scores[0].score.is_finite());
 
         // threshold mode: +Inf is above any threshold but must still be rejected
-        let r = decode(Task::Classification, &pd, &params(Some(0.25)), &outs, 0, 64, 64).unwrap();
+        let r = decode(
+            Task::Classification,
+            &pd,
+            &params(Some(0.25)),
+            &outs,
+            0,
+            64,
+            64,
+            pd.input.default_size(),
+        )
+        .unwrap();
         assert_eq!(r.scores.len(), 1);
         assert_eq!(r.scores[0].class_id, 1);
         assert!(r.scores.iter().all(|s| s.score.is_finite()));
 
         // all non-finite -> empty result, no panic
         let outs = outputs("scores", &[1, 2], vec![f32::INFINITY, f32::NAN]);
-        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        let r = decode(Task::Classification, &pd, &params(None), &outs, 0, 64, 64, pd.input.default_size()).unwrap();
         assert!(r.scores.is_empty());
-        let r = decode(Task::Classification, &pd, &params(Some(0.25)), &outs, 0, 64, 64).unwrap();
+        let r = decode(
+            Task::Classification,
+            &pd,
+            &params(Some(0.25)),
+            &outs,
+            0,
+            64,
+            64,
+            pd.input.default_size(),
+        )
+        .unwrap();
         assert!(r.scores.is_empty());
     }
 
@@ -849,7 +873,7 @@ mod tests {
         data[base + 8] = 0.7;
 
         let outs = outputs("pose_detections", &[1, c, 1], data);
-        let r = decode(Task::Pose, &pd, &params(None), &outs, 0, 64, 64).unwrap();
+        let r = decode(Task::Pose, &pd, &params(None), &outs, 0, 64, 64, pd.input.default_size()).unwrap();
         assert_eq!(r.detections.len(), 1);
         let d = &r.detections[0];
         assert_eq!(d.keypoints.len(), nk);
@@ -890,7 +914,7 @@ mod tests {
         let nm = 32usize;
         let c = 4 + nc + nm;
         let at = |ch: usize, anchor: usize| dets[ch * n_anchors + anchor];
-        let ctx = DecodeCtx { pd, ow: ow as f32, oh: oh as f32, geom: g, params };
+        let ctx = DecodeCtx { pd, ow: ow as f32, oh: oh as f32, geom: g, params, input_size: pd.input.default_size() };
         let cands = decode_boxes(&ctx, dets, &[1, c, n_anchors], 0, nc, nm).unwrap();
         let keep = nms(&cands, params.iou_threshold as f32, params.max_det, params.agnostic_nms, false);
         let mut out = Vec::new();
@@ -997,7 +1021,7 @@ mod tests {
         wm: usize,
     ) -> (ProfileData, Vec<f32>, Vec<f32>) {
         let pd = ProfileData {
-            input: InputSpec { height: canvas.1, width: canvas.0, color_format: ColorFormat::Rgb },
+            input: InputSpec { height: canvas.1, width: canvas.0, color_format: ColorFormat::Rgb, dynamic: None },
             labels: labels.iter().map(|s| s.to_string()).collect(),
             keypoint_names: vec![],
         };
@@ -1043,7 +1067,17 @@ mod tests {
         outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
         outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
         for (ow, oh) in [(64usize, 64usize), (97, 53), (128, 72), (31, 17)] {
-            let r = decode(Task::Segmentation, &pd, &params, &outs, 0, ow as u32, oh as u32).unwrap();
+            let r = decode(
+                Task::Segmentation,
+                &pd,
+                &params,
+                &outs,
+                0,
+                ow as u32,
+                oh as u32,
+                pd.input.default_size(),
+            )
+            .unwrap();
             let expected = reference_mask_rle(
                 &RefCase { pd: &pd, params: &params, dets: &dets, protos: &protos, nc: 1, n_anchors: 4, hm, wm },
                 ow,
@@ -1076,7 +1110,7 @@ mod tests {
         let mut outs = RawOutputs::new();
         outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
         outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
-        let r = decode(Task::Segmentation, &pd, &params, &outs, 0, 40, 30).unwrap();
+        let r = decode(Task::Segmentation, &pd, &params, &outs, 0, 40, 30, pd.input.default_size()).unwrap();
         let expected = reference_mask_rle(
             &RefCase { pd: &pd, params: &params, dets: &dets, protos: &protos, nc: 1, n_anchors: 4, hm, wm },
             40,

@@ -1,6 +1,7 @@
 {
   "id": "polygon-too-few-vertices",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "polygon",

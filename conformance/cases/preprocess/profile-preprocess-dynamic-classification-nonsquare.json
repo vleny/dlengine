@@ -1,0 +1,50 @@
+{
+  "id": "profile-preprocess-dynamic-classification-nonsquare",
+  "category": "preprocess",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "op": "profile_preprocess",
+    "family": "yolov8",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 4,
+        "width": 4,
+        "color_format": "GRAY",
+        "dynamic": {
+          "min_height": 4,
+          "min_width": 4,
+          "max_height": 16,
+          "max_width": 16,
+          "multiple_of": 4
+        }
+      },
+      "labels": [
+        "a"
+      ]
+    },
+    "width": 4,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "00326496144678aa285a8cbe",
+    "input_size": {
+      "width": 8,
+      "height": 4
+    }
+  },
+  "expect": {
+    "result": {
+      "width": 8,
+      "height": 4,
+      "color_format": "GRAY",
+      "pixels_hex": "000d263f58718a960d1a334c657e97a31c29425b748da6b228354e678099b2be",
+      "orig_width": 4,
+      "orig_height": 3,
+      "content_width": 8,
+      "content_height": 4,
+      "left": 0,
+      "top": 0
+    }
+  }
+}

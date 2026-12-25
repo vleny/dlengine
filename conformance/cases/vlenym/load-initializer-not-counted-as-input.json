@@ -1,6 +1,7 @@
 {
   "id": "load-initializer-not-counted-as-input",
   "category": "vlenym",
+  "spec_unit": "model",
   "spec_version": "1.0",
   "input": {
     "op": "load_model",

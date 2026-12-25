@@ -1,0 +1,59 @@
+{
+  "id": "yolov11-classification-dynamic-input-size",
+  "category": "decode",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov11",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 224,
+        "width": 224,
+        "color_format": "RGB",
+        "dynamic": {
+          "min_height": 48,
+          "min_width": 64,
+          "max_height": 320,
+          "max_width": 320,
+          "multiple_of": 16
+        }
+      },
+      "labels": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    "width": 32,
+    "height": 24,
+    "input_size": {
+      "width": 64,
+      "height": 48
+    },
+    "outputs": {
+      "scores": {
+        "shape": [
+          1,
+          3
+        ],
+        "data": [
+          0.1,
+          0.7,
+          0.2
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "scores": [
+        {
+          "class_id": 1,
+          "label": "b",
+          "score": 0.7
+        }
+      ]
+    }
+  }
+}

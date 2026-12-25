@@ -966,7 +966,7 @@ pub(crate) fn placeholder_manifest(meta: &Value) -> Manifest {
         inputs: vec![],
         outputs: vec![],
         profile_data: crate::manifest::ProfileData {
-            input: crate::manifest::InputSpec { height: 32, width: 32, color_format: ColorFormat::Rgb },
+            input: crate::manifest::InputSpec { height: 32, width: 32, color_format: ColorFormat::Rgb, dynamic: None },
             labels: vec!["unknown".into()],
             keypoint_names: vec![],
         },

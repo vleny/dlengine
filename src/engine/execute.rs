@@ -2,7 +2,7 @@
 
 use crate::decode::{self, Params as DecodeParams, RawOutputs};
 use crate::geom;
-use crate::manifest::{ColorFormat, Task};
+use crate::manifest::{ColorFormat, InputSize, Task};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::ReadError;
@@ -89,8 +89,8 @@ pub(crate) fn run_inference(
     let manifest = &slot.manifest;
     let pd = &manifest.profile_data;
     let task = manifest.task;
-    let target_w = pd.input.width;
-    let target_h = pd.input.height;
+    let target_w = prepared.input_size.width;
+    let target_h = prepared.input_size.height;
     let dst_color = pd.input.color_format;
 
     let n_items = prepared.items.len();
@@ -135,7 +135,7 @@ pub(crate) fn run_inference(
             let mapped = map_outputs(slot, &outs)?;
             let t0 = Instant::now();
             let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                decode_items(slot, &prepared.params, &mapped, &prepared.items, workers)
+                decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
             })?;
             postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             Ok::<Vec<pb::ItemResult>, CErr>(decoded)
@@ -189,7 +189,15 @@ pub(crate) fn run_inference(
                 if pending.len() == workers {
                     let t0 = Instant::now();
                     stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                        decode_window_into(
+                            slot,
+                            &prepared.params,
+                            &prepared.items,
+                            prepared.input_size,
+                            &pending,
+                            workers,
+                            &mut results,
+                        )
                     })?;
                     postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     pending.clear();
@@ -198,7 +206,15 @@ pub(crate) fn run_inference(
             if !pending.is_empty() {
                 let t0 = Instant::now();
                 stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    decode_window_into(
+                        slot,
+                        &prepared.params,
+                        &prepared.items,
+                        prepared.input_size,
+                        &pending,
+                        workers,
+                        &mut results,
+                    )
                 })?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
@@ -261,7 +277,15 @@ pub(crate) fn run_inference(
                 if pending.len() == workers {
                     let t0 = Instant::now();
                     stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                        decode_window_into(
+                            slot,
+                            &prepared.params,
+                            &prepared.items,
+                            prepared.input_size,
+                            &pending,
+                            workers,
+                            &mut results,
+                        )
                     })?;
                     postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     pending.clear();
@@ -270,7 +294,15 @@ pub(crate) fn run_inference(
             if !pending.is_empty() {
                 let t0 = Instant::now();
                 stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    decode_window_into(
+                        slot,
+                        &prepared.params,
+                        &prepared.items,
+                        prepared.input_size,
+                        &pending,
+                        workers,
+                        &mut results,
+                    )
                 })?;
                 postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             }
@@ -420,6 +452,7 @@ pub(crate) fn decode_item(
     outs: &RawOutputs<'_>,
     batch_index: usize,
     item: &PreparedItem,
+    input_size: InputSize,
 ) -> CResult<pb::ItemResult> {
     let pd = &slot.manifest.profile_data;
     let out = decode::decode(
@@ -430,6 +463,7 @@ pub(crate) fn decode_item(
         batch_index,
         item.orig_w,
         item.orig_h,
+        input_size,
     )?;
     Ok(item_result_from(out))
 }
@@ -522,9 +556,10 @@ pub(crate) fn decode_items(
     params: &DecodeParams,
     outs: &RawOutputs<'_>,
     items: &[PreparedItem],
+    input_size: InputSize,
     workers: usize,
 ) -> CResult<Vec<pb::ItemResult>> {
-    decode_items_offset(slot, params, outs, items, 0, workers)
+    decode_items_offset(slot, params, outs, items, 0, input_size, workers)
 }
 
 /// Decode `items` from shared batch outputs starting at batch index `offset` (used by
@@ -535,10 +570,11 @@ pub(crate) fn decode_items_offset(
     outs: &RawOutputs<'_>,
     items: &[PreparedItem],
     offset: usize,
+    input_size: InputSize,
     workers: usize,
 ) -> CResult<Vec<pb::ItemResult>> {
     let n = items.len();
-    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, offset + i, &items[i]));
+    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, offset + i, &items[i], input_size));
     let mut results = Vec::with_capacity(n);
     let mut errors: Vec<(usize, CErr)> = Vec::new();
     for (i, r) in slots.into_iter().enumerate() {
@@ -561,13 +597,14 @@ pub(crate) fn decode_window_into(
     slot: &ModelSlot,
     params: &DecodeParams,
     items: &[PreparedItem],
+    input_size: InputSize,
     pending: &[(usize, RawSessionOutputs)],
     workers: usize,
     out: &mut Vec<pb::ItemResult>,
 ) -> CResult<()> {
     let slots = parallel_map_slots(pending.len(), workers, |k| {
         let (i, outs) = &pending[k];
-        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i]))
+        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i], input_size))
     });
     let mut results = Vec::with_capacity(pending.len());
     let mut errors: Vec<(usize, CErr)> = Vec::new();
@@ -653,6 +690,7 @@ pub struct SnapshotItem {
 
 pub struct PayloadSnapshot {
     pub items: Vec<SnapshotItem>,
+    pub input_size: Option<pb::ImageSize>,
 }
 
 impl PayloadSnapshot {
@@ -678,6 +716,7 @@ impl PayloadSnapshot {
 /// read. Validation errors belonging to individual items are kept per item and reported later
 /// as terminal results.
 pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
+    let input_size = req.input_size;
     let mut items: Vec<SnapshotItem> = Vec::with_capacity(req.items.len());
     let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
@@ -870,7 +909,7 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machi
             items[idx].storage = SnapshotStorage::Reject(e);
         }
     }
-    PayloadSnapshot { items }
+    PayloadSnapshot { items, input_size }
 }
 
 /// Convert a snapshot to an InferRequest; rejected items become empty items whose error is
@@ -883,6 +922,7 @@ pub fn snapshot_to_request(
     snap: PayloadSnapshot,
 ) -> (pb::InferRequest, BTreeMap<usize, CErr>) {
     let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
+    let input_size = snap.input_size;
     let items = snap
         .items
         .into_iter()
@@ -911,6 +951,7 @@ pub fn snapshot_to_request(
             request_id,
             params,
             items,
+            input_size,
         },
         rejections,
     )

@@ -505,17 +505,17 @@ impl Engine {
         max_items: usize,
     ) -> BatchPlan {
         let now = Instant::now();
-        let pd = &slot.manifest.profile_data;
-        let per_item_elems = 3usize
-            .checked_mul(pd.input.height as usize)
-            .and_then(|v| v.checked_mul(pd.input.width as usize));
-        let per_bytes = per_item_elems.and_then(|p| p.checked_mul(4));
 
         let mut inner = lock(&slot.inner);
         inner.waiters.retain(|w| w.seq != leader.waiter.seq);
         inner.batch_entries.retain(|e| e.waiter.seq != leader.waiter.seq);
 
         let leader_request = lock(&leader.state).request.take();
+        let leader_size = leader_request.as_ref().map(|r| r.input_size);
+        let per_item_elems = leader_size.and_then(|sz| {
+            3usize.checked_mul(sz.height as usize).and_then(|v| v.checked_mul(sz.width as usize))
+        });
+        let per_bytes = per_item_elems.and_then(|p| p.checked_mul(4));
         let mut members: Vec<BatchMember> = Vec::new();
 
         if let Err(e) = check_wait_abort(self, leader.cancel.as_ref(), leader.waiter.deadline) {
@@ -587,6 +587,12 @@ impl Engine {
                     remove_seqs.push(w.seq);
                     continue;
                 };
+                if Some(req.input_size) != leader_size {
+                    // Different effective input sizes cannot share one batched run: leave this
+                    // waiter queued for a later leader with a matching size.
+                    lock(&entry.state).request = Some(req);
+                    continue;
+                }
                 let n = req.items.len();
                 let next_items = total_items.saturating_add(n);
                 let next_bytes = total_bytes.saturating_add((n as u64).saturating_mul(per as u64));
@@ -634,10 +640,14 @@ impl Engine {
         guard: &ReplicaGuard,
         mut delivery: BatchDelivery,
     ) -> CResult<pb::InferResult> {
-        let pd = &slot.manifest.profile_data;
+        let batch_size = delivery
+            .members
+            .first()
+            .map(|m| m.request.input_size)
+            .unwrap_or_else(|| slot.manifest.profile_data.input.default_size());
         let per = 3usize
-            .checked_mul(pd.input.height as usize)
-            .and_then(|v| v.checked_mul(pd.input.width as usize))
+            .checked_mul(batch_size.height as usize)
+            .and_then(|v| v.checked_mul(batch_size.width as usize))
             .unwrap_or(0);
         if per == 0 {
             let e = CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
@@ -746,8 +756,13 @@ impl Engine {
         let manifest = &slot.manifest;
         let pd = &manifest.profile_data;
         let task = manifest.task;
-        let target_w = pd.input.width;
-        let target_h = pd.input.height;
+        let batch_size = delivery
+            .members
+            .first()
+            .map(|m| m.request.input_size)
+            .unwrap_or_else(|| pd.input.default_size());
+        let target_w = batch_size.width;
+        let target_h = batch_size.height;
         let dst_color = pd.input.color_format;
 
         // Active members own compact slices of the merged tensor (delivered members were
@@ -867,6 +882,7 @@ impl Engine {
                         &mapped,
                         &m.request.items,
                         off,
+                        batch_size,
                         preprocess_workers(n),
                     )
                 })

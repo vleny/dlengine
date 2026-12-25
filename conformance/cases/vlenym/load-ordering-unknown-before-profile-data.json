@@ -1,6 +1,7 @@
 {
   "id": "load-ordering-unknown-before-profile-data",
   "category": "vlenym",
+  "spec_unit": "model",
   "spec_version": "1.0",
   "input": {
     "op": "load_model",

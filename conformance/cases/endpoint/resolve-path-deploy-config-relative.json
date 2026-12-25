@@ -1,6 +1,7 @@
 {
   "id": "resolve-path-deploy-config-relative",
   "category": "endpoint",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "resolve_path",

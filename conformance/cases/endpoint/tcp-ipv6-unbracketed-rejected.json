@@ -1,6 +1,7 @@
 {
   "id": "tcp-ipv6-unbracketed-rejected",
   "category": "endpoint",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "validate_descriptor",

@@ -1,6 +1,7 @@
 {
   "id": "resize-opencv-2x2-to-4x4",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "resize_opencv",

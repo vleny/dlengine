@@ -1,0 +1,35 @@
+{
+  "id": "profile-preprocess-static-input-size-mismatch",
+  "category": "preprocess",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "op": "profile_preprocess",
+    "family": "yolov8",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 2,
+        "width": 2,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a"
+      ]
+    },
+    "width": 2,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "000102030405",
+    "input_size": {
+      "width": 3,
+      "height": 2
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "input_size.width"
+    }
+  }
+}

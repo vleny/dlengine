@@ -1,0 +1,50 @@
+{
+  "id": "decode-static-input-size-non-default",
+  "category": "decode",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 640,
+    "height": 480,
+    "input_size": {
+      "width": 640,
+      "height": 480
+    },
+    "outputs": {
+      "detections": {
+        "shape": [
+          1,
+          6,
+          1
+        ],
+        "data": [
+          0,
+          0,
+          1,
+          1,
+          0.9,
+          0.1
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "input_size.height"
+    }
+  }
+}

@@ -95,11 +95,33 @@ pub struct Binding {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicInput {
+    pub min_width: u32,
+    pub max_width: u32,
+    pub min_height: u32,
+    pub max_height: u32,
+    pub multiple_of: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputSize {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct InputSpec {
     pub height: u32,
     pub width: u32,
     pub color_format: ColorFormat,
+    pub dynamic: Option<DynamicInput>,
+}
+
+impl InputSpec {
+    pub fn default_size(&self) -> InputSize {
+        InputSize { width: self.width, height: self.height }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -585,26 +607,54 @@ pub fn check_param_json(d: &ParamDecl, v: &Value) -> Result<ParamValue, String> 
     }
 }
 
+fn positive_u32(v: &Value) -> Option<u32> {
+    if !json_is_integer(v) {
+        return None;
+    }
+    if let Some(n) = v.as_u64() {
+        if n == 0 {
+            return None;
+        }
+        return u32::try_from(n).ok();
+    }
+    if let Some(n) = v.as_i64() {
+        if n <= 0 {
+            return None;
+        }
+        return u32::try_from(n).ok();
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f > 0.0 && f.fract() == 0.0 && f <= u32::MAX as f64 {
+        return Some(f as u32);
+    }
+    None
+}
+
 fn check_input(obj: &Map<String, Value>, task: Task) -> CResult<InputSpec> {
-    if let Some(Value::Object(iobj)) = obj.get("input") {
-        unknown_fields(iobj, &["height", "width", "color_format"], false, "profile_data.input")?;
+    if let Some(value) = obj.get("input") {
+        let iobj = value
+            .as_object()
+            .ok_or_else(|| CErr::package("profile_data.input", "profile_data.input must be an object"))?;
+        unknown_fields(iobj, &["height", "width", "color_format", "dynamic"], false, "profile_data.input")?;
         let get_dim = |k: &str| -> CResult<u32> {
             let p = format!("profile_data.input.{k}");
             let v = iobj.get(k).ok_or_else(|| CErr::package(&p, format!("missing `{k}`")))?;
-            let n = v
-                .as_i64()
-                .filter(|_| json_is_integer(v))
-                .ok_or_else(|| CErr::package(&p, format!("`{k}` must be a positive integer")))?;
-            if n <= 0 || n > 65536 {
+            let n = positive_u32(v).ok_or_else(|| CErr::package(&p, format!("`{k}` must be a positive integer")))?;
+            if n > 65536 {
                 return Err(CErr::package(&p, format!("`{k}` must be in 1..65536")));
             }
-            if task != Task::Classification && n % 32 != 0 {
-                return Err(CErr::package(&p, format!("`{k}` must be a multiple of 32")));
-            }
-            Ok(n as u32)
+            Ok(n)
         };
-        let height = get_dim("height")?;
         let width = get_dim("width")?;
+        let height = get_dim("height")?;
+        if task != Task::Classification {
+            if width % 32 != 0 {
+                return Err(CErr::package("profile_data.input.width", "`width` must be a multiple of 32"));
+            }
+            if height % 32 != 0 {
+                return Err(CErr::package("profile_data.input.height", "`height` must be a multiple of 32"));
+            }
+        }
         let cf = match iobj.get("color_format") {
             Some(Value::String(s)) if s == "RGB" => ColorFormat::Rgb,
             Some(Value::String(s)) if s == "BGR" => ColorFormat::Bgr,
@@ -615,10 +665,115 @@ fn check_input(obj: &Map<String, Value>, task: Task) -> CResult<InputSpec> {
                 ))
             }
         };
-        Ok(InputSpec { height, width, color_format: cf })
+        let dynamic = match iobj.get("dynamic") {
+            None => None,
+            Some(dv) => {
+                let dobj = dv
+                    .as_object()
+                    .ok_or_else(|| CErr::package("profile_data.input.dynamic", "`dynamic` must be an object"))?;
+                unknown_fields(
+                    dobj,
+                    &["min_width", "max_width", "min_height", "max_height", "multiple_of"],
+                    false,
+                    "profile_data.input.dynamic",
+                )?;
+                let get_dyn = |k: &str| -> CResult<u32> {
+                    let p = format!("profile_data.input.dynamic.{k}");
+                    let v = dobj.get(k).ok_or_else(|| CErr::package(&p, format!("missing `{k}`")))?;
+                    positive_u32(v)
+                        .ok_or_else(|| CErr::package(&p, format!("`{k}` must be a positive integer")))
+                };
+                let min_width = get_dyn("min_width")?;
+                let max_width = get_dyn("max_width")?;
+                let min_height = get_dyn("min_height")?;
+                let max_height = get_dyn("max_height")?;
+                let multiple_of = get_dyn("multiple_of")?;
+                if task != Task::Classification && multiple_of % 32 != 0 {
+                    return Err(CErr::package(
+                        "profile_data.input.dynamic.multiple_of",
+                        "`multiple_of` must be a multiple of 32",
+                    ));
+                }
+                if min_width > max_width {
+                    return Err(CErr::package(
+                        "profile_data.input.dynamic.min_width",
+                        "`min_width` must not exceed `max_width`",
+                    ));
+                }
+                if min_height > max_height {
+                    return Err(CErr::package(
+                        "profile_data.input.dynamic.min_height",
+                        "`min_height` must not exceed `max_height`",
+                    ));
+                }
+                if width < min_width || width > max_width {
+                    return Err(CErr::package(
+                        "profile_data.input.width",
+                        "default `width` is outside the dynamic range",
+                    ));
+                }
+                if height < min_height || height > max_height {
+                    return Err(CErr::package(
+                        "profile_data.input.height",
+                        "default `height` is outside the dynamic range",
+                    ));
+                }
+                if width % multiple_of != 0 {
+                    return Err(CErr::package(
+                        "profile_data.input.width",
+                        "default `width` must be a multiple of `multiple_of`",
+                    ));
+                }
+                if height % multiple_of != 0 {
+                    return Err(CErr::package(
+                        "profile_data.input.height",
+                        "default `height` must be a multiple of `multiple_of`",
+                    ));
+                }
+                Some(DynamicInput { min_width, max_width, min_height, max_height, multiple_of })
+            }
+        };
+        Ok(InputSpec { height, width, color_format: cf, dynamic })
     } else {
         Err(CErr::package("profile_data.input", "profile_data.input must be an object"))
     }
+}
+
+/// Validate a request-level `input_size` against a model input declaration (§3.1): pairing first,
+/// then the static default equality or the dynamic range/alignment constraints, width axis before
+/// height. Returns the effective size.
+pub fn validate_input_size(input: &InputSpec, width: u32, height: u32) -> CResult<InputSize> {
+    if width == 0 {
+        return Err(CErr::bad_path("input_size.width", "input_size.width must be positive"));
+    }
+    if height == 0 {
+        return Err(CErr::bad_path("input_size.height", "input_size.height must be positive"));
+    }
+    match input.dynamic {
+        None => {
+            if width != input.width {
+                return Err(CErr::bad_path(
+                    "input_size.width",
+                    "input_size.width must equal the model default width for a static model",
+                ));
+            }
+            if height != input.height {
+                return Err(CErr::bad_path(
+                    "input_size.height",
+                    "input_size.height must equal the model default height for a static model",
+                ));
+            }
+        }
+        Some(d) => {
+            if width < d.min_width || width > d.max_width || !width.is_multiple_of(d.multiple_of) {
+                return Err(CErr::bad_path("input_size.width", "input_size.width is outside the dynamic range"));
+            }
+            if height < d.min_height || height > d.max_height || !height.is_multiple_of(d.multiple_of) {
+                return Err(CErr::bad_path("input_size.height", "input_size.height is outside the dynamic range"));
+            }
+        }
+    }
+    Ok(InputSize { width, height })
 }
 
 fn check_string_list(obj: &Map<String, Value>, key: &str, required: bool) -> CResult<Vec<String>> {

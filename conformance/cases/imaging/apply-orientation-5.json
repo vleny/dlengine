@@ -1,6 +1,7 @@
 {
   "id": "apply-orientation-5",
   "category": "imaging",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "apply_orientation",

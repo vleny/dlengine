@@ -1,6 +1,7 @@
 {
   "id": "resize-center-crop-4x4-to-2x2",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "resize_center_crop",

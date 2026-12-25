@@ -30,7 +30,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         inputs: vec![],
         outputs: vec![],
         profile_data: ProfileData {
-            input: InputSpec { height: 64, width: 64, color_format: target },
+            input: InputSpec { height: 64, width: 64, color_format: target, dynamic: None },
             labels: vec![],
             keypoint_names: vec![],
         },
@@ -82,6 +82,7 @@ fn items_payloads(items: Vec<pb::InferItem>) -> pb::InferRequest {
         request_id: Some("r".to_string()),
         params: vec![],
         items,
+        input_size: None,
     }
 }
 

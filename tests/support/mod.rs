@@ -559,6 +559,7 @@ pub fn infer_request(model_id: &str, request_id: Option<&str>, items: Vec<pb::In
         request_id: request_id.map(|s| s.to_string()),
         params: Vec::new(),
         items,
+        input_size: None,
     }
 }
 
