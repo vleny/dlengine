@@ -430,16 +430,16 @@ impl ResidencyPolicy {
     pub fn from_env() -> Self {
         let max_resident_models = std::env::var("VLENY_MAX_RESIDENT_MODELS")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(0);
         let max_replicas = std::env::var("VLENY_MODEL_REPLICAS")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(2);
         let vram_budget_fraction = std::env::var("VLENY_VRAM_BUDGET_FRACTION")
             .ok()
-            .and_then(|v| v.parse::<f64>().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
             .unwrap_or(0.85);
         let replica_idle_ttl = parse_replica_idle_ttl(std::env::var("VLENY_REPLICA_IDLE_TTL_MS").ok().as_deref());

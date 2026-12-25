@@ -76,7 +76,7 @@ fn non_empty_env(name: &str) -> Option<String> {
 fn check_positive_usize(var: &str, default: &str, allow_zero: bool) -> Option<Check> {
     let raw = std::env::var(var).ok()?;
     let name = Box::leak(format!("env.{var}").into_boxed_str());
-    match raw.parse::<usize>() {
+    match raw.trim().parse::<usize>() {
         Ok(v) if v > 0 || allow_zero => Some(Check::ok(name, format!("{v}"))),
         Ok(v) => Some(Check::fail(
             name,
@@ -118,6 +118,9 @@ fn check_env() -> Vec<Check> {
     if let Some(c) = check_positive_usize("VLENY_CPU_THREADS", "CPU core count", false) {
         checks.push(c);
     }
+    if let Some(c) = check_positive_usize("VLENY_PREPROCESS_THREADS", "min(CPU core count, 4)", false) {
+        checks.push(c);
+    }
     if let Some(c) = check_positive_usize("VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS", "30000", true) {
         checks.push(c);
     }
@@ -132,7 +135,7 @@ fn check_env() -> Vec<Check> {
     }
 
     if let Ok(raw) = std::env::var("VLENY_VRAM_BUDGET_FRACTION") {
-        match raw.parse::<f64>() {
+        match raw.trim().parse::<f64>() {
             Ok(v) if v.is_finite() && v > 0.0 && v <= 1.0 => {
                 checks.push(Check::ok("env.VLENY_VRAM_BUDGET_FRACTION", format!("{v}")));
             }
