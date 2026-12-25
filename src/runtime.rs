@@ -411,9 +411,10 @@ pub struct CudaDeviceInfo {
 #[cfg(windows)]
 mod cuda_driver {
     use super::CudaDeviceInfo;
+    use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -446,6 +447,13 @@ mod cuda_driver {
     }
 
     static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
+
+    /// A retained primary-context handle kept for the process lifetime.
+    // SAFETY: the handle is only passed by value to `cuCtxSetCurrent`; it is never dereferenced
+    // or freed from Rust, and the driver reference keeps it valid after `cuDevicePrimaryCtxRetain`.
+    struct PrimaryCtx(*mut c_void);
+    unsafe impl Send for PrimaryCtx {}
+    unsafe impl Sync for PrimaryCtx {}
 
     // SAFETY: `T` is always one of the CUDA driver function pointer types above; the symbol is
     // resolved from the loaded NVIDIA driver library.
@@ -636,28 +644,51 @@ mod cuda_driver {
     /// Make the device's primary context current on the calling thread. Sessions for several
     /// GPUs may be run from the same blocking thread; ONNX Runtime's CUDA EP caches per-thread
     /// state and expects the thread's current device to match the session's device.
-    pub fn set_current_device(ordinal: usize) -> bool {
-        let Some(driver) = driver() else { return false };
+    ///
+    /// On success returns `Ok(())`; on failure returns the CUDA driver error code that failed
+    /// (or `-1` when the driver or a required symbol is unavailable), so the caller can log it.
+    pub fn try_set_current_device(ordinal: usize) -> Result<(), i32> {
+        let Some(driver) = driver() else { return Err(-1) };
         let (Some(retain), Some(set_current)) = (driver.cu_primary_ctx_retain, driver.cu_ctx_set_current) else {
-            return false;
+            return Err(-1);
         };
         if ordinal > i32::MAX as usize {
-            return false;
+            return Err(-1);
         }
         // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
         unsafe {
             let mut dev: i32 = 0;
-            if (driver.cu_device_get)(&mut dev, ordinal as i32) != 0 {
-                return false;
+            let status = (driver.cu_device_get)(&mut dev, ordinal as i32);
+            if status != 0 {
+                return Err(status);
             }
             // Retain the primary context once per device for the process lifetime; releasing it
-            // would reset a context shared with ONNX Runtime.
-            let mut ctx: *mut c_void = std::ptr::null_mut();
-            if retain(&mut ctx, dev) != 0 || ctx.is_null() {
-                return false;
+            // would reset a context shared with ONNX Runtime. Later calls only set it current.
+            static PRIMARY_CONTEXTS: OnceLock<Mutex<HashMap<usize, PrimaryCtx>>> = OnceLock::new();
+            let contexts = PRIMARY_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = contexts.lock().map_err(|_| -1)?;
+            let ctx = match guard.get(&ordinal) {
+                Some(&PrimaryCtx(ctx)) => ctx,
+                None => {
+                    let mut ctx: *mut c_void = std::ptr::null_mut();
+                    let status = retain(&mut ctx, dev);
+                    if status != 0 || ctx.is_null() {
+                        return Err(if status != 0 { status } else { -1 });
+                    }
+                    guard.insert(ordinal, PrimaryCtx(ctx));
+                    ctx
+                }
+            };
+            let status = set_current(ctx);
+            if status != 0 {
+                return Err(status);
             }
-            set_current(ctx) == 0
+            Ok(())
         }
+    }
+
+    pub fn set_current_device(ordinal: usize) -> bool {
+        try_set_current_device(ordinal).is_ok()
     }
 }
 
@@ -709,6 +740,23 @@ pub fn set_current_cuda_device(ordinal: usize) -> bool {
     {
         let _ = ordinal;
         false
+    }
+}
+
+/// Set the calling thread's current CUDA device, logging a `dlengine:` diagnostic on failure.
+pub fn try_set_current_cuda_device(ordinal: usize) {
+    #[cfg(windows)]
+    {
+        if let Err(code) = cuda_driver::try_set_current_device(ordinal) {
+            eprintln!(
+                "dlengine: failed to set current CUDA device {ordinal} (driver error {code}); \
+                 continuing with the current context"
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ordinal;
     }
 }
 
@@ -835,7 +883,7 @@ impl Backend {
     /// `(name, value)` in graph output order, without copying tensor data.
     pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<RawOutputs> {
         if let Some(ordinal) = self.device.ordinal {
-            set_current_cuda_device(ordinal);
+            try_set_current_cuda_device(ordinal);
         }
         let shape_i64: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let tensor = TensorRef::from_array_view((shape_i64, input))
