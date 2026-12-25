@@ -127,6 +127,11 @@ fn oom() -> CErr {
     CErr::new(crate::err::Code::EngineUnavailable, "out of memory decoding model output")
 }
 
+/// Element count implied by a tensor shape, or `None` when the product overflows `usize`.
+fn shape_len(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+}
+
 /// Greedy NMS over candidates sorted in final priority order (score desc, anchor asc).
 #[cfg(test)]
 fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> Vec<usize> {
@@ -194,6 +199,9 @@ fn decode_boxes(
     let a = shape[2];
     if batch_index >= n {
         return Err(CErr::bad("batch_index out of range"));
+    }
+    if shape_len(shape) != Some(out.len()) {
+        return Err(CErr::package("outputs", "detections output data length mismatch"));
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
@@ -291,6 +299,9 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
     if batch_index >= n {
         return Err(CErr::bad("batch_index out of range"));
     }
+    if shape_len(shape) != Some(data.len()) {
+        return Err(CErr::package("outputs", "scores output data length mismatch"));
+    }
     let row = &data[batch_index * nc..(batch_index + 1) * nc];
     let label = |i: usize| ctx.pd.labels.get(i).cloned().unwrap_or_default();
     let mut scores: Vec<ClassScore> = Vec::new();
@@ -363,6 +374,9 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
     let a = shape[2];
     if batch_index >= n {
         return Err(CErr::bad("batch_index out of range"));
+    }
+    if shape_len(shape) != Some(data.len()) {
+        return Err(CErr::package("outputs", "obb detections output data length mismatch"));
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
@@ -511,6 +525,9 @@ impl BilinearTable {
     /// `crop = (left, top, cw, ch)` region of the source resampled into `dw x dh`.
     fn new(sw: usize, sh: usize, dw: usize, dh: usize, crop: Option<(usize, usize, usize, usize)>) -> CResult<Self> {
         let (left, top, cw, ch) = crop.unwrap_or((0, 0, sw, sh));
+        if dw == 0 || dh == 0 || cw == 0 || ch == 0 {
+            return Err(CErr::package("outputs", "invalid spatial dimensions for mask resampling"));
+        }
         let mut xs = crate::alloc::with_capacity(dw).map_err(|_| oom())?;
         for i in 0..dw {
             let u = ((i as f64 + 0.5) * cw as f64 / dw as f64 - 0.5)
@@ -564,6 +581,12 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let n = pshape[0];
     if batch_index >= n {
         return Err(CErr::bad("batch_index out of range"));
+    }
+    if hm == 0 || wm == 0 {
+        return Err(CErr::package("outputs", "prototypes output spatial dimensions must be positive"));
+    }
+    if shape_len(pshape) != Some(pdata.len()) {
+        return Err(CErr::package("outputs", "prototypes output data length mismatch"));
     }
     let proto_base = batch_index * nm * hm * wm;
     let proto = &pdata[proto_base..proto_base + nm * hm * wm];
