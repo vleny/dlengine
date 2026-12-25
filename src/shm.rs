@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 #[cfg(windows)]
 mod imp {
+    use super::ReadError;
 
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{
@@ -111,19 +112,25 @@ mod imp {
 
     impl MappedPool {
         pub fn read_into(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
-            if start.checked_add(len)? > self.len {
-                return None;
+            self.read_into_detailed(start, len, out).ok()
+        }
+
+        pub fn read_into_detailed(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Result<(), ReadError> {
+            let end = start.checked_add(len).ok_or(ReadError::OutOfRange)?;
+            if end > self.len {
+                return Err(ReadError::OutOfRange);
             }
             out.clear();
-            out.try_reserve_exact(len).ok()?;
+            out.try_reserve_exact(len).map_err(|_| ReadError::OutOfMemory)?;
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(self.base.add(start), len) });
-            Some(())
+            Ok(())
         }
     }
 }
 
 #[cfg(unix)]
 mod imp {
+    use super::ReadError;
     use std::ffi::CString;
 
     pub struct MappedPool {
@@ -171,12 +178,16 @@ mod imp {
         /// Read a slot via `pread` so a truncated/removed shm object returns an error instead
         /// of raising SIGBUS from a stale mapping.
         pub fn read_into(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Option<()> {
-            let end = start.checked_add(len)?;
+            self.read_into_detailed(start, len, out).ok()
+        }
+
+        pub fn read_into_detailed(&self, start: usize, len: usize, out: &mut Vec<u8>) -> Result<(), ReadError> {
+            let end = start.checked_add(len).ok_or(ReadError::OutOfRange)?;
             if end > self.len {
-                return None;
+                return Err(ReadError::OutOfRange);
             }
             out.clear();
-            out.try_reserve_exact(len).ok()?;
+            out.try_reserve_exact(len).map_err(|_| ReadError::OutOfMemory)?;
             out.resize(len, 0);
             let mut done = 0usize;
             while done < len {
@@ -193,17 +204,26 @@ mod imp {
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
-                    return None;
+                    return Err(ReadError::Io);
                 }
                 if n == 0 {
                     // Object shrank below the registered size.
-                    return None;
+                    return Err(ReadError::OutOfRange);
                 }
                 done += n as usize;
             }
-            Some(())
+            Ok(())
         }
     }
+}
+
+/// Why a mapped-pool slot read failed: out-of-range/IO failures are caller input errors,
+/// while an allocation failure is a transient engine resource shortage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    OutOfRange,
+    Io,
+    OutOfMemory,
 }
 
 pub use imp::MappedPool;
