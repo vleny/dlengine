@@ -2,7 +2,6 @@ use crate::err::{CErr, Code, CResult};
 use crate::manifest::{Manifest, Shell};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Seek};
 use zip::CompressionMethod;
 
@@ -14,8 +13,17 @@ pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_EXTRA_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 pub struct Container<R: Read + Seek = Cursor<Vec<u8>>> {
-    pub entries: BTreeMap<String, EntryMeta>,
+    /// Entries sorted by name; built with fallible allocations only.
+    pub entries: Vec<(String, EntryMeta)>,
     archive: zip::ZipArchive<R>,
+}
+
+fn lookup_entry<'a>(entries: &'a [(String, EntryMeta)], name: &str) -> Option<&'a EntryMeta> {
+    entries.binary_search_by(|(k, _)| k.as_str().cmp(name)).ok().map(|i| &entries[i].1)
+}
+
+fn entry_list_oom() -> CErr {
+    CErr::new(Code::EngineUnavailable, "out of memory reading package entries")
 }
 
 pub struct EntryMeta {
@@ -75,37 +83,33 @@ fn read_entry_list<R: Read + Seek>(
         return Err(CErr::package("package", "archive contains duplicate entry names"));
     }
     let n = archive.len();
-    let mut entries: Vec<RawEntry> = Vec::with_capacity(n);
-    let mut seen_raw: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut entries: Vec<RawEntry> =
+        crate::alloc::with_capacity(n).map_err(|_| entry_list_oom())?;
+    // `has_duplicate_names` above rejects duplicate raw entry names; UTF-8 decoding is
+    // injective, so decoded names cannot collide either.
     for idx in 0..n {
         let e = archive
             .by_index_data(idx)
             .map_err(|e| CErr::package("package", format!("cannot read ZIP entry: {e}")))?;
-        let raw = e.name_raw().to_vec();
-        if !seen_raw.insert(raw.clone()) {
-            return Err(CErr::package("package", "archive contains duplicate entry names"));
-        }
-        let name = std::str::from_utf8(&raw)
-            .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?
-            .to_string();
+        let name = std::str::from_utf8(e.name_raw())
+            .map_err(|_| CErr::package("package", "entry name is not valid UTF-8"))?;
         let is_dir = e.is_dir();
-        if !valid_zip_entry_name(&name, is_dir) {
+        if !valid_zip_entry_name(name, is_dir) {
             return Err(CErr::package("package", format!("invalid entry name `{name}`")));
         }
         if is_dir {
             // Directory entries are ignored (do not count as files).
             continue;
         }
-        if !top_level_allowed(&name) {
+        if !top_level_allowed(name) {
             return Err(CErr::package("package", format!("undefined top-level entry `{name}`")));
         }
-        if !seen_names.insert(name.clone()) {
-            return Err(CErr::package("package", "archive contains duplicate entry names"));
-        }
+        let mut name_copy = String::new();
+        name_copy.try_reserve_exact(name.len()).map_err(|_| entry_list_oom())?;
+        name_copy.push_str(name);
         entries.push(RawEntry {
             idx,
-            name,
+            name: name_copy,
             method: e.compression(),
             encrypted: e.encrypted(),
             is_symlink: e.is_symlink(),
@@ -155,7 +159,8 @@ impl<R: Read + Seek> Container<R> {
     /// methods, encryption, symlink, declared sizes, `model.onnx` must be ZSTD).
     fn open_archive(archive: zip::ZipArchive<R>) -> CResult<Self> {
         let (archive, raw_entries) = read_entry_list(archive)?;
-        let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
+        let mut entries: Vec<(String, EntryMeta)> =
+            crate::alloc::with_capacity(raw_entries.len()).map_err(|_| entry_list_oom())?;
         for r in raw_entries {
             if r.is_symlink {
                 return Err(CErr::package("package", format!("entry `{}` is a symbolic link", r.name)));
@@ -170,7 +175,7 @@ impl<R: Read + Seek> Container<R> {
                 ));
             };
             check_declared_size(&r.name, r.size)?;
-            entries.insert(
+            entries.push((
                 r.name,
                 EntryMeta {
                     index: r.idx,
@@ -179,9 +184,10 @@ impl<R: Read + Seek> Container<R> {
                     is_symlink: r.is_symlink,
                     is_dir: false,
                 },
-            );
+            ));
         }
-        if entries["model.onnx"].method != 93 {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if lookup_entry(&entries, "model.onnx").is_none_or(|m| m.method != 93) {
             return Err(CErr::package("package", "`model.onnx` must use ZSTD compression"));
         }
         Ok(Self { entries, archive })
@@ -193,9 +199,10 @@ impl<R: Read + Seek> Container<R> {
     /// checked by `inspect_package`.
     fn open_inspect_archive(archive: zip::ZipArchive<R>) -> CResult<Self> {
         let (archive, raw_entries) = read_entry_list(archive)?;
-        let mut entries: BTreeMap<String, EntryMeta> = BTreeMap::new();
+        let mut entries: Vec<(String, EntryMeta)> =
+            crate::alloc::with_capacity(raw_entries.len()).map_err(|_| entry_list_oom())?;
         for r in raw_entries {
-            entries.insert(
+            entries.push((
                 r.name,
                 EntryMeta {
                     index: r.idx,
@@ -204,8 +211,9 @@ impl<R: Read + Seek> Container<R> {
                     is_symlink: r.is_symlink,
                     is_dir: false,
                 },
-            );
+            ));
         }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(Self { entries, archive })
     }
 }
@@ -219,7 +227,7 @@ impl<R: Read + Seek> Container<R> {
         name: &str,
         max: Option<u64>,
     ) -> Result<Vec<u8>, zip::result::ZipError> {
-        let idx = match self.entries.get(name) {
+        let idx = match lookup_entry(&self.entries, name) {
             Some(m) => m.index,
             None => return Err(zip::result::ZipError::FileNotFound),
         };
