@@ -329,8 +329,9 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
                 return;
             }
             let engine = reclaimer_engine.clone();
+            let work = engine.begin_work();
             let _ = tokio::task::spawn_blocking(move || {
-                let _work = engine.begin_work();
+                let _work = work;
                 engine.reclaim_all_idle_replicas();
             })
             .await;

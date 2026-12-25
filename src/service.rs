@@ -1,4 +1,4 @@
-use crate::engine::{self, CancelToken, Engine, ModelBinding, SlotLease};
+use crate::engine::{self, CancelToken, Engine, ModelBinding, SlotLease, WorkGuard};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::proto::dl::engine::v1::inference_service_server::{InferenceService, InferenceServiceServer};
@@ -193,6 +193,7 @@ struct DoneFrame {
     _lease: Option<SlotLease>,
     _stream_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _work: Option<WorkGuard>,
 }
 
 fn request_response(rid: &str, res: CResult<(pb::InferResult, engine::ShmLease)>) -> pb::InferResponse {
@@ -669,6 +670,7 @@ impl InferenceService for DlService {
                                 _lease: None,
                                 _stream_permit: Some(stream_permit),
                                 _global_permit: Some(global_permit),
+                                _work: None,
                             };
                             if reader_done.send(frame).await.is_err() {
                                 break;
@@ -683,6 +685,7 @@ impl InferenceService for DlService {
                                     _lease: None,
                                     _stream_permit: Some(stream_permit),
                                     _global_permit: Some(global_permit),
+                                    _work: None,
                                 };
                                 if reader_done.send(done_frame).await.is_err() {
                                     break;
@@ -694,8 +697,10 @@ impl InferenceService for DlService {
                                 let rid_for_task = rid.clone();
                                 let task_cancel = reader_cancel.clone();
                                 let start = Instant::now();
+                                // Register drain accounting before submitting to the blocking
+                                // pool, so already-accepted work counts even before it runs.
+                                let work = engine.begin_work();
                                 tokio::task::spawn_blocking(move || {
-                                    let _work = engine.begin_work();
                                     let result = execute_guarded_bound(
                                         &engine,
                                         &lease,
@@ -707,12 +712,13 @@ impl InferenceService for DlService {
                                         start,
                                     );
                                     let resp = request_response(&rid_for_task, result);
-                                    // Hold lease and permits until the terminal response is written.
+                                    // Hold lease, permits and drain guard until the terminal response is written.
                                     let done_frame = DoneFrame {
                                         out: Ok(resp),
                                         _lease: Some(lease),
                                         _stream_permit: Some(stream_permit),
                                         _global_permit: Some(global_permit),
+                                        _work: Some(work),
                                     };
                                     let _ = done.blocking_send(done_frame);
                                 });
@@ -731,6 +737,7 @@ impl InferenceService for DlService {
                                 _lease: None,
                                 _stream_permit: Some(stream_permit),
                                 _global_permit: Some(global_permit),
+                                _work: None,
                             })
                             .await;
                         break;
