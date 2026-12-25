@@ -190,6 +190,10 @@ fn execute_guarded_bound(
 
 struct DoneFrame {
     out: Result<pb::InferResponse, Status>,
+    /// Whether this frame registered its `request_id` in the in-flight set and therefore owns
+    /// removing it once written. Duplicate-request rejections share the original request's id
+    /// and must not clear the original's registration.
+    owns_inflight: bool,
     _lease: Option<SlotLease>,
     _stream_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     _global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -589,9 +593,14 @@ impl InferenceService for DlService {
                     }
                 };
                 let Some(frame) = next else { break };
+                let owns_inflight = frame.owns_inflight;
                 match frame.out {
                     Ok(resp) => {
-                        writer_inflight.lock().await.remove(&resp.request_id);
+                        // Only the frame that registered the id may clear it; a duplicate
+                        // rejection shares the in-flight original's id and must not evict it.
+                        if owns_inflight {
+                            writer_inflight.lock().await.remove(&resp.request_id);
+                        }
                         if writer_tx.send(Ok(resp)).await.is_err() {
                             writer_cancel.cancel();
                             break;
@@ -648,24 +657,27 @@ impl InferenceService for DlService {
                 match msg {
                     Ok(Some(frame)) => {
                         let rid = frame.request_id.clone().unwrap_or_default();
-                        // Pre-check request_id before §3.1 validation.
-                        let pre_err = if rid.is_empty() {
-                            Some(CErr::bad("InferStream frame requires non-empty request_id"))
+                        // Pre-check request_id before §3.1 validation. A frame owns its
+                        // in-flight registration only when it inserted the id itself; duplicate,
+                        // empty and oversize rejections never registered.
+                        let (pre_err, owns_inflight) = if rid.is_empty() {
+                            (Some(CErr::bad("InferStream frame requires non-empty request_id")), false)
                         } else if rid.len() > engine::MAX_REQUEST_ID_BYTES {
-                            Some(CErr::bad("request_id exceeds 256 bytes"))
+                            (Some(CErr::bad("request_id exceeds 256 bytes")), false)
                         } else {
                             let mut set = reader_inflight.lock().await;
                             if set.contains(&rid) {
-                                Some(CErr::bad("duplicate in-flight request_id"))
+                                (Some(CErr::bad("duplicate in-flight request_id")), false)
                             } else {
                                 set.insert(rid.clone());
-                                None
+                                (None, true)
                             }
                         };
                         if let Some(e) = pre_err {
                             let resp = stream_error_response(&e, &rid);
                             let frame = DoneFrame {
                                 out: Ok(resp),
+                                owns_inflight,
                                 _lease: None,
                                 _stream_permit: Some(stream_permit),
                                 _global_permit: Some(global_permit),
@@ -680,6 +692,7 @@ impl InferenceService for DlService {
                                 let resp = stream_error_response(&e, &rid);
                                 let done_frame = DoneFrame {
                                     out: Ok(resp),
+                                    owns_inflight,
                                     _lease: None,
                                     _stream_permit: Some(stream_permit),
                                     _global_permit: Some(global_permit),
@@ -710,6 +723,7 @@ impl InferenceService for DlService {
                                     // Hold lease and permits until the terminal response is written.
                                     let done_frame = DoneFrame {
                                         out: Ok(resp),
+                                        owns_inflight,
                                         _lease: Some(lease),
                                         _stream_permit: Some(stream_permit),
                                         _global_permit: Some(global_permit),
@@ -728,6 +742,7 @@ impl InferenceService for DlService {
                         let _ = reader_done
                             .send(DoneFrame {
                                 out: Err(status),
+                                owns_inflight: false,
                                 _lease: None,
                                 _stream_permit: Some(stream_permit),
                                 _global_permit: Some(global_permit),
