@@ -6,7 +6,7 @@ use crate::geom;
 use crate::imaging::{self, ImgFormat};
 use crate::manifest::{ColorFormat, Manifest, ParamValue, Task};
 use crate::pb;
-use crate::shm::ShmRegistry;
+use crate::shm::{ReadError, ShmRegistry};
 use crate::vlenym;
 use ort::value::DynValue;
 use serde_json::Value;
@@ -2930,9 +2930,9 @@ pub fn prepare_bound(
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| CErr::input_item(*idx as u32, "slot data out of mapped range"))?;
             let mut data = Vec::new();
-            if pool.mapped.read_into(start, s.data_size as usize, &mut data).is_none() {
+            if let Err(e) = pool.mapped.read_into_detailed(start, s.data_size as usize, &mut data) {
                 // `lease` drops and releases occupancy when returning.
-                return Err(CErr::input_item(*idx as u32, "slot data out of mapped range"));
+                return Err(shm_read_error(*idx as u32, e));
             }
             data_by_idx.insert(*idx, data);
         }
@@ -3049,6 +3049,17 @@ fn decode_encoded_item(data: &[u8], declared: Option<ImgFormat>, idx_u32: u32) -
         return Err(CErr::new(Code::PayloadTooLarge, "decoded image exceeds 128 MB").with_item(idx_u32));
     }
     Ok(decoded)
+}
+
+/// Map a mapped-pool read failure: range/IO failures keep the caller-error code and message,
+/// while allocation failure is reported as a transient engine shortage.
+fn shm_read_error(idx: u32, e: ReadError) -> CErr {
+    match e {
+        ReadError::OutOfMemory => {
+            CErr::new(Code::EngineUnavailable, "out of memory reading shm slot data").with_item(idx)
+        }
+        ReadError::OutOfRange | ReadError::Io => CErr::input_item(idx, "slot data out of mapped range"),
+    }
 }
 
 fn check_shm_static(reg: &ShmRegistry, s: &pb::ShmSlot, idx: u32) -> CResult<()> {
@@ -3905,25 +3916,25 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machi
                         sess.in_use.fetch_add(1, Ordering::SeqCst);
                     }
                 }
-                let mut reads: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+                let mut reads: Vec<(usize, Result<Vec<u8>, ReadError>)> = Vec::new();
                 for (idx, s) in &valid {
                     let sess = reg.sessions.get(&s.session_id).unwrap();
                     let pool = sess.pools.get(&s.pool_name).unwrap();
                     let mut data = Vec::new();
-                    let ok = usize::try_from(s.slot_index as u64 * pool.slot_size)
-                        .ok()
-                        .and_then(|start| pool.mapped.read_into(start, s.data_size as usize, &mut data))
-                        .is_some();
-                    reads.push((*idx, ok.then_some(data)));
+                    let r = usize::try_from(s.slot_index as u64 * pool.slot_size)
+                        .map_err(|_| ReadError::OutOfRange)
+                        .and_then(|start| pool.mapped.read_into_detailed(start, s.data_size as usize, &mut data).map(|()| data));
+                    reads.push((*idx, r));
                 }
                 let released: Vec<(String, Vec<(String, u32)>)> = per_session.into_iter().collect();
                 release_occupancy(&mut reg, &released);
                 reg.expire();
-                for (idx, data) in reads {
-                    if let Some(data) = data {
-                        items[idx].storage = SnapshotStorage::Pixels(data);
-                    } else {
-                        item_err.insert(idx, CErr::input_item(idx as u32, "slot data out of mapped range"));
+                for (idx, r) in reads {
+                    match r {
+                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data),
+                        Err(e) => {
+                            item_err.insert(idx, shm_read_error(idx as u32, e));
+                        }
                     }
                 }
             }
