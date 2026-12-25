@@ -1,0 +1,50 @@
+{
+  "id": "profile-preprocess-dynamic-classification-nonsquare",
+  "category": "preprocess",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "op": "profile_preprocess",
+    "family": "yolov8",
+    "task_type": "classification",
+    "profile_data": {
+      "input": {
+        "height": 4,
+        "width": 4,
+        "color_format": "RGB",
+        "dynamic": {
+          "min_height": 4,
+          "min_width": 4,
+          "max_height": 16,
+          "max_width": 16,
+          "multiple_of": 4
+        }
+      },
+      "labels": [
+        "a"
+      ]
+    },
+    "width": 4,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "00326496144678aa285a8cbe",
+    "input_size": {
+      "width": 8,
+      "height": 4
+    }
+  },
+  "expect": {
+    "result": {
+      "width": 8,
+      "height": 4,
+      "color_format": "RGB",
+      "pixels_hex": "0000000d0d0d2626263f3f3f5858587171718a8a8a9696960d0d0d1a1a1a3333334c4c4c6565657e7e7e979797a3a3a31c1c1c2929294242425b5b5b7474748d8d8da6a6a6b2b2b22828283535354e4e4e676767808080999999b2b2b2bebebe",
+      "orig_width": 4,
+      "orig_height": 3,
+      "content_width": 8,
+      "content_height": 4,
+      "left": 0,
+      "top": 0
+    }
+  }
+}

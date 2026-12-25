@@ -1248,17 +1248,28 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
     }
     // Static dims must equal the profile input size; dynamic dims must accept it.
     // A symbolic dim (dim_param) is treated as accepting the size (dynamic axis).
-    match t.dims.get(2) {
-        Some(Dim::Static(v)) if *v != h => {
-            return Err(CErr::package(&in_path, format!("input tensor height must be {h}")));
+    // Dynamic packages require both spatial axes to be dynamic axes.
+    let is_dynamic_pkg = pd.input.dynamic.is_some();
+    if is_dynamic_pkg {
+        if !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+            return Err(CErr::package(&in_path, "input tensor height must be dynamic for a dynamic model"));
         }
-        _ => {}
-    }
-    match t.dims.get(3) {
-        Some(Dim::Static(v)) if *v != w => {
-            return Err(CErr::package(&in_path, format!("input tensor width must be {w}")));
+        if !matches!(t.dims.get(3), Some(Dim::Dynamic)) {
+            return Err(CErr::package(&in_path, "input tensor width must be dynamic for a dynamic model"));
         }
-        _ => {}
+    } else {
+        match t.dims.get(2) {
+            Some(Dim::Static(v)) if *v != h => {
+                return Err(CErr::package(&in_path, format!("input tensor height must be {h}")));
+            }
+            _ => {}
+        }
+        match t.dims.get(3) {
+            Some(Dim::Static(v)) if *v != w => {
+                return Err(CErr::package(&in_path, format!("input tensor width must be {w}")));
+            }
+            _ => {}
+        }
     }
 
     // output tensors
@@ -1302,6 +1313,9 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                         ));
                     }
                 }
+                if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+                    return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
+                }
             }
             (Task::Segmentation, "detections") => {
                 if t.rank() != 3 {
@@ -1316,6 +1330,9 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                         ));
                     }
                 }
+                if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+                    return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
+                }
             }
             (Task::Segmentation, "prototypes") => {
                 if t.rank() != 4 {
@@ -1326,14 +1343,29 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                     _ => return Err(CErr::package(&path, "prototypes tensor channels must be 32")),
                 }
                 let (hm, wm) = (h / 4, w / 4);
-                if let Some(v) = t.static_dim(2) {
-                    if v != hm {
-                        return Err(CErr::package(&path, format!("prototypes spatial height must be {hm}")));
+                if is_dynamic_pkg {
+                    if !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+                        return Err(CErr::package(
+                            &path,
+                            "prototypes spatial height must be dynamic for a dynamic model",
+                        ));
                     }
-                }
-                if let Some(v) = t.static_dim(3) {
-                    if v != wm {
-                        return Err(CErr::package(&path, format!("prototypes spatial width must be {wm}")));
+                    if !matches!(t.dims.get(3), Some(Dim::Dynamic)) {
+                        return Err(CErr::package(
+                            &path,
+                            "prototypes spatial width must be dynamic for a dynamic model",
+                        ));
+                    }
+                } else {
+                    if let Some(v) = t.static_dim(2) {
+                        if v != hm {
+                            return Err(CErr::package(&path, format!("prototypes spatial height must be {hm}")));
+                        }
+                    }
+                    if let Some(v) = t.static_dim(3) {
+                        if v != wm {
+                            return Err(CErr::package(&path, format!("prototypes spatial width must be {wm}")));
+                        }
                     }
                 }
             }
@@ -1349,6 +1381,9 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                             format!("detections tensor channels must be {} (8+nc)", 8 + nc),
                         ));
                     }
+                }
+                if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+                    return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
                 }
             }
             (Task::Pose, "pose_detections") => {
@@ -1366,6 +1401,12 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                             format!("pose_detections tensor channels must be {} (4+nc+3*nk)", 4 + nc + 3 * nk),
                         ));
                     }
+                }
+                if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
+                    return Err(CErr::package(
+                        &path,
+                        "pose_detections tensor anchors must be dynamic for a dynamic model",
+                    ));
                 }
             }
             _ => {}

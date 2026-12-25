@@ -1,6 +1,7 @@
 {
   "id": "obb-corners-angle0",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "obb_corners",

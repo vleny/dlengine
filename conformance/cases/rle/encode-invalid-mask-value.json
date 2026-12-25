@@ -1,6 +1,7 @@
 {
   "id": "encode-invalid-mask-value",
   "category": "rle",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "encode",

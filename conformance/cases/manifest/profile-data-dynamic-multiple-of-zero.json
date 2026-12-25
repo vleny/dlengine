@@ -1,0 +1,58 @@
+{
+  "id": "profile-data-dynamic-multiple-of-zero",
+  "category": "manifest",
+  "spec_unit": "model",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "detection",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "detections",
+            "name": "output0"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 640,
+          "width": 640,
+          "color_format": "RGB",
+          "dynamic": {
+            "min_height": 320,
+            "min_width": 320,
+            "max_height": 1280,
+            "max_width": 1280,
+            "multiple_of": 0
+          }
+        },
+        "labels": [
+          "a",
+          "b"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "PACKAGE_INVALID",
+      "field_path": "profile_data.input.dynamic.multiple_of"
+    }
+  }
+}

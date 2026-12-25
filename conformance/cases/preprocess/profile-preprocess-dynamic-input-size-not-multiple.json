@@ -1,0 +1,43 @@
+{
+  "id": "profile-preprocess-dynamic-input-size-not-multiple",
+  "category": "preprocess",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "op": "profile_preprocess",
+    "family": "yolov8",
+    "task_type": "detection",
+    "profile_data": {
+      "input": {
+        "height": 32,
+        "width": 32,
+        "color_format": "RGB",
+        "dynamic": {
+          "min_height": 32,
+          "min_width": 32,
+          "max_height": 64,
+          "max_width": 64,
+          "multiple_of": 32
+        }
+      },
+      "labels": [
+        "a",
+        "b"
+      ]
+    },
+    "width": 4,
+    "height": 3,
+    "color_format": "GRAY",
+    "pixels_hex": "00326496144678aa285a8cbe",
+    "input_size": {
+      "width": 48,
+      "height": 32
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "input_size.width"
+    }
+  }
+}

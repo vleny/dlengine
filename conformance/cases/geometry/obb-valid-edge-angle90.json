@@ -1,6 +1,7 @@
 {
   "id": "obb-valid-edge-angle90",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "obb",

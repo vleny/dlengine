@@ -1,6 +1,7 @@
 {
   "id": "detection-restore-clamp-max",
   "category": "decode",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "family": "yolov8",

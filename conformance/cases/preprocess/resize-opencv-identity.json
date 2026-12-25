@@ -1,6 +1,7 @@
 {
   "id": "resize-opencv-identity",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "resize_opencv",

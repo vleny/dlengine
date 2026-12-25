@@ -1,6 +1,7 @@
 {
   "id": "yolov11-detection-score-tie-smaller-class",
   "category": "decode",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "family": "yolov11",

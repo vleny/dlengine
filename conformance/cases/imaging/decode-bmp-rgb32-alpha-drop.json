@@ -1,6 +1,7 @@
 {
   "id": "decode-bmp-rgb32-alpha-drop",
   "category": "imaging",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "decode_encoded",

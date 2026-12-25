@@ -1,6 +1,7 @@
 {
   "id": "detect-j2k-raw-rejected",
   "category": "imaging",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "detect_format",

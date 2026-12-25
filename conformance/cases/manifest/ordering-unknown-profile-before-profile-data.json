@@ -1,6 +1,7 @@
 {
   "id": "ordering-unknown-profile-before-profile-data",
   "category": "manifest",
+  "spec_unit": "model",
   "spec_version": "1.0",
   "input": {
     "op": "validate_manifest",

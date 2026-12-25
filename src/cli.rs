@@ -424,6 +424,7 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         request_id: None,
         params: build_params(args),
         items,
+        input_size: None,
     });
 
     let result = {

@@ -1,7 +1,8 @@
 {
   "id": "quad-iou-half-overlap",
   "category": "geometry",
-  "spec_version": "1",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
   "input": {
     "op": "quad_iou",
     "a": [

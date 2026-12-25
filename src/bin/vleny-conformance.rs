@@ -568,10 +568,11 @@ fn run_preprocess(input: &Value) -> Result<Value, ExecError> {
             })?;
             let pd = manifest::check_profile_data(get(obj, "profile_data")?, task)
                 .map_err(cerr_to_err)?;
+            let input_size = parse_input_size(obj, &pd)?;
             let canvas = geom::preprocess_canvas(
                 src,
-                pd.input.width,
-                pd.input.height,
+                input_size.width,
+                input_size.height,
                 pd.input.color_format,
                 task,
             )
@@ -595,6 +596,21 @@ fn run_preprocess(input: &Value) -> Result<Value, ExecError> {
 }
 
 // ----- decode -----
+
+/// Resolve an optional case-level `input_size` object against the profile input declaration:
+/// absent/null resolves to the model default size, otherwise the declared size is validated
+/// (missing/null sides count as 0, per spec §3.1).
+fn parse_input_size(obj: &Map<String, Value>, pd: &manifest::ProfileData) -> Result<manifest::InputSize, ExecError> {
+    match obj.get("input_size") {
+        None | Some(Value::Null) => Ok(pd.input.default_size()),
+        Some(v) => {
+            let sobj = as_object(v, "input_size")?;
+            let w = opt_u32(sobj, "width")?.unwrap_or(0);
+            let h = opt_u32(sobj, "height")?.unwrap_or(0);
+            manifest::validate_input_size(&pd.input, w, h).map_err(cerr_to_err)
+        }
+    }
+}
 
 fn run_decode(input: &Value) -> Result<Value, ExecError> {
     let obj = as_object(input, "input")?;
@@ -647,6 +663,7 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
         }
     }
     let params = decode::Params::from_effective(&defaults, &request_params);
+    let input_size = parse_input_size(obj, &pd)?;
 
     let outputs_obj = as_object(get(obj, "outputs")?, "outputs")?;
     let mut raw: decode::RawOutputs<'_> = BTreeMap::new();
@@ -672,7 +689,7 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
         raw.insert(role.clone(), (shape, Cow::Owned(data)));
     }
 
-    let out = decode::decode(task, &pd, &params, &raw, batch_index, width, height)
+    let out = decode::decode(task, &pd, &params, &raw, batch_index, width, height, input_size)
         .map_err(cerr_to_err)?;
 
     if task == Task::Classification {

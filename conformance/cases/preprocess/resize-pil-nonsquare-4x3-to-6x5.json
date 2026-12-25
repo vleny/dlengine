@@ -1,6 +1,7 @@
 {
   "id": "resize-pil-nonsquare-4x3-to-6x5",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "resize_pil",

@@ -1,6 +1,7 @@
 {
   "id": "detection-nms-agnostic",
   "category": "decode",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "family": "yolov8",

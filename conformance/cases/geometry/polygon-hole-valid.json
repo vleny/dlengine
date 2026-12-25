@@ -1,6 +1,7 @@
 {
   "id": "polygon-hole-valid",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "polygon",

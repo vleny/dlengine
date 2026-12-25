@@ -1,0 +1,68 @@
+{
+  "id": "validate-dynamic-classification-valid",
+  "category": "manifest",
+  "spec_unit": "model",
+  "spec_version": "1.0",
+  "input": {
+    "op": "validate_manifest",
+    "manifest": {
+      "manifest_version": "1.0",
+      "family": "yolov8",
+      "task_type": "classification",
+      "profile_version": "1.0",
+      "model": {
+        "file": "model.onnx",
+        "format": "onnx",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "bindings": {
+        "inputs": [
+          {
+            "role": "image",
+            "name": "images"
+          }
+        ],
+        "outputs": [
+          {
+            "role": "scores",
+            "name": "logits"
+          }
+        ]
+      },
+      "profile_data": {
+        "input": {
+          "height": 224,
+          "width": 224,
+          "color_format": "RGB",
+          "dynamic": {
+            "min_height": 112,
+            "min_width": 112,
+            "max_height": 320,
+            "max_width": 320,
+            "multiple_of": 16
+          }
+        },
+        "labels": [
+          "cat",
+          "dog"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "family": "yolov8",
+      "task_type": "classification",
+      "profile_version": "1.0",
+      "input_roles": [
+        "image"
+      ],
+      "output_roles": [
+        "scores"
+      ],
+      "inference_present": false,
+      "profile": "yolov8-classification",
+      "effective_params": {}
+    }
+  }
+}

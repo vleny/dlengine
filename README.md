@@ -51,9 +51,16 @@ just build
 ### ONNX 图约束
 
 - 默认域 opset 1–21；禁止 external data。
-- 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3、静态 H/W 必须等于 `profile_data.input`。
-- 输出：float32、静态 batch 只能为 1。
+- 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3；静态包的静态 H/W 必须等于 `profile_data.input` 默认尺寸（动态轴须能接受默认尺寸），动态包（声明 `profile_data.input.dynamic`）的 H/W 两轴必须均为动态轴。
+- 输出：float32、静态 batch 只能为 1；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
 - 绑定角色齐全且与任务匹配。
+
+### 动态输入尺寸
+
+`profile_data.input` 可选声明 `dynamic`（`min_width`/`max_width`/`min_height`/`max_height`/`multiple_of` 五键必填、均为正整数），声明后为动态包，未声明为静态包：
+
+- 校验顺序：`input` 键集合（未知键路径 `profile_data.input.<k>`）→ `width`/`height` 类型与正整数（上限 65536）→ 非 classification 的 32 倍数（宽先于高）→ `color_format` 仅 RGB/BGR → `dynamic` 对象与五键正整数（路径 `profile_data.input.dynamic.<key>`）→ 非 classification 校验 `multiple_of` 为 32 倍数 → 区间 `min_* ≤ max_*` → 默认尺寸落区间 → 默认尺寸可整除 `multiple_of`。动态字段无 65536 上限，但不得超过 `u32::MAX`。
+- 动态包图输入 H/W 与尺寸相关输出轴的动态约束见上节 ONNX 图约束，不符以 `PACKAGE_INVALID` 拒载（路径 `bindings.inputs[i]` / `bindings.outputs[i]`）。
 
 ### 登记、预检与卸载
 
@@ -130,6 +137,7 @@ just build
 ### 请求与载荷
 
 - `items` 1–64 项；可选 `sha256` 须为 64 位小写十六进制并与登记值一致，否则 `BAD_INPUT` / `SHA256_MISMATCH`。
+- 可选 `input_size`（整请求共享）：未设置时取模型包 `profile_data.input.width`/`height` 默认尺寸；设置后两子字段必须成对且非 0。静态包显式传入必须与默认尺寸逐轴相等，动态包须落在 `dynamic` 闭区间内且可整除 `multiple_of`；任一违规返回 `BAD_INPUT` 且不带 `item_index`，字段路径为 `input_size.width`/`input_size.height`（成对性两侧为 0 先报 width，之后宽轴先于高轴）。校验位置在 `params` 之后、`items` 逐项校验之前。请求级校验顺序：`model_id` → 模型登记与状态 → `sha256` → `items` 数量 → `params` → `input_size` → `request_id` 长度。
 - `EngineError` 含 `code`、`message`、`request_id`、`item_index`（仅项级错误有值）。
 - 每项载荷三选一：
 
@@ -142,10 +150,10 @@ just build
 ### 预处理与批处理
 
 - **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换（stderr 记 `dlengine: color fallback ...`）。detection/segmentation/obb/pose 等 letterbox 任务的通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致；classification 仍走显式转换路径。
-- **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox。
+- **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox；目标尺寸均为本次请求的有效尺寸（`input_size` 或模型默认尺寸），整请求全部输入项共享，解码的画布、锚点尺度、`prototypes` 上采样与坐标还原同样以有效尺寸为准。
 - **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
 - **合批**：仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
-- **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
+- **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。仅合并有效尺寸相同的请求；有效尺寸不同的等待请求不合并、不报错，留在队列等待同尺寸队首，分别执行。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 - **并行后处理**：多图请求的后处理（解码、NMS、掩码上采样与 RLE、关键点等）同样按项分片并行执行，并发度与预处理一致；结果顺序与错误语义不变。非合批路径每推理完 `并发度` 项即并行解码该批输出，以限制同时保留的输出张量。
 
@@ -380,9 +388,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `COLLECTION_NOT_FOUND` | `NOT_FOUND` | `Collect` 的集合不存在或已过期 |
 | `PACKAGE_INVALID` | `INVALID_ARGUMENT` | 包结构/manifest/图校验失败 |
 | `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
-| `BAD_INPUT` | `INVALID_ARGUMENT` | 字段缺失或超限、参数非法、`items` 不在 1–64 |
+| `BAD_INPUT` | `INVALID_ARGUMENT` | 字段缺失或超限、参数非法、`input_size` 非法（单边为 0、静态包非默认尺寸、动态包越界或不对齐，无 `item_index`）、`items` 不在 1–64 |
 | `PAYLOAD_TOO_LARGE` | `RESOURCE_EXHAUSTED` | 单项/内联/总载荷/解码后字节超限 |
-| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败、分块上传空闲超时或请求截止时间到达 |
+| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败、`input_size` 合法但后端无法执行或张量资源不足（无 `item_index`）、分块上传空闲超时或请求截止时间到达 |
 
 ### stderr 速查
 

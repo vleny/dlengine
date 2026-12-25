@@ -1,6 +1,7 @@
 {
   "id": "obb-w-less-than-h",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "obb",

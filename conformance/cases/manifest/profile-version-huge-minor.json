@@ -1,6 +1,7 @@
 {
   "id": "profile-version-huge-minor",
   "category": "manifest",
+  "spec_unit": "model",
   "spec_version": "1.0",
   "input": {
     "op": "parse_shell",

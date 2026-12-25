@@ -1,6 +1,7 @@
 {
   "id": "ca-cert-stat-owner-mismatch",
   "category": "endpoint",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "validate_ca_cert_stat",

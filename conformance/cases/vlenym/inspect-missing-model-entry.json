@@ -1,6 +1,7 @@
 {
   "id": "inspect-missing-model-entry",
   "category": "vlenym",
+  "spec_unit": "model",
   "spec_version": "1.0",
   "input": {
     "op": "inspect_model",

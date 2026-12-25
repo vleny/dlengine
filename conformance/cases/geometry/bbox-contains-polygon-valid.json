@@ -1,6 +1,7 @@
 {
   "id": "bbox-contains-polygon-valid",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "bbox_contains_polygon",

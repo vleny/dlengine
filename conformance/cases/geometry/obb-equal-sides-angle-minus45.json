@@ -1,6 +1,7 @@
 {
   "id": "obb-equal-sides-angle-minus45",
   "category": "geometry",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "obb",

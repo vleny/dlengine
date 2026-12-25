@@ -1,6 +1,7 @@
 {
   "id": "resize-center-crop-nonsquare-direct",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "resize_center_crop",

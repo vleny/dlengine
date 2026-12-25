@@ -1,6 +1,7 @@
 {
   "id": "resolve-path-windows-relative-localappdata",
   "category": "endpoint",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "resolve_path",

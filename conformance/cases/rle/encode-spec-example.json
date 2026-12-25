@@ -1,6 +1,7 @@
 {
   "id": "encode-spec-example",
   "category": "rle",
+  "spec_unit": "inference",
   "spec_version": "1",
   "input": {
     "op": "encode",

@@ -1,6 +1,7 @@
 {
   "id": "profile-preprocess-classification-gray-to-rgb",
   "category": "preprocess",
+  "spec_unit": "profile",
   "spec_version": "1.0",
   "input": {
     "op": "profile_preprocess",

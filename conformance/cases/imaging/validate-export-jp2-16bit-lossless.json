@@ -1,6 +1,7 @@
 {
   "id": "validate-export-jp2-16bit-lossless",
   "category": "imaging",
+  "spec_unit": "annotation",
   "spec_version": "1",
   "input": {
     "op": "validate_export_image",
