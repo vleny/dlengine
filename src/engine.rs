@@ -604,19 +604,18 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    {
+    let result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    result
 }
 
 /// Read a local model package path, enforcing the 4 GiB package cap before allocating.
