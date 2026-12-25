@@ -208,7 +208,12 @@ async fn load_model_rejects_invalid_packages_and_inputs() {
         .load_model(stream_of(vec![load_req_chunk("a", pkg[..10].to_vec()), load_req_chunk("b", pkg[10..].to_vec())]))
         .await
         .expect_err("model_id mismatch");
-    assert_engine_error(&st, pb::ErrorCode::BadInput, Code::InvalidArgument, "model_id differs between stream messages");
+    assert_engine_error(
+        &st,
+        pb::ErrorCode::BadInput,
+        Code::InvalidArgument,
+        "model_id differs between stream messages",
+    );
 
     // Mixed source branch (chunk then path).
     let st = c
@@ -220,7 +225,12 @@ async fn load_model_rejects_invalid_packages_and_inputs() {
         .load_model(stream_of(vec![load_req_chunk("m", pkg.clone()), load_req_path("m", "a.vlenym")]))
         .await
         .expect_err("mixed branches");
-    assert_engine_error(&st, pb::ErrorCode::BadInput, Code::InvalidArgument, "mixed or missing source branch in stream");
+    assert_engine_error(
+        &st,
+        pb::ErrorCode::BadInput,
+        Code::InvalidArgument,
+        "mixed or missing source branch in stream",
+    );
 
     // Not a ZIP.
     let st = load_model_bytes(&mut c, "badzip", b"this is not a zip archive").await.expect_err("not zip");

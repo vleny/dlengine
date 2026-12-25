@@ -782,6 +782,7 @@ pub struct Image {
 }
 
 impl Image {
+    #[cfg(test)]
     pub fn new(width: u32, height: u32, color: ColorFormat) -> Self {
         Self::try_new(width, height, color).expect("image buffer allocation failed")
     }
@@ -822,11 +823,13 @@ pub fn letterbox_geom(w: u32, h: u32, target_w: u32, target_h: u32) -> Letterbox
 }
 
 /// OpenCV INTER_LINEAR resize (half-pixel center, clamped edges).
+#[cfg(test)]
 pub fn resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
     try_resize_opencv(src, dst_w, dst_h).expect("image resize failed")
 }
 
-fn try_resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
+#[allow(clippy::result_unit_err)]
+pub fn try_resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
     let mut out = Image::try_new(dst_w, dst_h, src.color)?;
     let stride = dst_w as usize * src.color.channels();
     try_resize_opencv_into(src, dst_w, dst_h, &mut out.pix, stride, 0)?;
@@ -834,8 +837,8 @@ fn try_resize_opencv(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image,
 }
 
 /// Resize `src` into a `dst_w`×`dst_h` region of `dst` starting at byte offset `dst_off`, using
-/// `dst_stride` bytes between destination rows. Produces the same pixels as [`resize_opencv`]
-/// without allocating an intermediate image.
+/// `dst_stride` bytes between destination rows. Produces the same pixels as the OpenCV
+/// `INTER_LINEAR` resize (`resize_opencv` in tests) without allocating an intermediate image.
 pub fn resize_opencv_into(
     src: ImageRef<'_>,
     dst_w: u32,
@@ -1048,9 +1051,19 @@ fn try_letterbox_with_color(
     Ok((out, geom))
 }
 
+/// Fallible letterbox to target canvas: resized content centered, fill 114 on the padding border only.
+pub fn try_letterbox(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+) -> Result<(Image, LetterboxGeom), PreprocessError> {
+    letterbox_with_color(src, target_w, target_h, src.color)
+}
+
 /// Letterbox to target canvas: resized content centered, fill 114 on the padding border only.
+#[cfg(test)]
 pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, LetterboxGeom) {
-    letterbox_with_color(src, target_w, target_h, src.color).expect("same-color letterbox is always allowed")
+    try_letterbox(src, target_w, target_h).expect("same-color letterbox is always allowed")
 }
 
 // ---------- PIL-style bilinear resize (torchvision T.Resize BILINEAR) ----------
@@ -1070,7 +1083,8 @@ fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<PilPlan, (
     let filter_scale = scale.max(1.0);
     let support = filter_scale;
     let mut offsets = crate::alloc::zeroed::<usize>(out_size + 1).map_err(|_| ())?;
-    let mut taps = crate::alloc::with_capacity::<PilTap>(out_size.saturating_mul(2).saturating_add(16)).map_err(|_| ())?;
+    let mut taps =
+        crate::alloc::with_capacity::<PilTap>(out_size.saturating_mul(2).saturating_add(16)).map_err(|_| ())?;
     for (xx, offset) in offsets.iter_mut().enumerate().take(out_size) {
         *offset = taps.len();
         let center = (xx as f64 + 0.5) * scale;
@@ -1121,11 +1135,13 @@ fn clip8_fixed(v: i64) -> u8 {
 }
 
 /// PIL bilinear resize (two-pass, 8-bit intermediate).
+#[cfg(test)]
 pub fn resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Image {
     try_resize_pil(src, dst_w, dst_h).expect("image resize failed")
 }
 
-fn try_resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
+#[allow(clippy::result_unit_err)]
+pub fn try_resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()> {
     if dst_w == src.width && dst_h == src.height {
         let mut pix = crate::alloc::with_capacity::<u8>(src.pix.len()).map_err(|_| ())?;
         pix.extend_from_slice(src.pix);
@@ -1182,7 +1198,7 @@ fn try_resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image, ()
         }
         return Ok(out);
     }
-    Ok(inter.expect("width differs when height is unchanged"))
+    inter.ok_or(())
 }
 
 /// Result of classification Resize + CenterCrop, including the crop offsets.
@@ -1292,7 +1308,7 @@ fn try_resize_pil_crop(
     }
     // Height unchanged: the horizontal intermediate already has the crop columns; copy the
     // crop rows.
-    let inter = inter.expect("width differs when height is unchanged");
+    let inter = inter.ok_or(())?;
     let row_stride = target_w as usize * ch;
     for y in 0..target_h {
         let sy = top + y;
@@ -1326,7 +1342,12 @@ fn center_crop_plan(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (u32, u3
     (rw, rh, left, top)
 }
 
-fn try_resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Result<CenterCrop, ()> {
+#[allow(clippy::result_unit_err)]
+pub fn try_resize_center_crop_with_offset(
+    src: ImageRef<'_>,
+    target_w: u32,
+    target_h: u32,
+) -> Result<CenterCrop, ()> {
     let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
     if target_w != target_h {
         return Ok(CenterCrop { image: try_resize_pil(src, target_w, target_h)?, crop_left: 0, crop_top: 0 });
@@ -1336,11 +1357,13 @@ fn try_resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h
 }
 
 /// Classification Resize + CenterCrop with the applied crop offsets (half-to-even rounding).
+#[cfg(test)]
 pub fn resize_center_crop_with_offset(src: ImageRef<'_>, target_w: u32, target_h: u32) -> CenterCrop {
     try_resize_center_crop_with_offset(src, target_w, target_h).expect("image resize failed")
 }
 
 /// Classification Resize + CenterCrop.
+#[cfg(test)]
 pub fn resize_center_crop(src: ImageRef<'_>, target_w: u32, target_h: u32) -> Image {
     resize_center_crop_with_offset(src, target_w, target_h).image
 }

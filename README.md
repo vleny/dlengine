@@ -241,14 +241,6 @@ dlengine doctor
 dlengine doctor --json --model /path/model.vlenym
 ```
 
-**Status 子命令**（查询运行中引擎状态）：读取端点描述符（路径规则与 server 一致：`--endpoint PATH` > `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > 平台默认），通过明文 TCP 调用 `GetSystemInfo` 并输出引擎版本、协议版本、后端、设备、显存总量/已用以及各模型状态。只读查询，不新增 RPC、不监听端口、不改动端点文件。
-
-```bash
-dlengine status
-dlengine status --json
-dlengine status --endpoint /path/to/engine-endpoint.json
-```
-
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `--json` | 关 | 输出 JSON：`ok` 与 `checks[]`（`name`、`status` = `ok`/`warn`/`fail`、`detail`，非 `ok` 时含 `advice`，部分检查含 `data`） |
@@ -256,6 +248,14 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 
 - 默认文本输出：每项一行 `[status] name: detail`，非 `ok` 时附 `advice:`，末尾输出 `summary: N ok, N warn, N fail`。
 - 退出码：0 无失败项（允许有警告，例如无 CUDA 设备）；1 存在失败项（参数/环境变量非法、ORT 无法加载、端点路径非法、单例锁被占用、模型包校验失败等）；2 参数错误。
+
+**Status 子命令**（查询运行中引擎状态）：读取端点描述符（路径规则与 server 一致：`--endpoint PATH` > `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > 平台默认），通过明文 TCP 调用 `GetSystemInfo` 并输出引擎版本、协议版本、后端、设备、显存总量/已用以及各模型状态。只读查询，不新增 RPC、不监听端口、不改动端点文件。
+
+```bash
+dlengine status
+dlengine status --json
+dlengine status --endpoint /path/to/engine-endpoint.json
+```
 
 | 选项 | 默认 | 说明 |
 |---|---|---|

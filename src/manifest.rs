@@ -443,7 +443,17 @@ pub fn resolve_profile(shell: &Shell) -> CResult<Task> {
             ),
         ));
     }
-    Ok(task.unwrap())
+    match task {
+        Some(task) => Ok(task),
+        None => Err(CErr::path(
+            Code::UnknownProfile,
+            "profile_version",
+            format!(
+                "unknown profile {}-{} profile_version={}",
+                shell.family, shell.task_type, shell.profile_version
+            ),
+        )),
+    }
 }
 
 /// Declared inference parameter kinds for a task.
@@ -769,7 +779,11 @@ pub fn key_semantics(m: &Manifest) -> Value {
         "profile_version": m.profile_version,
         "bindings": {
             "inputs": m.inputs.iter().map(|b| serde_json::json!({"role": b.role, "name": b.name})).collect::<Vec<_>>(),
-            "outputs": m.outputs.iter().map(|b| serde_json::json!({"role": b.role, "name": b.name})).collect::<Vec<_>>(),
+            "outputs": m
+                .outputs
+                .iter()
+                .map(|b| serde_json::json!({"role": b.role, "name": b.name}))
+                .collect::<Vec<_>>(),
         },
         "profile_data": m.raw_profile_data,
         "inference": if m.inference_present {

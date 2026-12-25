@@ -366,9 +366,18 @@ fn decode_model(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::ModelProto) 
                     None => m.graph = Some(sub),
                 }
             }
-            8 => push_fallible(&mut m.opset_import, decode_submessage::<onnx_pb::OperatorSetIdProto>(buf, wire, depth, decode_opset_id)?)?,
-            20 => push_fallible(&mut m.training_info, decode_submessage::<onnx_pb::TrainingInfoProto>(buf, wire, depth, decode_training_info)?)?,
-            25 => push_fallible(&mut m.functions, decode_submessage::<onnx_pb::FunctionProto>(buf, wire, depth, decode_function)?)?,
+            8 => push_fallible(
+                &mut m.opset_import,
+                decode_submessage::<onnx_pb::OperatorSetIdProto>(buf, wire, depth, decode_opset_id)?,
+            )?,
+            20 => push_fallible(
+                &mut m.training_info,
+                decode_submessage::<onnx_pb::TrainingInfoProto>(buf, wire, depth, decode_training_info)?,
+            )?,
+            25 => push_fallible(
+                &mut m.functions,
+                decode_submessage::<onnx_pb::FunctionProto>(buf, wire, depth, decode_function)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
@@ -400,7 +409,11 @@ fn merge_graph(src: onnx_pb::GraphProto, dst: &mut onnx_pb::GraphProto) -> Resul
     Ok(())
 }
 
-fn decode_opset_id(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::OperatorSetIdProto) -> Result<(), OnnxDecodeError> {
+fn decode_opset_id(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    m: &mut onnx_pb::OperatorSetIdProto,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -412,7 +425,11 @@ fn decode_opset_id(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::OperatorS
     Ok(())
 }
 
-fn decode_training_info(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::TrainingInfoProto) -> Result<(), OnnxDecodeError> {
+fn decode_training_info(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    m: &mut onnx_pb::TrainingInfoProto,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -440,8 +457,14 @@ fn decode_function(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::FunctionP
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            7 => push_fallible(&mut m.node, decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?)?,
-            11 => push_fallible(&mut m.attribute_proto, decode_submessage::<onnx_pb::AttributeProto>(buf, wire, depth, decode_attribute)?)?,
+            7 => push_fallible(
+                &mut m.node,
+                decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?,
+            )?,
+            11 => push_fallible(
+                &mut m.attribute_proto,
+                decode_submessage::<onnx_pb::AttributeProto>(buf, wire, depth, decode_attribute)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
@@ -452,12 +475,30 @@ fn decode_graph(buf: &mut BufView<'_>, depth: u32, g: &mut onnx_pb::GraphProto) 
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            1 => push_fallible(&mut g.node, decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?)?,
-            5 => push_fallible(&mut g.initializer, decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?)?,
-            11 => push_fallible(&mut g.input, decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?)?,
-            12 => push_fallible(&mut g.output, decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?)?,
-            13 => push_fallible(&mut g.value_info, decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?)?,
-            15 => push_fallible(&mut g.sparse_initializer, decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?)?,
+            1 => push_fallible(
+                &mut g.node,
+                decode_submessage::<onnx_pb::NodeProto>(buf, wire, depth, decode_node)?,
+            )?,
+            5 => push_fallible(
+                &mut g.initializer,
+                decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?,
+            )?,
+            11 => push_fallible(
+                &mut g.input,
+                decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?,
+            )?,
+            12 => push_fallible(
+                &mut g.output,
+                decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?,
+            )?,
+            13 => push_fallible(
+                &mut g.value_info,
+                decode_submessage::<onnx_pb::ValueInfoProto>(buf, wire, depth, decode_value_info)?,
+            )?,
+            15 => push_fallible(
+                &mut g.sparse_initializer,
+                decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
@@ -468,7 +509,10 @@ fn decode_node(buf: &mut BufView<'_>, depth: u32, n: &mut onnx_pb::NodeProto) ->
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            5 => push_fallible(&mut n.attribute, decode_submessage::<onnx_pb::AttributeProto>(buf, wire, depth, decode_attribute)?)?,
+            5 => push_fallible(
+                &mut n.attribute,
+                decode_submessage::<onnx_pb::AttributeProto>(buf, wire, depth, decode_attribute)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
@@ -493,8 +537,14 @@ fn decode_attribute(buf: &mut BufView<'_>, depth: u32, a: &mut onnx_pb::Attribut
                     None => a.g = Some(sub),
                 }
             }
-            10 => push_fallible(&mut a.tensors, decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?)?,
-            11 => push_fallible(&mut a.graphs, decode_submessage::<onnx_pb::GraphProto>(buf, wire, depth, decode_graph)?)?,
+            10 => push_fallible(
+                &mut a.tensors,
+                decode_submessage::<onnx_pb::TensorProto>(buf, wire, depth, decode_tensor)?,
+            )?,
+            11 => push_fallible(
+                &mut a.graphs,
+                decode_submessage::<onnx_pb::GraphProto>(buf, wire, depth, decode_graph)?,
+            )?,
             22 => {
                 let sub = decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?;
                 match &mut a.sparse_tensor {
@@ -502,7 +552,10 @@ fn decode_attribute(buf: &mut BufView<'_>, depth: u32, a: &mut onnx_pb::Attribut
                     None => a.sparse_tensor = Some(sub),
                 }
             }
-            23 => push_fallible(&mut a.sparse_tensors, decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?)?,
+            23 => push_fallible(
+                &mut a.sparse_tensors,
+                decode_submessage::<onnx_pb::SparseTensorProto>(buf, wire, depth, decode_sparse_tensor)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
@@ -522,7 +575,10 @@ fn merge_tensor(src: onnx_pb::TensorProto, dst: &mut onnx_pb::TensorProto) -> Re
     Ok(())
 }
 
-fn merge_sparse_tensor(src: onnx_pb::SparseTensorProto, dst: &mut onnx_pb::SparseTensorProto) -> Result<(), OnnxDecodeError> {
+fn merge_sparse_tensor(
+    src: onnx_pb::SparseTensorProto,
+    dst: &mut onnx_pb::SparseTensorProto,
+) -> Result<(), OnnxDecodeError> {
     if let Some(v) = src.values {
         match &mut dst.values {
             Some(d) => merge_tensor(v, d)?,
@@ -544,7 +600,10 @@ fn decode_tensor(buf: &mut BufView<'_>, depth: u32, t: &mut onnx_pb::TensorProto
         match tag {
             8 => t.name = Some(decode_string(wire, buf)?),
             9 => skip_length_delimited(wire, buf)?,
-            13 => push_fallible(&mut t.external_data, decode_submessage::<onnx_pb::StringStringEntryProto>(buf, wire, depth, decode_string_entry)?)?,
+            13 => push_fallible(
+                &mut t.external_data,
+                decode_submessage::<onnx_pb::StringStringEntryProto>(buf, wire, depth, decode_string_entry)?,
+            )?,
             14 => t.data_location = Some(decode_varint_field(wire, buf)? as i32),
             _ => skip_value(tag, wire, buf, depth)?,
         }
@@ -552,7 +611,11 @@ fn decode_tensor(buf: &mut BufView<'_>, depth: u32, t: &mut onnx_pb::TensorProto
     Ok(())
 }
 
-fn decode_string_entry(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::StringStringEntryProto) -> Result<(), OnnxDecodeError> {
+fn decode_string_entry(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    m: &mut onnx_pb::StringStringEntryProto,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -564,7 +627,11 @@ fn decode_string_entry(buf: &mut BufView<'_>, depth: u32, m: &mut onnx_pb::Strin
     Ok(())
 }
 
-fn decode_sparse_tensor(buf: &mut BufView<'_>, depth: u32, s: &mut onnx_pb::SparseTensorProto) -> Result<(), OnnxDecodeError> {
+fn decode_sparse_tensor(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    s: &mut onnx_pb::SparseTensorProto,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -588,7 +655,11 @@ fn decode_sparse_tensor(buf: &mut BufView<'_>, depth: u32, s: &mut onnx_pb::Spar
     Ok(())
 }
 
-fn decode_value_info(buf: &mut BufView<'_>, depth: u32, v: &mut onnx_pb::ValueInfoProto) -> Result<(), OnnxDecodeError> {
+fn decode_value_info(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    v: &mut onnx_pb::ValueInfoProto,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -620,7 +691,10 @@ fn merge_type(src: onnx_pb::TypeProto, dst: &mut onnx_pb::TypeProto) -> Result<(
     Ok(())
 }
 
-fn merge_type_tensor(src: onnx_pb::type_proto::Tensor, dst: &mut onnx_pb::type_proto::Tensor) -> Result<(), OnnxDecodeError> {
+fn merge_type_tensor(
+    src: onnx_pb::type_proto::Tensor,
+    dst: &mut onnx_pb::type_proto::Tensor,
+) -> Result<(), OnnxDecodeError> {
     if src.elem_type.is_some() {
         dst.elem_type = src.elem_type;
     }
@@ -663,7 +737,11 @@ fn decode_type(buf: &mut BufView<'_>, depth: u32, t: &mut onnx_pb::TypeProto) ->
     Ok(())
 }
 
-fn decode_type_tensor(buf: &mut BufView<'_>, depth: u32, t: &mut onnx_pb::type_proto::Tensor) -> Result<(), OnnxDecodeError> {
+fn decode_type_tensor(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    t: &mut onnx_pb::type_proto::Tensor,
+) -> Result<(), OnnxDecodeError> {
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
@@ -685,14 +763,21 @@ fn decode_shape(buf: &mut BufView<'_>, depth: u32, s: &mut onnx_pb::TensorShapeP
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
         match tag {
-            1 => push_fallible(&mut s.dim, decode_submessage::<onnx_pb::tensor_shape_proto::Dimension>(buf, wire, depth, decode_dimension)?)?,
+            1 => push_fallible(
+                &mut s.dim,
+                decode_submessage::<onnx_pb::tensor_shape_proto::Dimension>(buf, wire, depth, decode_dimension)?,
+            )?,
             _ => skip_value(tag, wire, buf, depth)?,
         }
     }
     Ok(())
 }
 
-fn decode_dimension(buf: &mut BufView<'_>, depth: u32, d: &mut onnx_pb::tensor_shape_proto::Dimension) -> Result<(), OnnxDecodeError> {
+fn decode_dimension(
+    buf: &mut BufView<'_>,
+    depth: u32,
+    d: &mut onnx_pb::tensor_shape_proto::Dimension,
+) -> Result<(), OnnxDecodeError> {
     use onnx_pb::tensor_shape_proto::dimension::Value;
     while buf.remaining() > 0 {
         let (tag, wire) = decode_key(buf).map_err(|e| dec_err(e.to_string()))?;
@@ -804,15 +889,15 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
 fn is_batchable(manifest: &Manifest, inputs: &[TensorInfo], outputs: &[TensorInfo]) -> bool {
     let mut batchable = true;
     for b in &manifest.inputs {
-        let t = inputs.iter().find(|i| i.name == b.name).unwrap();
-        if !t.batch_dynamic() {
-            batchable = false;
+        match inputs.iter().find(|i| i.name == b.name) {
+            Some(t) if t.batch_dynamic() => {}
+            _ => batchable = false,
         }
     }
     for b in &manifest.outputs {
-        let t = outputs.iter().find(|o| o.name == b.name).unwrap();
-        if !t.batch_dynamic() {
-            batchable = false;
+        match outputs.iter().find(|o| o.name == b.name) {
+            Some(t) if t.batch_dynamic() => {}
+            _ => batchable = false,
         }
     }
     batchable

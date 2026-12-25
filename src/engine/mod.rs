@@ -1,0 +1,679 @@
+//! Engine core: model registry, lifecycle, validation and inference pipeline.
+
+use crate::err::{CErr, CResult, Code};
+use crate::manifest::{Manifest, ParamValue, Task};
+use crate::pb;
+use crate::shm::ShmRegistry;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+pub mod execute;
+pub mod prepare;
+pub mod registry;
+pub mod residency;
+pub mod scheduler;
+
+pub const MAX_ITEMS: usize = 64;
+pub const MAX_MODEL_ID_BYTES: usize = 256;
+pub const MAX_REQUEST_ID_BYTES: usize = 256;
+pub const MAX_COLLECTION_ID_BYTES: usize = 256;
+pub const MAX_PACKAGE_CHUNK_BYTES: usize = 1_048_576;
+pub const MAX_ITEM_PAYLOAD_BYTES: u64 = 134_217_728;
+pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 536_870_912;
+pub const MAX_INLINE_PAYLOAD_BYTES: u64 = 134_217_728;
+pub const MAX_MESSAGE_BYTES: u32 = 135_266_304;
+pub const MAX_RESPONSE_BYTES: usize = 135_266_304;
+pub const PROTOCOL_VERSION: &str = "1.0";
+pub const ENGINE_VERSION: &str = concat!("dlengine-", env!("CARGO_PKG_VERSION"));
+pub const MAX_COLLECTION_RESULTS: usize = 4096;
+pub const MAX_GLOBAL_COLLECTION_PENDING: usize = 4096;
+pub const MAX_GLOBAL_COLLECTION_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound for one `.vlenym` package (path read or streamed chunks).
+pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Upper bound for in-memory payload bytes held by pending Submit snapshots.
+pub const MAX_GLOBAL_COLLECTION_PENDING_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound for the number of live result collections.
+pub const MAX_COLLECTIONS: usize = 4096;
+/// Maximum number of accepted-but-unfinished `InferStream` frames on one stream.
+pub const MAX_STREAM_FRAMES: usize = 64;
+/// Maximum number of accepted-but-unfinished `InferStream` frames across all streams.
+pub const MAX_GLOBAL_STREAM_FRAMES: usize = 1024;
+/// Default graceful shutdown drain budget in milliseconds (`VLENY_SHUTDOWN_GRACE_MS`).
+pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
+/// Default idle lifetime of non-primary replicas (`VLENY_REPLICA_IDLE_TTL_MS`, 0 = disabled).
+pub const DEFAULT_REPLICA_IDLE_TTL_MS: u64 = 60_000;
+/// First retry delay after a failed on-demand replica expansion; doubles per consecutive
+/// failure up to [`MAX_REPLICA_BACKOFF_MS`].
+pub const BASE_REPLICA_BACKOFF_MS: u64 = 1_000;
+/// Upper bound of the replica expansion backoff delay.
+pub const MAX_REPLICA_BACKOFF_MS: u64 = 30_000;
+
+/// Default maximum merged items in one cross-request dynamic batch (`VLENY_BATCH_MAX_ITEMS`).
+pub const DEFAULT_BATCH_MAX_ITEMS: usize = 64;
+
+/// Parse `VLENY_BATCH_MAX_ITEMS`: unset/invalid uses the default (64), `0` disables
+/// cross-request dynamic batching.
+pub fn parse_batch_max_items(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT_BATCH_MAX_ITEMS)
+}
+
+/// Parse `VLENY_REPLICA_IDLE_TTL_MS`: unset/invalid uses the default (60 s), `0` disables
+/// idle replica reclamation.
+pub fn parse_replica_idle_ttl(raw: Option<&str>) -> Option<Duration> {
+    let ms = match raw.map(str::trim) {
+        None => DEFAULT_REPLICA_IDLE_TTL_MS,
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => return None,
+            Ok(ms) => ms,
+            Err(_) => DEFAULT_REPLICA_IDLE_TTL_MS,
+        },
+    };
+    Some(Duration::from_millis(ms))
+}
+
+/// Exponential backoff after `failures` consecutive failed replica expansions:
+/// 1 s, 2 s, 4 s, ... capped at 30 s.
+pub fn replica_backoff_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    let ms = BASE_REPLICA_BACKOFF_MS.saturating_mul(1u64 << shift).min(MAX_REPLICA_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+pub(crate) fn replica_idle_expired(idle_since: Option<Instant>, now: Instant, ttl: Duration) -> bool {
+    idle_since.is_some_and(|t| now.saturating_duration_since(t) >= ttl)
+}
+
+/// Lock a std mutex, recovering the guard if an earlier holder panicked so one panic cannot
+/// poison every later request. Recovery is logged so a poisoned lock is never silently ignored.
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned mutex `{}`", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
+}
+
+/// Lock a std RwLock for reading, recovering the guard if an earlier writer panicked.
+pub fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match m.read() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned rwlock `{}` (read)", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
+}
+
+/// Lock a std RwLock for writing, recovering the guard if an earlier writer panicked.
+pub fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match m.write() {
+        Ok(g) => g,
+        Err(p) => {
+            eprintln!("dlengine: recovered poisoned rwlock `{}` (write)", std::any::type_name::<T>());
+            p.into_inner()
+        }
+    }
+}
+
+/// Render a panic payload as a short diagnostic string.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
+/// Log a panic with the model, request and pipeline stage so failures are searchable.
+pub(crate) fn log_panic(model_id: &str, request_id: &str, stage: &str, message: &str) {
+    eprintln!("dlengine: panic during {stage} for model `{model_id}` (request `{request_id}`): {message}");
+}
+
+pub(super) const STAGE_PREPROCESS: u8 = 0;
+pub(super) const STAGE_INFER: u8 = 1;
+pub(super) const STAGE_POSTPROCESS: u8 = 2;
+pub(super) const STAGE_REQUEST: u8 = 3;
+
+pub(crate) fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_PREPROCESS => "preprocess",
+        STAGE_INFER => "infer",
+        STAGE_POSTPROCESS => "postprocess",
+        STAGE_REQUEST => "request",
+        _ => "unknown",
+    }
+}
+
+thread_local! {
+    /// Set when the innermost stage guard already logged the escaping panic on this thread,
+    /// so the outer request-level handler does not log the same panic a second time.
+    pub(crate) static STAGE_PANIC_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Clear the per-thread stage-panic marker at the start of a request.
+pub(crate) fn reset_panic_log_marker() {
+    STAGE_PANIC_LOGGED.with(|f| f.set(false));
+}
+
+/// Log a panic that escaped the request pipeline (outside a known inference stage).
+pub(crate) fn log_request_panic(model_id: &str, request_id: &str, payload: &(dyn std::any::Any + Send)) {
+    if STAGE_PANIC_LOGGED.with(|f| f.replace(false)) {
+        return;
+    }
+    log_panic(model_id, request_id, stage_name(STAGE_REQUEST), panic_payload_message(payload));
+}
+
+/// Run one inference stage, logging a panic with its stage before re-raising it.
+pub(crate) fn stage_guard<T>(model_id: &str, request_id: &str, stage: u8, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            log_panic(model_id, request_id, stage_name(stage), panic_payload_message(payload.as_ref()));
+            STAGE_PANIC_LOGGED.with(|f| f.set(true));
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+pub(crate) fn process_start() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+/// Monotonic seconds since process start used for LRU ordering.
+pub(crate) fn lru_now() -> u64 {
+    process_start().elapsed().as_secs()
+}
+
+/// Atomically reserve `add` from `counter` while keeping the total at or below `max`.
+pub fn reserve_budget(counter: &AtomicUsize, add: usize, max: usize) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = cur.checked_add(add) else { return false };
+        if next > max {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelState {
+    Idle,
+    Loading,
+    Warming,
+    Ready,
+    Error { reason: pb::ModelFailureReason, message: String },
+}
+
+impl ModelState {
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self, ModelState::Ready)
+    }
+
+    pub fn proto(&self) -> pb::ModelState {
+        match self {
+            ModelState::Idle => pb::ModelState::Idle,
+            ModelState::Loading => pb::ModelState::Loading,
+            ModelState::Warming => pb::ModelState::Warming,
+            ModelState::Ready => pb::ModelState::Ready,
+            ModelState::Error { .. } => pb::ModelState::Error,
+        }
+    }
+}
+
+pub enum SourceInput {
+    Path(String),
+    Bytes(Vec<u8>),
+}
+
+pub use crate::runtime::{Backend, DeviceRequest, LoadTarget};
+
+/// Fixed per-session CUDA memory overhead added to the weight estimate (bytes).
+pub const CUDA_SESSION_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
+/// VRAM kept free on each device for the driver and other processes (bytes).
+pub const CUDA_VRAM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub struct SlotInner {
+    pub state: ModelState,
+    /// Resident backend sessions for this model. Non-empty when `state` is `Ready`; the first
+    /// entry is the primary replica created at load time, further entries are replicas added
+    /// on demand when concurrent requests contend for the model.
+    pub replicas: Vec<Arc<Replica>>,
+    /// Estimated VRAM of one replica (0 for CPU models).
+    pub vram_bytes: u64,
+    /// Device the replicas run on (`None` when idle or on CPU).
+    pub device: Option<crate::runtime::BackendDevice>,
+    /// Number of replica expansions currently in progress.
+    pub replicas_loading: usize,
+    /// Last transient load failure; cleared when a load starts again.
+    pub load_error: Option<String>,
+    /// Consecutive on-demand replica expansion failures.
+    pub replica_failures: u32,
+    /// Earliest time another expansion may be attempted after failures (backoff).
+    pub replica_retry_at: Option<Instant>,
+    /// Monotonic id of the current/last primary load attempt (bumped when an attempt starts).
+    /// Waiters capture it so requests arriving during a failed attempt report `ENGINE_UNAVAILABLE`
+    /// while later requests may trigger a new attempt.
+    pub generation: u64,
+    /// Set by `UnloadModel`; the slot was removed from the registry but may still serve
+    /// in-flight requests using the registration snapshot they leased.
+    pub unloaded: bool,
+    /// Set once deferred resource cleanup for an unloaded slot has run.
+    pub cleaned: bool,
+    /// Requests currently waiting for a free replica of this model, ordered by priority
+    /// (see [`waiter_precedes`]).
+    pub waiters: Vec<Waiter>,
+    /// Batch waiting entries for dynamic-batch models (parallel to `waiters`, keyed by waiter
+    /// sequence number). Only present when the model graph is batchable and cross-request
+    /// batching is enabled.
+    pub batch_entries: Vec<Arc<BatchEntry>>,
+}
+
+pub struct ModelSlot {
+    pub model_id: String,
+    pub sha256: String,
+    pub key_semantics: Value,
+    pub manifest: Manifest,
+    pub graph: crate::onnx_check::GraphInfo,
+    pub onnx_path: PathBuf,
+    pub persist_dir: PathBuf,
+    pub inner: Mutex<SlotInner>,
+    pub cv: Condvar,
+    /// Number of accepted requests that still hold a lease on this slot (including requests
+    /// waiting for automatic readiness and accepted `Submit` requests). Only mutated while the
+    /// engine registry lock is held for acquisition, or by lease drops.
+    pub in_flight: AtomicUsize,
+    /// Last use time in monotonic seconds since process start (LRU ordering). Updated with
+    /// relaxed atomics and at most once per second, so the hot path does not write under a lock.
+    pub last_used: AtomicU64,
+}
+
+impl ModelSlot {
+    pub fn state(&self) -> ModelState {
+        lock(&self.inner).state.clone()
+    }
+
+    /// Record a use of this slot; a relaxed read/write that only stores when the second changed.
+    pub fn touch_last_used(&self) {
+        let now = lru_now();
+        if self.last_used.load(Ordering::Relaxed) < now {
+            self.last_used.store(now, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct ModelResponse {
+    pub model_id: String,
+    pub sha256: String,
+    pub family: String,
+    pub task_type: Task,
+    pub profile_version: String,
+    pub params: BTreeMap<String, ParamValue>,
+    pub labels: Vec<String>,
+}
+
+pub struct AcceptResponse {
+    pub collection_id: String,
+    pub request_id: String,
+}
+
+pub struct Collection {
+    pub accepted: Vec<String>,
+    pub accepted_set: BTreeSet<String>,
+    pub first_accept: BTreeMap<String, AcceptResponse>,
+    pub results: BTreeMap<String, pb::InferResponse>,
+    pub sealed: Option<u32>,
+    pub collect_expected: Option<u32>,
+    pub consumed: bool,
+    pub collecting: bool,
+    pub last_active: Instant,
+    pub total_bytes: usize,
+    pub pending: usize,
+}
+
+pub struct CollectionSlot {
+    pub inner: Mutex<Collection>,
+    pub cv: Condvar,
+}
+
+/// Per-device placement state: VRAM budget and what is currently committed to the device.
+pub struct DeviceBudget {
+    /// Estimated total bytes of the device.
+    pub total_bytes: u64,
+    /// Estimated bytes of resident (ready or loading) sessions on the device.
+    pub committed_bytes: u64,
+    /// Number of resident sessions on the device.
+    pub sessions: usize,
+}
+
+/// Placement / residency policy derived from the environment.
+#[derive(Debug, Clone)]
+pub struct ResidencyPolicy {
+    /// Maximum number of resident models (`VLENY_MAX_RESIDENT_MODELS`, 0 = unlimited).
+    pub max_resident_models: usize,
+    /// Maximum resident sessions per model (`VLENY_MODEL_REPLICAS`, default 2).
+    pub max_replicas: usize,
+    /// Fraction of device VRAM used as the budget (`VLENY_VRAM_BUDGET_FRACTION`, default 0.85).
+    pub vram_budget_fraction: f64,
+    /// Idle lifetime of non-primary replicas before release (`VLENY_REPLICA_IDLE_TTL_MS`,
+    /// default 60 s, 0 = disabled).
+    pub replica_idle_ttl: Option<Duration>,
+}
+
+impl ResidencyPolicy {
+    pub fn from_env() -> Self {
+        let max_resident_models = std::env::var("VLENY_MAX_RESIDENT_MODELS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_replicas = std::env::var("VLENY_MODEL_REPLICAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(2);
+        let vram_budget_fraction = std::env::var("VLENY_VRAM_BUDGET_FRACTION")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .unwrap_or(0.85);
+        let replica_idle_ttl = parse_replica_idle_ttl(std::env::var("VLENY_REPLICA_IDLE_TTL_MS").ok().as_deref());
+        Self { max_resident_models, max_replicas, vram_budget_fraction, replica_idle_ttl }
+    }
+
+    /// VRAM budget for a device with `total` bytes.
+    pub fn device_budget(&self, total: u64) -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        let scaled = (total as f64 * self.vram_budget_fraction) as u64;
+        scaled.saturating_sub(CUDA_VRAM_RESERVE_BYTES)
+    }
+}
+
+pub struct Engine {
+    pub models: RwLock<BTreeMap<String, Arc<ModelSlot>>>,
+    pub collections: Mutex<BTreeMap<String, Arc<CollectionSlot>>>,
+    pub shm: Mutex<ShmRegistry>,
+    pub store_dir: PathBuf,
+    pub policy: ResidencyPolicy,
+    pub backend_name: String,
+    pub device_request: DeviceRequest,
+    /// Actual device of the most recently loaded backend (`None` until a session exists or
+    /// the backend was explicitly pinned to CPU).
+    pub active_device: Mutex<Option<crate::runtime::BackendDevice>>,
+    /// Serializes registration and unload so two concurrent LoadModel/UnloadModel calls for the
+    /// same model_id cannot interleave their persistence writes.
+    pub registry_lock: Mutex<()>,
+    /// Serializes residency changes (loading sessions, adding replicas, evicting) so VRAM
+    /// budget checks and placement decisions see a consistent set of resident sessions.
+    pub residency_lock: Mutex<()>,
+    /// Committed VRAM estimate per CUDA ordinal for sessions currently loading or resident.
+    pub device_committed: Mutex<BTreeMap<usize, u64>>,
+    /// Total result bytes stored across all collections.
+    pub collection_bytes: AtomicUsize,
+    /// Total payload bytes reserved by pending Submit snapshots.
+    pub collection_pending_bytes: AtomicUsize,
+    /// Number of pending (accepted, not yet completed) Submit requests across collections.
+    pub collection_pending: AtomicUsize,
+    /// Set once a graceful shutdown has started; streaming handlers poll this to stop accepting
+    /// new work and to end waits that would otherwise block server shutdown.
+    pub shutdown: std::sync::atomic::AtomicBool,
+    /// Wakes streaming readers waiting for new frames when shutdown starts.
+    pub shutdown_notify: tokio::sync::Notify,
+    /// Bounds accepted-but-unfinished `InferStream` frames across all streams.
+    pub global_stream_frames: Arc<tokio::sync::Semaphore>,
+    /// Wall-clock deadline of the graceful shutdown drain (`None` until shutdown starts).
+    pub shutdown_deadline: Mutex<Option<Instant>>,
+    /// Number of accepted blocking tasks still running (for shutdown drain).
+    pub work_count: AtomicUsize,
+    /// Wakes `wait_work_idle` when a task finishes.
+    pub work_notify: tokio::sync::Notify,
+    /// Maximum merged items in one cross-request dynamic batch (`VLENY_BATCH_MAX_ITEMS`,
+    /// default 64, 0 disables cross-request batching). Resolved when the engine is created.
+    pub batch_max_items: AtomicUsize,
+    /// Number of cross-request batches executed (more than one request merged into one run).
+    pub batch_executions: AtomicU64,
+}
+
+/// Counts one accepted blocking task until dropped; brackets shutdown drain waits.
+pub struct WorkGuard {
+    pub(super) engine: Arc<Engine>,
+}
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        self.engine.work_count.fetch_sub(1, Ordering::SeqCst);
+        self.engine.work_notify.notify_waiters();
+    }
+}
+
+/// Graceful shutdown drain budget (`VLENY_SHUTDOWN_GRACE_MS`, default 5000 ms).
+pub fn shutdown_grace() -> Duration {
+    let ms = std::env::var("VLENY_SHUTDOWN_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SHUTDOWN_GRACE_MS);
+    Duration::from_millis(ms)
+}
+
+/// Cooperative cancellation token shared between an RPC handler and its blocking work.
+/// Cloning is cheap and shares the same cancellation state (used to hand a token to a batch
+/// leader that executes waiting requests on their behalf).
+#[derive(Clone)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+struct CancelInner {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: tokio::sync::Notify::new(),
+            }),
+        })
+    }
+
+    pub fn cancel(&self) {
+        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the token is cancelled.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) fn check_cancelled(cancel: Option<&CancelToken>) -> CResult<()> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(CErr::new(Code::EngineUnavailable, "request cancelled"));
+    }
+    Ok(())
+}
+
+
+pub(super) static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn new_request_id() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 8];
+    rand::rng().fill_bytes(&mut b);
+    format!("auto-{:016x}", u64::from_le_bytes(b))
+}
+
+pub fn default_store_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("VLENY_ENGINE_STATE_DIR") {
+        return PathBuf::from(d);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(lad).join("vleny").join("dlengine");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        return PathBuf::from(xdg).join("vleny").join("dlengine");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local").join("state").join("vleny").join("dlengine");
+    }
+    std::env::temp_dir().join("vleny-dlengine")
+}
+
+pub(crate) fn model_dir_name(model_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(model_id.as_bytes());
+    h.update([0u8]);
+    hex::encode(&h.finalize()[..16])
+}
+
+/// True when `name` is a directory name produced by `register_model`: the canonical 32-hex
+/// hash or a sibling `{hash}-{pid}-{counter}` name.
+pub(crate) fn is_engine_store_dir_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let Some(hash) = parts.next() else { return false };
+    let hash_ok = hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hash_ok {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => true,
+        (Some(pid), Some(counter), None) => digits(pid) && digits(counter),
+        _ => false,
+    }
+}
+
+/// True when a directory contains at least one known store file and nothing this engine does
+/// not write into a model store directory.
+pub(crate) fn looks_like_engine_dir(d: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(d) else { return false };
+    let mut saw_known = false;
+    for e in rd.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        if n == "model.onnx" || n == "meta.json" || n == "package.vlenym" {
+            saw_known = true;
+        } else if !n.starts_with('.') {
+            return false;
+        }
+    }
+    saw_known
+}
+
+/// A request's registration snapshot: keeps `slot.in_flight` incremented for the request's whole
+/// lifetime, including waiting for automatic readiness and until its terminal result is produced.
+/// Dropping it may run deferred cleanup for an unloaded slot.
+pub struct SlotLease {
+    pub(super) engine: Arc<Engine>,
+    pub(super) slot: Arc<ModelSlot>,
+}
+
+impl SlotLease {
+    pub fn slot(&self) -> &Arc<ModelSlot> {
+        &self.slot
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let prev = self.slot.in_flight.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0);
+        self.slot.cv.notify_all();
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+    }
+}
+
+/// Check cancellation, request deadline and shutdown drain deadline before/during waiting.
+pub(crate) fn check_wait_abort(
+    engine: &Engine,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CResult<()> {
+    check_cancelled(cancel)?;
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(CErr::new(Code::EngineUnavailable, "request deadline exceeded while waiting"));
+    }
+    if engine.shutdown_expired() {
+        return Err(CErr::new(Code::EngineUnavailable, "server shutdown drain deadline exceeded"));
+    }
+    Ok(())
+}
+
+/// Condvar wait budget: bounded by the fixed cap, the request deadline and the shutdown drain
+/// deadline.
+pub(crate) fn wait_budget(engine: &Engine, deadline: Option<Instant>, cap: Duration) -> Duration {
+    let now = Instant::now();
+    let mut d = cap;
+    if let Some(sd) = engine.shutdown_deadline() {
+        let rem = sd.saturating_duration_since(now);
+        d = d.min(rem);
+    }
+    if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(now);
+        d = d.min(rem);
+    }
+    d
+}
+
+pub use execute::{
+    execute_bound, execute_prepared, SnapshotItem, SnapshotStorage, PayloadSnapshot,
+    snapshot_payloads, snapshot_to_request,
+};
+pub use prepare::{
+    color_from_proto, img_format_from_proto, prepare_bound, validate_and_prepare, validate_bound_request,
+    validate_request_level, PreparedItem, PreparedRequest, ShmLease,
+};
+pub use registry::{json_values_equal, manifest_to_value, read_package_file};
+pub use residency::{estimate_model_vram, LoadFail};
+pub use scheduler::{
+    is_queue_head, waiter_precedes, BatchEntry, Replica, ReplicaGuard, Waiter, DEFAULT_TENSOR_SCRATCH_MAX_BYTES,
+    WAITER_AGING_MS,
+};
+pub use residency::{bind_model, ModelBinding};
+
+pub(crate) use execute::{
+    decode_items_offset, map_outputs, preprocess_batch, preprocess_workers,
+    run_inference, run_session,
+};
+pub(crate) use prepare::{check_shm_static, release_occupancy, shm_read_error};
+pub(crate) use residency::{
+    empty_graph, make_model_response, persisted_graph, placeholder_manifest,
+};
+#[cfg(test)]
+pub(crate) use execute::preprocess_worker_count;
+pub(crate) use scheduler::with_scratch;

@@ -446,16 +446,23 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
             bbox[2] = bbox[2].max(p.0 as f32);
             bbox[3] = bbox[3].max(p.1 as f32);
         }
-        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox, quad: Some(rq), quad_metrics: Some(quad_metrics(&rq)) });
+        cands.push(Cand {
+            score: best,
+            class_id: best_cls,
+            anchor,
+            bbox,
+            quad: Some(rq),
+            quad_metrics: Some(quad_metrics(&rq)),
+        });
     }
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
     let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true)?;
     let detections = keep
         .iter()
-        .map(|&i| {
+        .filter_map(|&i| {
             let c = &cands[i];
-            let q = c.quad.unwrap();
-            Detection {
+            let q = c.quad?;
+            Some(Detection {
                 class_id: c.class_id as i32,
                 label: ctx.pd.labels[c.class_id].clone(),
                 score: c.score,
@@ -464,7 +471,7 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
                     q[3].0 as f32, q[3].1 as f32,
                 ]),
                 ..Default::default()
-            }
+            })
         })
         .collect();
     Ok(ItemOutput { detections, scores: vec![] })
@@ -911,7 +918,8 @@ mod tests {
                     })
                     .collect();
                 for j in 0..canvas_h {
-                    let v = ((j as f64 + 0.5) * hm as f64 / canvas_h as f64 - 0.5).clamp(0.0, (hm as f64 - 1.0).max(0.0));
+                    let v = ((j as f64 + 0.5) * hm as f64 / canvas_h as f64 - 0.5)
+                        .clamp(0.0, (hm as f64 - 1.0).max(0.0));
                     let y0 = v.floor() as usize;
                     let y1 = (y0 + 1).min(hm - 1);
                     let fy = (v - y0 as f64) as f32;

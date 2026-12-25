@@ -477,6 +477,10 @@ fn image_to_map(img: &geom::Image) -> Map<String, Value> {
     m
 }
 
+fn geom_alloc_err() -> ExecError {
+    invalid("image resize failed")
+}
+
 fn color_reduction_err() -> ExecError {
     ExecError::Spec {
         code: "INPUT_MISMATCH".into(),
@@ -505,7 +509,10 @@ fn run_preprocess(input: &Value) -> Result<Value, ExecError> {
         "letterbox" => {
             let tw = get_u32(obj, "target_width")?;
             let th = get_u32(obj, "target_height")?;
-            let (out, g) = geom::letterbox(src, tw, th);
+            let (out, g) = geom::try_letterbox(src, tw, th).map_err(|e| match e {
+                geom::PreprocessError::ColorReduction => color_reduction_err(),
+                geom::PreprocessError::CanvasTooLarge => geom_alloc_err(),
+            })?;
             let mut m = image_to_map(&out);
             m.insert("left".into(), json!(g.left));
             m.insert("top".into(), json!(g.top));
@@ -516,19 +523,21 @@ fn run_preprocess(input: &Value) -> Result<Value, ExecError> {
         "resize_center_crop" => {
             let tw = get_u32(obj, "target_width")?;
             let th = get_u32(obj, "target_height")?;
-            let out = geom::resize_center_crop(src, tw, th);
+            let out = geom::try_resize_center_crop_with_offset(src, tw, th)
+                .map_err(|_| geom_alloc_err())?
+                .image;
             Ok(Value::Object(image_to_map(&out)))
         }
         "resize_opencv" => {
             let tw = get_u32(obj, "target_width")?;
             let th = get_u32(obj, "target_height")?;
-            let out = geom::resize_opencv(src, tw, th);
+            let out = geom::try_resize_opencv(src, tw, th).map_err(|_| geom_alloc_err())?;
             Ok(Value::Object(image_to_map(&out)))
         }
         "resize_pil" => {
             let tw = get_u32(obj, "target_width")?;
             let th = get_u32(obj, "target_height")?;
-            let out = geom::resize_pil(src, tw, th);
+            let out = geom::try_resize_pil(src, tw, th).map_err(|_| geom_alloc_err())?;
             Ok(Value::Object(image_to_map(&out)))
         }
         "color_fallback" => {

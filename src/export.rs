@@ -243,7 +243,12 @@ pub fn yolo_lines(task: Task, dims: ImageDims, item: &pb::ItemResult) -> Vec<Str
                     ];
                     let coords: Vec<String> = pts
                         .iter()
-                        .flat_map(|(x, y)| [format!("{:.6}", norm(*x, dims.width)), format!("{:.6}", norm(*y, dims.height))])
+                        .flat_map(|(x, y)| {
+                            [
+                                format!("{:.6}", norm(*x, dims.width)),
+                                format!("{:.6}", norm(*y, dims.height)),
+                            ]
+                        })
                         .collect();
                     out.push(format!("{} {}", d.class_id, coords.join(" ")));
                 } else if let Some([x1, y1, x2, y2]) = bbox_of(d) {
@@ -525,7 +530,10 @@ mod tests {
             scores: vec![],
         };
         let lines = yolo_lines(Task::Obb, dims(100, 100), &item);
-        assert_eq!(lines, vec!["0 0.000000 0.000000 1.000000 0.000000 1.000000 0.500000 0.000000 0.500000".to_string()]);
+        assert_eq!(
+            lines,
+            vec!["0 0.000000 0.000000 1.000000 0.000000 1.000000 0.500000 0.000000 0.500000".to_string()]
+        );
     }
 
     #[test]

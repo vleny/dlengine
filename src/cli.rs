@@ -23,11 +23,18 @@ const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", 
     disable_version_flag = true,
     about = "Vleny inference engine (gRPC server) and one-shot inference CLI",
     args_conflicts_with_subcommands = true,
-    after_help = "Run `dlengine predict --help` for one-shot inference options, or `dlengine inspect --help` to validate a model package."
+    after_help = "Run `dlengine predict --help` for one-shot inference options, \
+        or `dlengine inspect --help` to validate a model package."
 )]
 pub struct Cli {
     /// Server listen address `host:port` (loopback only).
-    #[arg(long, visible_alias = "addr", value_name = "HOST:PORT", default_value = "127.0.0.1:0", value_parser = parse_listen)]
+    #[arg(
+        long,
+        visible_alias = "addr",
+        value_name = "HOST:PORT",
+        default_value = "127.0.0.1:0",
+        value_parser = parse_listen
+    )]
     pub listen: (String, u16),
     /// Server listen port; overrides the port in --listen.
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16))]

@@ -144,7 +144,10 @@ fn check_env() -> Vec<Check> {
             }
             _ => checks.push(Check::fail(
                 "env.VLENY_VRAM_BUDGET_FRACTION",
-                format!("VLENY_VRAM_BUDGET_FRACTION={raw:?} is not a finite number in (0, 1]; engine falls back to 0.85"),
+                format!(
+                    "VLENY_VRAM_BUDGET_FRACTION={raw:?} is not a finite number in (0, 1]; \
+                     engine falls back to 0.85"
+                ),
                 "set VLENY_VRAM_BUDGET_FRACTION to a number in (0, 1], or unset it to use 0.85",
             )),
         }
@@ -190,7 +193,10 @@ fn check_env() -> Vec<Check> {
         let dirs: Vec<PathBuf> = std::env::split_paths(&search).filter(|d| !d.as_os_str().is_empty()).collect();
         let found = dirs.iter().find(|d| d.join(lib_name).is_file());
         match found {
-            Some(d) => checks.push(Check::ok("env.VLENY_ORT_DYLIB_SEARCH_PATH", format!("{lib_name} found in `{}`", d.display()))),
+            Some(d) => checks.push(Check::ok(
+                "env.VLENY_ORT_DYLIB_SEARCH_PATH",
+                format!("{lib_name} found in `{}`", d.display()),
+            )),
             None => checks.push(Check::fail(
                 "env.VLENY_ORT_DYLIB_SEARCH_PATH",
                 format!("no directory in VLENY_ORT_DYLIB_SEARCH_PATH contains `{lib_name}`"),
@@ -237,7 +243,8 @@ fn check_ort() -> Check {
         Err(e) => Check::fail(
             "ort",
             e,
-            "set VLENY_ORT_DYLIB_PATH (or ORT_DYLIB_PATH) to the ONNX Runtime library, place it beside dlengine, or add its directory to VLENY_ORT_DYLIB_SEARCH_PATH",
+            "set VLENY_ORT_DYLIB_PATH (or ORT_DYLIB_PATH) to the ONNX Runtime library, \
+             place it beside dlengine, or add its directory to VLENY_ORT_DYLIB_SEARCH_PATH",
         ),
     }
 }
@@ -259,7 +266,12 @@ fn check_cuda() -> Check {
                         "free_bytes": info.free_bytes,
                     }));
                 } else {
-                    devices.push(serde_json::json!({"ordinal": ordinal, "name": null, "total_bytes": null, "free_bytes": null}));
+                    devices.push(serde_json::json!({
+                        "ordinal": ordinal,
+                        "name": null,
+                        "total_bytes": null,
+                        "free_bytes": null
+                    }));
                 }
             }
             let mut detail = format!("{n} CUDA device(s):");
@@ -267,7 +279,10 @@ fn check_cuda() -> Check {
                 let ordinal = d["ordinal"].as_u64().unwrap_or(0);
                 let name = d["name"].as_str().unwrap_or("<unknown>");
                 let total = d["total_bytes"].as_u64().unwrap_or(0);
-                detail.push_str(&format!(" cuda:{ordinal} {name} ({:.2} GiB)", total as f64 / (1024.0 * 1024.0 * 1024.0)));
+                detail.push_str(&format!(
+                    " cuda:{ordinal} {name} ({:.2} GiB)",
+                    total as f64 / (1024.0 * 1024.0 * 1024.0)
+                ));
             }
             Check::ok("cuda", detail).with_data(serde_json::Value::Array(devices))
         }
@@ -360,7 +375,11 @@ fn check_endpoint_path(path: &Path) -> Check {
                 if meta.mode() & 0o777 != 0o700 {
                     return Check::fail(
                         "endpoint",
-                        format!("endpoint directory `{}` must have mode 0700 (found {:o})", parent.display(), meta.mode() & 0o777),
+                        format!(
+                            "endpoint directory `{}` must have mode 0700 (found {:o})",
+                            parent.display(),
+                            meta.mode() & 0o777
+                        ),
                         format!("run `chmod 700 {}`", parent.display()),
                     );
                 }
@@ -378,7 +397,11 @@ fn check_endpoint_path(path: &Path) -> Check {
             Check::ok("endpoint", format!("`{}` (directory `{}` is ready)", path.display(), parent.display()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Check::ok("endpoint", format!("`{}` (directory `{}` will be created on startup)", path.display(), parent.display()))
+            Check::ok("endpoint", format!(
+                "`{}` (directory `{}` will be created on startup)",
+                path.display(),
+                parent.display()
+            ))
         }
         Err(e) => Check::fail(
             "endpoint",
@@ -390,7 +413,11 @@ fn check_endpoint_path(path: &Path) -> Check {
 
 fn check_state_dir(state_dir: &Path) -> Check {
     if state_dir.as_os_str().is_empty() {
-        return Check::fail("state_dir", "state directory path is empty", "set VLENY_ENGINE_STATE_DIR to a directory path");
+        return Check::fail(
+            "state_dir",
+            "state directory path is empty",
+            "set VLENY_ENGINE_STATE_DIR to a directory path",
+        );
     }
     match std::fs::symlink_metadata(state_dir) {
         Ok(meta) if meta.is_dir() => Check::ok("state_dir", state_dir.display().to_string()),
@@ -442,7 +469,11 @@ fn check_model(path: &Path) -> Check {
             ),
         )
         .with_data(serde_json::to_value(&m).unwrap_or(serde_json::Value::Null)),
-        Err(e) => Check::fail("model", format_model_error(&e), "fix the model package; run `dlengine inspect -m <path>` for details"),
+        Err(e) => Check::fail(
+            "model",
+            format_model_error(&e),
+            "fix the model package; run `dlengine inspect -m <path>` for details",
+        ),
     }
 }
 

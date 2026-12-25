@@ -1,0 +1,917 @@
+//! Engine execution: inference runs, preprocessing and payload snapshots.
+
+use crate::decode::{self, Params as DecodeParams, RawOutputs};
+use crate::geom;
+use crate::manifest::{ColorFormat, Task};
+use crate::err::{CErr, CResult, Code};
+use crate::pb;
+use crate::shm::ReadError;
+use ort::value::DynValue;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+use super::{
+    CancelToken, Engine, MAX_RESPONSE_BYTES,
+    MAX_TOTAL_PAYLOAD_BYTES, ModelBinding, ModelSlot,
+    PreparedItem, PreparedRequest, ReplicaGuard,
+    STAGE_INFER, STAGE_PANIC_LOGGED, STAGE_POSTPROCESS,
+    STAGE_PREPROCESS, ShmLease, SlotLease,
+    bind_model, check_shm_static, check_wait_abort,
+    lock, log_panic, log_request_panic,
+    panic_payload_message, prepare_bound, release_occupancy,
+    reset_panic_log_marker, shm_read_error, stage_guard,
+    stage_name, validate_bound_request, with_scratch,
+};
+
+/// Execute a request against a registration snapshot. `lease` keeps the model in-flight for the
+/// caller's chosen lifetime (terminal response / Submit result).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_bound(
+    engine: &Arc<Engine>,
+    lease: &SlotLease,
+    req: &pb::InferRequest,
+    request_id: &str,
+    same_machine: bool,
+    check_request_id_len: bool,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+    start: Instant,
+) -> CResult<(pb::InferResult, ShmLease)> {
+    reset_panic_log_marker();
+    let slot = lease.slot().clone();
+    check_wait_abort(engine, cancel, deadline)?;
+    let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
+    let (prepared, shm_lease) = prepare_bound(engine, &slot, params, req, request_id, same_machine)?;
+    let result = engine.execute_prepared_queued(&slot, prepared, request_id, cancel, deadline, start)?;
+    Ok((result, shm_lease))
+}
+
+/// Legacy entry point (CLI): validates, binds the current registration, executes and returns the
+/// shm lease held until the response is sent.
+pub fn execute_prepared(
+    engine: &Arc<Engine>,
+    req: &pb::InferRequest,
+    request_id: &str,
+    same_machine: bool,
+    check_request_id_len: bool,
+    start: Instant,
+) -> CResult<(pb::InferResult, ShmLease)> {
+    let binding = bind_model(engine, &req.model_id);
+    match binding {
+        ModelBinding::Rejected(e) => Err(e),
+        ModelBinding::Lease(lease) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_bound(engine, &lease, req, request_id, same_machine, check_request_id_len, None, None, start)
+            })) {
+                Ok(r) => r,
+                Err(payload) => {
+                    log_request_panic(&lease.slot().model_id, request_id, payload.as_ref());
+                    Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_inference(
+    slot: &Arc<ModelSlot>,
+    guard: &ReplicaGuard,
+    engine: &Engine,
+    prepared: &PreparedRequest,
+    request_id: &str,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CResult<pb::InferResult> {
+    let start = Instant::now();
+    let manifest = &slot.manifest;
+    let pd = &manifest.profile_data;
+    let task = manifest.task;
+    let target_w = pd.input.width;
+    let target_h = pd.input.height;
+    let dst_color = pd.input.color_format;
+
+    let n_items = prepared.items.len();
+    let per_item_elems = 3usize
+        .checked_mul(target_h as usize)
+        .and_then(|v| v.checked_mul(target_w as usize));
+    let batch_fits = per_item_elems
+        .and_then(|p| p.checked_mul(n_items))
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|bytes| (bytes as u64) <= MAX_TOTAL_PAYLOAD_BYTES);
+    let batchable = slot.graph.batchable && n_items > 1 && batch_fits;
+
+    let mut preprocess_ns: u64 = 0;
+    let mut infer_ns: u64 = 0;
+    let mut postprocess_ns: u64 = 0;
+    let workers = preprocess_workers(n_items);
+    let results: Vec<pb::ItemResult> = if batchable {
+        let Some(per) = per_item_elems else {
+            return Err(CErr::new(Code::EngineUnavailable, "inference tensor size overflow"));
+        };
+        let Some(replica) = guard.replica() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        with_scratch(engine, replica, per * n_items, cancel, deadline, |buf| {
+            let t0 = Instant::now();
+            stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                preprocess_batch(
+                    &prepared.items,
+                    buf,
+                    per,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    request_id,
+                )
+            })?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let t0 = Instant::now();
+            let outs = run_session(guard, slot, request_id, buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let mapped = map_outputs(slot, &outs)?;
+            let t0 = Instant::now();
+            let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                decode_items(slot, &prepared.params, &mapped, &prepared.items, workers)
+            })?;
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            Ok::<Vec<pb::ItemResult>, CErr>(decoded)
+        })?
+    } else if batch_fits && n_items > 1 && workers > 1 {
+        // Not batch-inferable, but all per-item tensors fit the payload budget: preprocess
+        // every item in parallel up front, then run single-item inference sequentially and
+        // decode each window of outputs in parallel.
+        let Some(per) = per_item_elems else {
+            return Err(CErr::new(Code::EngineUnavailable, "inference tensor size overflow"));
+        };
+        let Some(replica) = guard.replica() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        with_scratch(engine, replica, per * n_items, cancel, deadline, |buf| {
+            let t0 = Instant::now();
+            stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                preprocess_batch(
+                    &prepared.items,
+                    buf,
+                    per,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    request_id,
+                )
+            })?;
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let mut results = Vec::with_capacity(n_items);
+            let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+            let mut err: Option<CErr> = None;
+            for i in 0..n_items {
+                let tensor = &buf[i * per..(i + 1) * per];
+                let t0 = Instant::now();
+                let outs = match run_session(
+                    guard,
+                    slot,
+                    request_id,
+                    tensor,
+                    &[1, 3, target_h as usize, target_w as usize],
+                ) {
+                    Ok(outs) => outs,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                };
+                infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                pending.push((i, outs));
+                if pending.len() == workers {
+                    let t0 = Instant::now();
+                    stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    })?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
+                let t0 = Instant::now();
+                stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                })?;
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok::<Vec<pb::ItemResult>, CErr>(results)
+        })?
+    } else {
+        // Reuse one tensor buffer across items instead of allocating per item. Apply the same
+        // 512 MiB canvas guard as preprocessing before allocating it.
+        let per = per_item_elems
+            .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
+            .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+        let Some(replica) = guard.replica() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        with_scratch(engine, replica, per, cancel, deadline, |scratch| {
+            let mut results = Vec::with_capacity(n_items);
+            let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+            let mut err: Option<CErr> = None;
+            for i in 0..n_items {
+                let item = &prepared.items[i];
+                let t0 = Instant::now();
+                let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+                let pre = geom::preprocess_for_profile_into(
+                    img,
+                    target_w,
+                    target_h,
+                    dst_color,
+                    task,
+                    Some((request_id, i)),
+                    scratch,
+                )
+                .map_err(|mut e| {
+                    e.item_index = Some(i as u32);
+                    e
+                });
+                preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                if let Err(e) = pre {
+                    err = Some(e);
+                    break;
+                }
+                let t0 = Instant::now();
+                let outs = match run_session(
+                    guard,
+                    slot,
+                    request_id,
+                    scratch,
+                    &[1, 3, target_h as usize, target_w as usize],
+                ) {
+                    Ok(outs) => outs,
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                };
+                infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                pending.push((i, outs));
+                if pending.len() == workers {
+                    let t0 = Instant::now();
+                    stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                    })?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    pending.clear();
+                }
+            }
+            if !pending.is_empty() {
+                let t0 = Instant::now();
+                stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(slot, &prepared.params, &prepared.items, &pending, workers, &mut results)
+                })?;
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            Ok::<Vec<pb::ItemResult>, CErr>(results)
+        })?
+    };
+    let total_ns = (start.elapsed().as_nanos() as u64)
+        .max(preprocess_ns.saturating_add(infer_ns).saturating_add(postprocess_ns));
+
+    let result = pb::InferResult {
+        results,
+        timing: Some(pb::InferTiming {
+            total_ns,
+            wait_ns: 0,
+            preprocess_ns,
+            infer_ns,
+            postprocess_ns,
+        }),
+    };
+    let size = prost::Message::encoded_len(&result);
+    if size > MAX_RESPONSE_BYTES {
+        return Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit"));
+    }
+    Ok(result)
+}
+
+/// Cached worker configuration resolved once per process: `VLENY_PREPROCESS_THREADS`
+/// (parsed, non-zero) and the available CPU parallelism.
+struct WorkerConfig {
+    configured: Option<usize>,
+    parallelism: usize,
+}
+
+fn worker_config() -> &'static WorkerConfig {
+    static CONFIG: std::sync::OnceLock<WorkerConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| WorkerConfig {
+        configured: std::env::var("VLENY_PREPROCESS_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0),
+        parallelism: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    })
+}
+
+/// Worker count for request-local preprocessing (`VLENY_PREPROCESS_THREADS`, default
+/// `min(available_parallelism, 4)`), clamped to `[1, n_items]`. The configuration is
+/// resolved once and cached for the lifetime of the process.
+pub(crate) fn preprocess_workers(n_items: usize) -> usize {
+    let cfg = worker_config();
+    preprocess_worker_count(n_items, cfg.configured, cfg.parallelism)
+}
+
+pub(crate) fn preprocess_worker_count(n_items: usize, configured: Option<usize>, parallelism: usize) -> usize {
+    let default = parallelism.clamp(1, 4);
+    let wanted = configured.unwrap_or(default).max(1);
+    wanted.min(n_items.max(1))
+}
+
+/// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
+/// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
+/// failing item index is returned, matching serial item order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preprocess_batch(
+    items: &[PreparedItem],
+    buf: &mut [f32],
+    per: usize,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    task: Task,
+    request_id: &str,
+) -> CResult<()> {
+    let n = items.len();
+    let workers = preprocess_workers(n);
+    if workers <= 1 {
+        for (i, item) in items.iter().enumerate() {
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            geom::preprocess_for_profile_into(
+                img,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                Some((request_id, i)),
+                &mut buf[i * per..(i + 1) * per],
+            )
+            .map_err(|mut e| {
+                e.item_index = Some(i as u32);
+                e
+            })?;
+        }
+        return Ok(());
+    }
+    let chunk_len = n.div_ceil(workers);
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest: &mut [f32] = buf;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk_len.min(n - start);
+            let (region, tail) = rest.split_at_mut(len * per);
+            rest = tail;
+            let items = &items[start..start + len];
+            handles.push(scope.spawn(move || -> Result<(), (usize, CErr)> {
+                for (k, item) in items.iter().enumerate() {
+                    let i = start + k;
+                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+                    geom::preprocess_for_profile_into(
+                        img,
+                        target_w,
+                        target_h,
+                        dst_color,
+                        task,
+                        Some((request_id, i)),
+                        &mut region[k * per..(k + 1) * per],
+                    )
+                    .map_err(|mut e| {
+                        e.item_index = Some(i as u32);
+                        (i, e)
+                    })?;
+                }
+                Ok(())
+            }));
+            start += len;
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push((usize::MAX, CErr::new(Code::EngineUnavailable, "preprocessing panicked"))),
+            }
+        }
+    });
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_item(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    batch_index: usize,
+    item: &PreparedItem,
+) -> CResult<pb::ItemResult> {
+    let pd = &slot.manifest.profile_data;
+    let out = decode::decode(
+        slot.manifest.task,
+        pd,
+        params,
+        outs,
+        batch_index,
+        item.orig_w,
+        item.orig_h,
+    )?;
+    Ok(item_result_from(out))
+}
+
+pub(crate) fn item_result_from(out: decode::ItemOutput) -> pb::ItemResult {
+    let mut detections = Vec::with_capacity(out.detections.len());
+    for d in out.detections {
+        detections.push(pb::Detection {
+            class_id: d.class_id,
+            label: d.label,
+            score: d.score,
+            bbox: d.bbox.map(|b| pb::BBox { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }),
+            mask_rle: d.mask_rle.unwrap_or_default(),
+            quad: d.quad.map(|q| pb::Quad {
+                x1: q[0],
+                y1: q[1],
+                x2: q[2],
+                y2: q[3],
+                x3: q[4],
+                y3: q[5],
+                x4: q[6],
+                y4: q[7],
+            }),
+            keypoints: d
+                .keypoints
+                .into_iter()
+                .map(|k| pb::Keypoint { name: k.name, x: k.x, y: k.y, visibility: k.visibility })
+                .collect(),
+        });
+    }
+    pb::ItemResult {
+        detections,
+        scores: out
+            .scores
+            .into_iter()
+            .map(|s| pb::ClassScore { class_id: s.class_id, label: s.label, score: s.score })
+            .collect(),
+    }
+}
+
+/// Run `f` over indices `0..n`, split across up to `workers` threads, storing each result
+/// in a preallocated slot. A panic in a worker is re-raised on the caller's thread after all
+/// workers have joined, matching serial panic propagation.
+pub(crate) fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<Option<T>> {
+    let workers = workers.min(n).max(1);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    if workers <= 1 {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = Some(f(i));
+        }
+        return slots;
+    }
+    let chunk_len = n.div_ceil(workers);
+    let f = &f;
+    let mut panic_payload = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut rest: &mut [Option<T>] = &mut slots;
+        let mut start = 0usize;
+        while start < n {
+            let len = chunk_len.min(n - start);
+            let (region, tail) = rest.split_at_mut(len);
+            rest = tail;
+            handles.push(scope.spawn(move || {
+                for (k, slot) in region.iter_mut().enumerate() {
+                    *slot = Some(f(start + k));
+                }
+            }));
+            start += len;
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                if panic_payload.is_none() {
+                    panic_payload = Some(payload);
+                }
+            }
+        }
+    });
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+    slots
+}
+
+/// Decode every item from shared outputs, across up to `workers` threads. Results are
+/// returned in item order; on failure the error of the lowest failing item index is
+/// returned, matching serial order.
+pub(crate) fn decode_items(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    items: &[PreparedItem],
+    workers: usize,
+) -> CResult<Vec<pb::ItemResult>> {
+    decode_items_offset(slot, params, outs, items, 0, workers)
+}
+
+/// Decode `items` from shared batch outputs starting at batch index `offset` (used by
+/// cross-request batches where each member owns the slice `[offset, offset + items.len())`).
+pub(crate) fn decode_items_offset(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    outs: &RawOutputs<'_>,
+    items: &[PreparedItem],
+    offset: usize,
+    workers: usize,
+) -> CResult<Vec<pb::ItemResult>> {
+    let n = items.len();
+    let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, offset + i, &items[i]));
+    let mut results = Vec::with_capacity(n);
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    for (i, r) in slots.into_iter().enumerate() {
+        match r {
+            Some(Ok(v)) => results.push(v),
+            Some(Err(e)) => errors.push((i, e)),
+            None => errors.push((i, CErr::new(Code::EngineUnavailable, "postprocessing panicked"))),
+        }
+    }
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    Ok(results)
+}
+
+/// Decode a window of individually inferred items in parallel and append the results to
+/// `out` in item order. On failure the error of the lowest failing item index in the
+/// window is returned, matching serial order.
+pub(crate) fn decode_window_into(
+    slot: &ModelSlot,
+    params: &DecodeParams,
+    items: &[PreparedItem],
+    pending: &[(usize, RawSessionOutputs)],
+    workers: usize,
+    out: &mut Vec<pb::ItemResult>,
+) -> CResult<()> {
+    let slots = parallel_map_slots(pending.len(), workers, |k| {
+        let (i, outs) = &pending[k];
+        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i]))
+    });
+    let mut results = Vec::with_capacity(pending.len());
+    let mut errors: Vec<(usize, CErr)> = Vec::new();
+    for ((i, _), r) in pending.iter().zip(slots) {
+        match r {
+            Some(Ok(v)) => results.push(v),
+            Some(Err(e)) => errors.push((*i, e)),
+            None => errors.push((*i, CErr::new(Code::EngineUnavailable, "postprocessing panicked"))),
+        }
+    }
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
+    }
+    out.extend(results);
+    Ok(())
+}
+
+pub(crate) fn run_session(
+    guard: &ReplicaGuard,
+    slot: &ModelSlot,
+    request_id: &str,
+    input: &[f32],
+    shape: &[usize],
+) -> CResult<RawSessionOutputs> {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(backend) = guard.backend() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        let mut backend = lock(backend);
+        backend.run(input, shape)
+    }));
+    match res {
+        Ok(r) => r,
+        Err(payload) => {
+            // The session state is unknown after a panic: mark the replica so the guard drops
+            // and discards it instead of reusing it for later requests.
+            if let Some(replica) = guard.replica() {
+                replica.mark_unhealthy();
+            }
+            log_panic(&slot.model_id, request_id, stage_name(STAGE_INFER), panic_payload_message(payload.as_ref()));
+            STAGE_PANIC_LOGGED.with(|f| f.set(true));
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+        }
+    }
+}
+
+type RawSessionOutputs = Vec<(String, DynValue)>;
+
+/// Borrow tensor data from the still-alive session outputs into `RawOutputs`.
+pub(crate) fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {
+    let mut map = RawOutputs::new();
+    for b in &slot.manifest.outputs {
+        if let Some((_, value)) = outs.iter().find(|(name, _)| *name == b.name) {
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| {
+                    CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name))
+                })?;
+            let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+            map.insert(b.role.clone(), (shape, Cow::Borrowed(data)));
+        }
+    }
+    Ok(map)
+}
+
+// ---------------------------------------------------------------------------
+// Submit / Collect support
+// ---------------------------------------------------------------------------
+
+pub enum SnapshotStorage {
+    Pixels(Vec<u8>),
+    Encoded { data: Vec<u8>, format: Option<i32> },
+    /// Valid shm reference whose slot bytes are read once validation passes.
+    PendingShm(pb::ShmSlot),
+    /// Placeholder: the item must be rejected with this error (already determined at Submit time).
+    Reject(CErr),
+}
+
+pub struct SnapshotItem {
+    pub frame: Option<pb::Frame>,
+    pub storage: SnapshotStorage,
+}
+
+pub struct PayloadSnapshot {
+    pub items: Vec<SnapshotItem>,
+}
+
+impl PayloadSnapshot {
+    /// Total in-memory payload bytes held by this snapshot.
+    pub fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for it in &self.items {
+            let n = match &it.storage {
+                SnapshotStorage::Pixels(p) => p.len(),
+                SnapshotStorage::Encoded { data, .. } => data.len(),
+                SnapshotStorage::PendingShm(s) => s.data_size as usize,
+                SnapshotStorage::Reject(_) => 0,
+            };
+            total = total.saturating_add(n);
+        }
+        total
+    }
+}
+
+/// Snapshot payload bytes synchronously before `SubmitResponse` (§3.5 / §3.8): inline pixels
+/// and encoded payloads are moved out of the request without copying; shm slots are validated,
+/// their seq committed and occupancy taken and released within this call after the bytes are
+/// read. Validation errors belonging to individual items are kept per item and reported later
+/// as terminal results.
+pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
+    let mut items: Vec<SnapshotItem> = Vec::with_capacity(req.items.len());
+    let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
+    let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
+    let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut has_reject = false;
+    for (idx, item) in req.items.into_iter().enumerate() {
+        let frame = item.frame;
+        let payload = match item.payload {
+            Some(p) => p,
+            None => {
+                has_reject = true;
+                items.push(SnapshotItem {
+                    frame,
+                    storage: SnapshotStorage::Reject(CErr::input_item(idx as u32, "payload not set")),
+                });
+                continue;
+            }
+        };
+        match payload.storage {
+            None => {
+                has_reject = true;
+                items.push(SnapshotItem {
+                    frame,
+                    storage: SnapshotStorage::Reject(CErr::input_item(
+                        idx as u32,
+                        "payload.storage is not set",
+                    )),
+                });
+            }
+            Some(pb::pixel_payload::Storage::Pixels(p)) => items.push(SnapshotItem {
+                frame,
+                storage: SnapshotStorage::Pixels(p),
+            }),
+            Some(pb::pixel_payload::Storage::Encoded(e)) => {
+                items.push(SnapshotItem { frame, storage: SnapshotStorage::Encoded { data: e.data, format: e.format } })
+            }
+            Some(pb::pixel_payload::Storage::Shm(s)) => {
+                let err = if !same_machine {
+                    Some(CErr::input_item(idx as u32, "shm requires same-machine connection"))
+                } else if s.session_id.is_empty() {
+                    Some(CErr::input_item(idx as u32, "unknown shm session"))
+                } else if !seen_identity.insert((s.session_id.clone(), s.pool_name.clone(), s.slot_index)) {
+                    Some(CErr::input_item(idx as u32, "duplicate shm slot reference"))
+                } else if !seen_physical.insert((s.pool_name.clone(), s.slot_index)) {
+                    Some(CErr::input_item(idx as u32, "duplicate physical shm slot"))
+                } else {
+                    None
+                };
+                if let Some(e) = err {
+                    has_reject = true;
+                    items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(e) });
+                } else {
+                    shm_pending.push((idx, s.clone()));
+                    items.push(SnapshotItem { frame, storage: SnapshotStorage::PendingShm(s) });
+                }
+            }
+        }
+    }
+    if !shm_pending.is_empty() {
+        let mut reg = lock(&engine.shm);
+        reg.expire();
+        let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
+        if !has_reject {
+            // Static checks per item in item order; a bad item still lets later valid shm items be
+            // read and released before SubmitResponse so no slot occupancy leaks.
+            let mut valid: Vec<(usize, pb::ShmSlot)> = Vec::new();
+            for (idx, s) in &shm_pending {
+                match check_shm_static(&reg, s, *idx as u32) {
+                    Ok(()) => valid.push((*idx, s.clone())),
+                    Err(e) => {
+                        item_err.insert(*idx, e);
+                    }
+                }
+            }
+            // seq then occupancy across all valid slots before any mutation.
+            let mut seq_ok = true;
+            for (idx, s) in &valid {
+                let Some(sess) = reg.sessions.get(&s.session_id) else {
+                    item_err.insert(
+                        *idx,
+                        CErr::input_item(*idx as u32, "unknown or expired shm session"),
+                    );
+                    seq_ok = false;
+                    break;
+                };
+                let Some(pool) = sess.pools.get(&s.pool_name) else {
+                    item_err.insert(
+                        *idx,
+                        CErr::input_item(*idx as u32, "pool is not registered in session"),
+                    );
+                    seq_ok = false;
+                    break;
+                };
+                let si = s.slot_index as usize;
+                if s.seq == 0 || s.seq <= pool.committed[si] {
+                    item_err.insert(*idx, CErr::input_item(*idx as u32, "stale shm seq"));
+                    seq_ok = false;
+                    break;
+                }
+            }
+            let mut occ_ok = seq_ok;
+            if seq_ok {
+                for (idx, s) in &valid {
+                    let Some(sess) = reg.sessions.get(&s.session_id) else {
+                        item_err.insert(
+                            *idx,
+                            CErr::input_item(*idx as u32, "unknown or expired shm session"),
+                        );
+                        occ_ok = false;
+                        break;
+                    };
+                    let Some(pool) = sess.pools.get(&s.pool_name) else {
+                        item_err.insert(
+                            *idx,
+                            CErr::input_item(*idx as u32, "pool is not registered in session"),
+                        );
+                        occ_ok = false;
+                        break;
+                    };
+                    let si = s.slot_index as usize;
+                    if pool.occupied[si] {
+                        item_err.insert(
+                            *idx,
+                            CErr::new(Code::EngineUnavailable, "shm slot occupied").with_item(*idx as u32),
+                        );
+                        occ_ok = false;
+                        break;
+                    }
+                }
+            }
+            if occ_ok {
+                // Commit seq for all referenced slots (persists even if a read fails) and take
+                // occupancy for the read; occupancy is released before SubmitResponse.
+                for (_, s) in &valid {
+                    let Some(sess) = reg.sessions.get_mut(&s.session_id) else { continue };
+                    let Some(pool) = sess.pools.get_mut(&s.pool_name) else { continue };
+                    let si = s.slot_index as usize;
+                    pool.committed[si] = s.seq;
+                    pool.occupied[si] = true;
+                }
+                let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+                for (_, s) in &valid {
+                    per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
+                }
+                for sess_id in per_session.keys() {
+                    if let Some(sess) = reg.sessions.get_mut(sess_id) {
+                        sess.in_use.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let mut reads: Vec<(usize, Result<Vec<u8>, ReadError>)> = Vec::new();
+                for (idx, s) in &valid {
+                    let Some(sess) = reg.sessions.get(&s.session_id) else {
+                        item_err.insert(
+                            *idx,
+                            CErr::input_item(*idx as u32, "unknown or expired shm session"),
+                        );
+                        continue;
+                    };
+                    let Some(pool) = sess.pools.get(&s.pool_name) else {
+                        item_err.insert(
+                            *idx,
+                            CErr::input_item(*idx as u32, "pool is not registered in session"),
+                        );
+                        continue;
+                    };
+                    let mut data = Vec::new();
+                    let r = usize::try_from(s.slot_index as u64 * pool.slot_size)
+                        .map_err(|_| ReadError::OutOfRange)
+                        .and_then(|start| {
+                            pool.mapped
+                                .read_into_detailed(start, s.data_size as usize, &mut data)
+                                .map(|()| data)
+                        });
+                    reads.push((*idx, r));
+                }
+                let released: Vec<(String, Vec<(String, u32)>)> = per_session.into_iter().collect();
+                release_occupancy(&mut reg, &released);
+                reg.expire();
+                for (idx, r) in reads {
+                    match r {
+                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data),
+                        Err(e) => {
+                            item_err.insert(idx, shm_read_error(idx as u32, e));
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, e) in item_err {
+            items[idx].storage = SnapshotStorage::Reject(e);
+        }
+    }
+    PayloadSnapshot { items }
+}
+
+/// Convert a snapshot to an InferRequest; rejected items become empty items whose error is
+/// carried via `rejections`.
+pub fn snapshot_to_request(
+    model_id: &str,
+    sha256: Option<String>,
+    request_id: Option<String>,
+    params: Vec<pb::Param>,
+    snap: PayloadSnapshot,
+) -> (pb::InferRequest, BTreeMap<usize, CErr>) {
+    let mut rejections: BTreeMap<usize, CErr> = BTreeMap::new();
+    let items = snap
+        .items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, it)| {
+            let payload = match it.storage {
+                SnapshotStorage::Pixels(p) => Some(pb::PixelPayload {
+                    storage: Some(pb::pixel_payload::Storage::Pixels(p)),
+                }),
+                SnapshotStorage::Encoded { data, format } => Some(pb::PixelPayload {
+                    storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format })),
+                }),
+                SnapshotStorage::PendingShm(_) => None,
+                SnapshotStorage::Reject(e) => {
+                    rejections.insert(idx, e);
+                    None
+                }
+            };
+            pb::InferItem { frame: it.frame, payload }
+        })
+        .collect();
+    (
+        pb::InferRequest {
+            model_id: model_id.to_string(),
+            sha256,
+            request_id,
+            params,
+            items,
+        },
+        rejections,
+    )
+}

@@ -411,7 +411,10 @@ mod tests {
                     vram_bytes: 0,
                     state: pb::ModelState::Error as i32,
                     profile_version: "1.0".into(),
-                    last_error: Some(pb::ModelFailure { reason: pb::ModelFailureReason::Backend as i32, message: "boom".into() }),
+                    last_error: Some(pb::ModelFailure {
+                        reason: pb::ModelFailureReason::Backend as i32,
+                        message: "boom".into(),
+                    }),
                 },
             ],
             supported_image_formats: vec![],

@@ -113,7 +113,9 @@ pub fn ort_available() -> bool {
 macro_rules! require_ort {
     () => {
         if !$crate::support::ort_available() {
-            eprintln!("SKIP: ONNX Runtime library not found (set VLENY_ORT_DYLIB_PATH or populate the local ORT cache)");
+            eprintln!(
+                "SKIP: ONNX Runtime library not found (set VLENY_ORT_DYLIB_PATH or populate the local ORT cache)"
+            );
             return;
         }
     };
@@ -359,7 +361,12 @@ pub fn dyn_det_onnx() -> Vec<u8> {
         }
     }
 
-    fn node(op: &str, inputs: &[&str], outputs: &[&str], attributes: Vec<onnx_pb::AttributeProto>) -> onnx_pb::NodeProto {
+    fn node(
+        op: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        attributes: Vec<onnx_pb::AttributeProto>,
+    ) -> onnx_pb::NodeProto {
         onnx_pb::NodeProto {
             input: inputs.iter().map(|s| s.to_string()).collect(),
             output: outputs.iter().map(|s| s.to_string()).collect(),
@@ -434,14 +441,25 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 pub fn det_manifest(sha: &str) -> String {
     format!(
-        r#"{{"bindings":{{"inputs":[{{"name":"images","role":"image"}}],"outputs":[{{"name":"output0","role":"detections"}}]}},"family":"yolov8","manifest_version":"1.0","model":{{"file":"model.onnx","format":"onnx","sha256":"{sha}"}},"profile_data":{{"input":{{"color_format":"RGB","height":64,"width":64}},"labels":["cat","dog"]}},"profile_version":"1.0","task_type":"detection"}}"#
+        concat!(
+            r#"{{"bindings":{{"inputs":[{{"name":"images","role":"image"}}],"outputs":[{{"name":"output0","role":"d"#,
+            r#"etections"}}]}},"family":"yolov8","manifest_version":"1.0","model":{{"file":"model.onnx","format":"o"#,
+            r#"nnx","sha256":""#,
+            "{sha}\"",
+            r#"}},"profile_data":{{"input":{{"color_format":"RGB","height":64,"width":64}},"labels":["cat","dog"]}}"#,
+            r#","profile_version":"1.0","task_type":"detection"}}"#
+        ),
+        sha = sha
     )
 }
 
 /// Build a `.vlenym` ZIP from a model.onnx and a manifest.json.
 /// `onnx_method` controls the compression method of `model.onnx`; manifest is stored.
 pub fn build_package(onnx: &[u8], manifest: &str, onnx_method: CompressionMethod) -> Vec<u8> {
-    build_package_entries(&[("model.onnx", onnx, onnx_method), ("manifest.json", manifest.as_bytes(), CompressionMethod::Stored)])
+    build_package_entries(&[
+        ("model.onnx", onnx, onnx_method),
+        ("manifest.json", manifest.as_bytes(), CompressionMethod::Stored),
+    ])
 }
 
 pub fn build_package_entries(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
@@ -522,7 +540,10 @@ pub fn encoded_item(data: Vec<u8>, format: Option<pb::ImageFormat>) -> pb::Infer
     pb::InferItem {
         frame: None,
         payload: Some(pb::PixelPayload {
-            storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format: format.map(|f| f as i32) })),
+            storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage {
+                data,
+                format: format.map(|f| f as i32),
+            })),
         }),
     }
 }
@@ -622,7 +643,11 @@ pub async fn load_model_path(client: &mut Client, model_id: &str, path: &str) ->
     client.load_model(stream_of(vec![load_req_path(model_id, path)])).await.map(|r| r.into_inner())
 }
 
-pub async fn load_model_bytes(client: &mut Client, model_id: &str, data: &[u8]) -> Result<pb::LoadModelResponse, Status> {
+pub async fn load_model_bytes(
+    client: &mut Client,
+    model_id: &str,
+    data: &[u8],
+) -> Result<pb::LoadModelResponse, Status> {
     load_model_chunks(client, model_id, data, engine::MAX_PACKAGE_CHUNK_BYTES).await
 }
 

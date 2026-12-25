@@ -83,8 +83,18 @@ async fn concurrent_requests_batch_and_match_solo_results() {
         r.params = params;
         r
     };
-    let solo_a = unpack_ok(c.infer(req("solo-a", items[0].clone(), vec![param_number("conf_threshold", 0.1)])).await.unwrap().into_inner());
-    let solo_b = unpack_ok(c.infer(req("solo-b", items[1].clone(), vec![param_number("conf_threshold", 0.9)])).await.unwrap().into_inner());
+    let solo_a = unpack_ok(
+        c.infer(req("solo-a", items[0].clone(), vec![param_number("conf_threshold", 0.1)]))
+            .await
+            .unwrap()
+            .into_inner(),
+    );
+    let solo_b = unpack_ok(
+        c.infer(req("solo-b", items[1].clone(), vec![param_number("conf_threshold", 0.9)]))
+            .await
+            .unwrap()
+            .into_inner(),
+    );
     assert_eq!(srv.engine.batch_executions.load(Ordering::Relaxed), 0);
 
     let guards = hold_all_replicas(&srv, &slot);
@@ -92,7 +102,11 @@ async fn concurrent_requests_batch_and_match_solo_results() {
     let mut tasks = Vec::new();
     for (i, item) in [items[0].clone(), items[1].clone()].into_iter().enumerate() {
         let mut client = srv.client().await;
-        let params = if i == 0 { vec![param_number("conf_threshold", 0.1)] } else { vec![param_number("conf_threshold", 0.9)] };
+        let params = if i == 0 {
+            vec![param_number("conf_threshold", 0.1)]
+        } else {
+            vec![param_number("conf_threshold", 0.9)]
+        };
         let id = format!("batched-{i}");
         tasks.push(tokio::spawn(async move {
             let out = client.infer(req(&id, item, params)).await.expect("infer").into_inner();

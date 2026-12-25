@@ -850,7 +850,9 @@ impl InferenceService for DlService {
                 extra,
                 engine::MAX_GLOBAL_COLLECTION_PENDING_BYTES,
             ) {
-                return Err(CErr::new(Code::EngineUnavailable, "collection pending payload capacity reached").to_status(""));
+                return Err(
+                    CErr::new(Code::EngineUnavailable, "collection pending payload capacity reached").to_status(""),
+                );
             }
             budget.bytes = actual;
         } else if actual < budget.bytes {

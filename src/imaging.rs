@@ -355,7 +355,13 @@ pub fn apply_orientation(
 
 // ---------- Shared pixel helpers ----------
 
-fn strip_alpha(data: &[u8], channels_in: usize, channels_out: usize, width: u32, height: u32) -> Result<Vec<u8>, ImgError> {
+fn strip_alpha(
+    data: &[u8],
+    channels_in: usize,
+    channels_out: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ImgError> {
     let expected_in = expected_len(width, height, channels_in)?;
     if data.len() != expected_in {
         return Err(decode_failed("decoder pixel buffer size mismatch"));
@@ -681,7 +687,10 @@ fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, ImgError> {
         .set_max_width(MAX_DECODED_DIM as usize)
         .set_max_height(MAX_DECODED_DIM as usize)
         .jpeg_set_out_colorspace(out_cs);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(zune_jpeg::zune_core::bytestream::ZCursor::new(data), options);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(
+        zune_jpeg::zune_core::bytestream::ZCursor::new(data),
+        options,
+    );
     dec.decode_headers()
         .map_err(|e| ImgError::DecodeFailed(format!("jpeg header: {e}")))?;
     let (w, h) = dec
@@ -1331,7 +1340,9 @@ fn tiff_planar_config(dec: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Result
     Ok(())
 }
 
-fn tiff_inference_prepare(dec: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Result<(u32, u32, ColorFormat), ImgError> {
+fn tiff_inference_prepare(
+    dec: &mut tiff::decoder::Decoder<Cursor<&[u8]>>,
+) -> Result<(u32, u32, ColorFormat), ImgError> {
     if dec.more_images() {
         return Err(unsupported("multi-page TIFF is not supported"));
     }

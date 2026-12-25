@@ -99,7 +99,11 @@ fn vi_tensor(name: &str, dims: &[i64], dynamic_batch: bool) -> onnx_pb::ValueInf
     }
 }
 
-fn tensor(name: &str, data_location: Option<i32>, external_data: Vec<onnx_pb::StringStringEntryProto>) -> onnx_pb::TensorProto {
+fn tensor(
+    name: &str,
+    data_location: Option<i32>,
+    external_data: Vec<onnx_pb::StringStringEntryProto>,
+) -> onnx_pb::TensorProto {
     onnx_pb::TensorProto {
         dims: vec![1],
         data_type: Some(1),
