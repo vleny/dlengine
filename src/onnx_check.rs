@@ -931,6 +931,13 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
     parse_onnx_buf(data, manifest)
 }
 
+/// Decode and validate a model from a file without loading it into memory. Initializer
+/// `raw_data` payloads are skipped, not copied. I/O failures are returned as `Err`.
+pub fn parse_onnx_file(path: &Path, manifest: &Manifest) -> io::Result<CResult<GraphInfo>> {
+    let (graph, _hasher) = parse_onnx_file_hashed(path, manifest)?;
+    Ok(graph)
+}
+
 /// Metadata extracted from an ONNX model without decoding weight payloads or validating against
 /// a manifest. Used by `dlengine pack` to preset manifest fields from the model itself.
 #[derive(Debug, Clone, Default)]
@@ -1183,6 +1190,12 @@ pub struct ParsedOnnxFile {
 /// Initializer `raw_data` payloads are hashed but never copied into memory. I/O failures are
 /// returned as `Err`; graph validation failures are returned in `ParsedOnnxFile::graph`.
 pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Result<ParsedOnnxFile> {
+    let (graph, hasher) = parse_onnx_file_hashed(path, manifest)?;
+    let sha256 = hex::encode(hasher.finalize());
+    Ok(ParsedOnnxFile { graph, sha256 })
+}
+
+fn parse_onnx_file_hashed(path: &Path, manifest: &Manifest) -> io::Result<(CResult<GraphInfo>, Sha256)> {
     let mut reader = HashingFileBuf::open(path)?;
     let graph = parse_onnx_buf(&mut reader, manifest);
     if let Some(e) = reader.error.take() {
@@ -1196,8 +1209,7 @@ pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Resu
             return Err(e);
         }
     }
-    let sha256 = hex::encode(reader.hasher.finalize());
-    Ok(ParsedOnnxFile { graph, sha256 })
+    Ok((graph, reader.hasher))
 }
 
 /// Stream a file through SHA-256 in fixed-size chunks (constant memory).

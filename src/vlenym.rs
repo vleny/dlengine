@@ -2,7 +2,8 @@ use crate::err::{CErr, Code, CResult};
 use crate::manifest::{Manifest, Shell};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Read, Seek, Write};
+use std::path::Path;
 use zip::CompressionMethod;
 
 /// Upper bound for `model.onnx` after decompression (matches the README contract).
@@ -149,6 +150,22 @@ impl Container<Cursor<Vec<u8>>> {
     }
 }
 
+impl<R: Read + Seek> Container<R> {
+    /// LoadModel path over an already-opened archive or seekable reader (e.g. a `File`): strict
+    /// container validation (entry list, methods, encryption, symlink, declared sizes,
+    /// `model.onnx` must be ZSTD).
+    pub fn open_reader(reader: R) -> CResult<Self> {
+        Self::open_archive(open_zip(reader)?)
+    }
+
+    /// InspectModel path over an already-opened archive or seekable reader (e.g. a `File`): entry
+    /// list and §2 path rules only, reading the ZIP central directory without loading the whole
+    /// package into memory.
+    pub fn open_inspect_reader(reader: R) -> CResult<Self> {
+        Self::open_inspect_archive(open_zip(reader)?)
+    }
+}
+
 fn open_zip<R: Read + Seek>(reader: R) -> CResult<zip::ZipArchive<R>> {
     zip::ZipArchive::new(reader)
         .map_err(|e| CErr::package("package", format!("not a valid ZIP archive: {e}")))
@@ -289,7 +306,13 @@ pub struct InspectedPackage {
 
 /// InspectModel: manifest only, profile resolution only (no profile_data / graph validation).
 pub fn inspect_package(data: Vec<u8>) -> CResult<InspectedPackage> {
-    let mut c = Container::open_inspect(data)?;
+    inspect_package_reader(Cursor::new(data))
+}
+
+/// InspectModel over any seekable source (e.g. a `File`): reads only the ZIP central directory
+/// and `manifest.json`, so memory use is independent of the package size.
+pub fn inspect_package_reader<R: Read + Seek>(reader: R) -> CResult<InspectedPackage> {
+    let mut c = Container::open_inspect_reader(reader)?;
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| {
@@ -331,11 +354,7 @@ pub fn validate_package_with_sha(data: &[u8], onnx_sha256: &str) -> CResult<()> 
     load_package_impl(open_zip(Cursor::new(data))?, Some(onnx_sha256)).map(|_| ())
 }
 
-fn load_package_impl<R: Read + Seek>(
-    archive: zip::ZipArchive<R>,
-    known_onnx_sha256: Option<&str>,
-) -> CResult<LoadedPackage> {
-    let mut c = Container::open_archive(archive)?;
+fn read_validated_manifest<R: Read + Seek>(c: &mut Container<R>) -> CResult<Manifest> {
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| {
@@ -350,11 +369,19 @@ fn load_package_impl<R: Read + Seek>(
     let shell = crate::manifest::parse_shell(&v)?;
     let task = crate::manifest::resolve_profile(&shell)?;
     let manifest = crate::manifest::validate_profile(&shell, task)?;
-
     // model.sha256 entry must exist according to model.file and be "model.onnx"
     if manifest.model_file != "model.onnx" {
         return Err(CErr::package("model.file", "model.file must be \"model.onnx\""));
     }
+    Ok(manifest)
+}
+
+fn load_package_impl<R: Read + Seek>(
+    archive: zip::ZipArchive<R>,
+    known_onnx_sha256: Option<&str>,
+) -> CResult<LoadedPackage> {
+    let mut c = Container::open_archive(archive)?;
+    let manifest = read_validated_manifest(&mut c)?;
     let model_onnx = c
         .read_entry_limited("model.onnx", Some(MAX_ONNX_BYTES))
         .map_err(|e| {
@@ -388,5 +415,75 @@ fn load_package_impl<R: Read + Seek>(
 
     let graph = onnx_check::parse_onnx(&model_onnx, &manifest)?;
     Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
+}
+
+pub struct StreamedPackage {
+    pub manifest: Manifest,
+    pub graph: GraphInfo,
+    pub model_sha256: String,
+}
+
+fn onnx_decompress_zip_error(e: &zip::result::ZipError) -> CErr {
+    if is_oom_zip(e) {
+        CErr::new(Code::EngineUnavailable, "out of memory decompressing model.onnx")
+    } else {
+        CErr::package("package", format!("cannot decompress model.onnx: {e}"))
+    }
+}
+
+/// LoadModel path over an already-opened seekable source (e.g. a `File`): same container,
+/// manifest and `model.sha256` checks as [`load_package`], but `model.onnx` is decompressed in
+/// fixed-size chunks into `dest` while its SHA-256 is computed, then the ONNX graph is decoded
+/// from the written file. Neither the package nor the full model is held in memory.
+pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<StreamedPackage> {
+    let mut c = Container::open_reader(reader)?;
+    let manifest = read_validated_manifest(&mut c)?;
+    let idx = lookup_entry(&c.entries, "model.onnx")
+        .map(|m| m.index)
+        .ok_or_else(|| CErr::package("package", "missing required entry `model.onnx`"))?;
+    let persist_err = |e: std::io::Error| {
+        CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}"))
+    };
+    let mut out = std::fs::File::create(dest).map_err(persist_err)?;
+    let mut hasher = Sha256::new();
+    {
+        let mut f = c.archive.by_index(idx).map_err(|e| onnx_decompress_zip_error(&e))?;
+        if f.size() > MAX_ONNX_BYTES {
+            return Err(CErr::package("package", "model.onnx is too large"));
+        }
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = f.read(&mut buf).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::OutOfMemory {
+                    CErr::new(Code::EngineUnavailable, "out of memory decompressing model.onnx")
+                } else {
+                    CErr::package("package", format!("cannot decompress model.onnx: i/o error: {e}"))
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_ONNX_BYTES {
+                return Err(CErr::package("package", "model.onnx is too large"));
+            }
+            out.write_all(&buf[..n]).map_err(persist_err)?;
+            hasher.update(&buf[..n]);
+        }
+    }
+    out.sync_all().map_err(persist_err)?;
+    drop(out);
+    drop(c);
+    let digest = hex::encode(hasher.finalize());
+    if digest != manifest.model_sha256 {
+        return Err(CErr::package(
+            "model.sha256",
+            format!("model.sha256 mismatch: manifest {}, actual {digest}", manifest.model_sha256),
+        ));
+    }
+    let graph = onnx_check::parse_onnx_file(dest, &manifest)
+        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("cannot read written model.onnx: {e}")))??;
+    Ok(StreamedPackage { manifest, graph, model_sha256: digest })
 }
 
