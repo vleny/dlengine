@@ -300,6 +300,7 @@ impl Engine {
                     cv: Condvar::new(),
                     in_flight: AtomicUsize::new(0),
                     last_used: AtomicU64::new(lru_now()),
+                    wait_events: Mutex::new(BTreeMap::new()),
                 })
             };
 
@@ -429,6 +430,7 @@ impl Engine {
                 cv: Condvar::new(),
                 in_flight: AtomicUsize::new(0),
                 last_used: AtomicU64::new(lru_now()),
+                wait_events: Mutex::new(BTreeMap::new()),
             });
             write_lock(&self.models).insert(model_id, slot);
         }
@@ -493,7 +495,7 @@ impl Engine {
         self.shutdown_notify.notify_waiters();
         let slots: Vec<Arc<ModelSlot>> = read_lock(&self.models).values().cloned().collect();
         for slot in slots {
-            slot.cv.notify_all();
+            slot.notify_waiters();
         }
         let colls: Vec<Arc<CollectionSlot>> = lock(&self.collections).values().cloned().collect();
         for c in colls {
@@ -566,7 +568,7 @@ impl Engine {
             if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
                 inner.unloaded = true;
-                slot.cv.notify_all();
+                slot.notify_waiters();
             }
             removed
         };
@@ -576,7 +578,7 @@ impl Engine {
             // resurrect an explicitly unloaded model. In-flight requests keep reading the
             // private copy from `persist_dir`; the directory itself is deleted once idle.
             let _ = std::fs::remove_file(slot.persist_dir.join("meta.json"));
-            slot.cv.notify_all();
+            slot.notify_waiters();
             self.cleanup_unloaded_if_idle(&slot);
         }
         Ok(())
@@ -617,7 +619,7 @@ impl Engine {
             }
         }
         let _ = std::fs::remove_dir_all(&slot.persist_dir);
-        slot.cv.notify_all();
+        slot.notify_waiters();
     }
 
     pub fn register_model(self: &Arc<Self>, model_id: &str, source: SourceInput) -> CResult<ModelResponse> {
@@ -760,6 +762,7 @@ impl Engine {
             cv: Condvar::new(),
             in_flight: AtomicUsize::new(0),
             last_used: AtomicU64::new(lru_now()),
+            wait_events: Mutex::new(BTreeMap::new()),
         });
         let resp = make_model_response(&slot);
         {

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use super::{
-    Backend, CancelToken, Engine, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot, PreparedRequest,
+    Backend, CancelToken, Engine, MAX_EVENT_WAIT, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot,
+    PreparedRequest, WaiterEvent,
     STAGE_POSTPROCESS, STAGE_PREPROCESS, check_wait_abort, decode_items_offset, lock, map_outputs, preprocess_batch,
     preprocess_workers, run_inference, run_session, stage_guard, wait_budget,
 };
@@ -70,13 +71,35 @@ struct WaiterGuard {
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
+        let next_head: Option<u64>;
         {
             let mut inner = lock(&self.slot.inner);
             inner.waiters.retain(|w| w.seq != self.seq);
             inner.batch_entries.retain(|e| e.waiter.seq != self.seq);
+            next_head = queue_head_seq(&inner.waiters, Instant::now());
         }
-        self.slot.cv.notify_all();
+        lock(&self.slot.wait_events).remove(&self.seq);
+        // Removing a waiter may change the queue head: wake the new head's single waiter.
+        if let Some(seq) = next_head {
+            self.slot.notify_waiter(seq);
+        }
     }
+}
+
+/// Sequence number of the highest-priority waiter in `waiters`, or `None` when empty.
+pub(crate) fn queue_head_seq(waiters: &[Waiter], now: Instant) -> Option<u64> {
+    waiters
+        .iter()
+        .min_by(|a, b| {
+            if waiter_precedes(a, b, now) {
+                std::cmp::Ordering::Less
+            } else if waiter_precedes(b, a, now) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .map(|w| w.seq)
 }
 
 /// A request waiting in the replica queue of a dynamic-batch model. The queue head claims its
@@ -307,7 +330,14 @@ impl Drop for ReplicaGuard {
         *lock(&replica.idle_since) = Some(Instant::now());
         replica.busy.store(false, Ordering::SeqCst);
         drop(replica);
-        self.slot.cv.notify_all();
+        // A replica became free: only the queue head may claim it (lower-priority waiters stay
+        // parked until it is their turn).
+        let next_head = queue_head_seq(&lock(&self.slot.inner).waiters, Instant::now());
+        if let Some(seq) = next_head {
+            self.slot.notify_waiter(seq);
+        } else {
+            self.slot.cv.notify_all();
+        }
     }
 }
 
@@ -326,12 +356,16 @@ impl Engine {
         cancel: Option<&CancelToken>,
         deadline: Option<Instant>,
     ) -> CResult<ReplicaGuard> {
+        if let Some(token) = cancel {
+            token.watch_slot(slot);
+        }
         // Register in the slot's waiter queue once so priority ordering (EDF by deadline,
         // FIFO for requests without one, aging for long waiters) is stable across wakeups.
         let me = Waiter { seq: next_waiter_seq(), arrived: Instant::now(), deadline };
         {
             let mut inner = lock(&slot.inner);
             inner.waiters.push(me);
+            lock(&slot.wait_events).insert(me.seq, WaiterEvent::new());
         }
         let _queued = WaiterGuard { slot: slot.clone(), seq: me.seq };
         match self.acquire_replica_queued(slot, &me, cancel, deadline, None)? {
@@ -412,16 +446,32 @@ impl Engine {
                     Err(e) => return Err(e),
                 }
             }
-            // Wait for a replica to become free (or for the slot state to change).
-            let inner = lock(&slot.inner);
-            if !inner.state.is_ready() {
+            // Every replica is busy: wait for a release or queue change. Only the queue head
+            // is woken on a release, and a failed expansion waits until its retry backoff ends.
+            let (state_ready, retry_in) = {
+                let inner = lock(&slot.inner);
+                let retry_in = is_head
+                    .then(|| inner.replica_retry_at.map(|at| at.saturating_duration_since(Instant::now())))
+                    .flatten();
+                (inner.state.is_ready(), retry_in)
+            };
+            if !state_ready {
                 continue;
             }
-            let wait = wait_budget(self, deadline, Duration::from_millis(20));
+            let mut wait = wait_budget(self, deadline, MAX_EVENT_WAIT);
+            if let Some(r) = retry_in {
+                wait = wait.min(r);
+            }
             if wait.is_zero() {
                 continue;
             }
-            let _ = slot.cv.wait_timeout(inner, wait);
+            let event = lock(&slot.wait_events).get(&me.seq).cloned();
+            match event {
+                Some(ev) => ev.wait(wait),
+                // The event was removed because this waiter left the queue (claimed by a batch
+                // or removed by the leader): re-check the entry state instead of sleeping.
+                None => continue,
+            }
         }
     }
 
@@ -454,6 +504,9 @@ impl Engine {
             return Ok(result);
         }
         let me = Waiter { seq: next_waiter_seq(), arrived: Instant::now(), deadline };
+        if let Some(token) = cancel {
+            token.watch_slot(slot);
+        }
         let entry = Arc::new(BatchEntry {
             waiter: me,
             request_id: request_id.to_string(),
@@ -467,6 +520,7 @@ impl Engine {
             let mut inner = lock(&slot.inner);
             inner.waiters.push(me);
             inner.batch_entries.push(entry.clone());
+            lock(&slot.wait_events).insert(me.seq, WaiterEvent::new());
         }
         let queued = WaiterGuard { slot: slot.clone(), seq: me.seq };
         let guard = match self.acquire_replica_queued(slot, &me, cancel, deadline, Some(&entry))? {
@@ -478,7 +532,6 @@ impl Engine {
         let max_items = self.batch_max_items.load(Ordering::Relaxed);
         let plan = self.assemble_batch(slot, &entry, max_items);
         drop(queued);
-        slot.cv.notify_all();
         match plan {
             BatchPlan::Empty => {
                 drop(guard);
@@ -620,6 +673,21 @@ impl Engine {
             if !remove_seqs.is_empty() {
                 inner.waiters.retain(|w| !remove_seqs.contains(&w.seq));
                 inner.batch_entries.retain(|e| !remove_seqs.contains(&e.waiter.seq));
+            }
+            // Entries removed from the queue leave the leader's batch; dropped waiting entries
+            // that were never claimed keep their result until their waiter leaves the queue.
+            // Wake every claimed/removed waiter so it re-checks its entry state instead of
+            // staying parked on its event.
+            {
+                let mut events = lock(&slot.wait_events);
+                for seq in &remove_seqs {
+                    if let Some(ev) = events.remove(seq) {
+                        ev.notify();
+                    }
+                }
+            }
+            if let Some(seq) = queue_head_seq(&inner.waiters, Instant::now()) {
+                slot.notify_waiter(seq);
             }
         }
 
