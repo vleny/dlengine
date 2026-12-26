@@ -1294,14 +1294,11 @@ impl InferenceService for DlService {
         if self.engine.is_shutting_down() {
             return Err(shutdown_status());
         }
-        let engine = self.engine.clone();
-        let work = engine.begin_work();
-        let info = tokio::task::spawn_blocking(move || {
-            let _work = work;
-            engine.system_info()
-        })
-        .await
-        .map_err(|e| Status::internal(format!("task join error: {e}")))?;
+        // Read-only in-memory snapshot: run it on the async task instead of scheduling a
+        // blocking-pool task. The guard still counts the request as in-flight work so graceful
+        // shutdown drains it.
+        let _work = self.engine.begin_work();
+        let info = self.engine.system_info();
         Ok(Response::new(info))
     }
 
