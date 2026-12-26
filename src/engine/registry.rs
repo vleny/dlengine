@@ -184,6 +184,7 @@ impl Engine {
                 std::env::var("VLENY_BATCH_MAX_ITEMS").ok().as_deref(),
             )),
             batch_executions: AtomicU64::new(0),
+            collection_expire_next_ms: AtomicU64::new(0),
         });
         engine.restore_persisted();
         engine
