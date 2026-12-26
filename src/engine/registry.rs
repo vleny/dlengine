@@ -73,7 +73,9 @@ pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
         if (buf.len() as u64).saturating_add(n as u64) > MAX_PACKAGE_BYTES {
             return Err(CErr::package("package", "package exceeds 4 GiB limit"));
         }
-        buf.try_reserve(n).map_err(|_| oom())?;
+        if buf.capacity() - buf.len() < n {
+            buf.try_reserve(n).map_err(|_| oom())?;
+        }
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)

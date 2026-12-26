@@ -100,7 +100,9 @@ fn read_limited(path: &Path, max: u64, what: &str) -> Result<Vec<u8>, String> {
         if (buf.len() as u64).saturating_add(n as u64) > max {
             return Err(format!("{what} `{}` exceeds the {max} byte limit", path.display()));
         }
-        buf.try_reserve(n).map_err(|_| format!("out of memory reading {what} `{}`", path.display()))?;
+        if buf.capacity() - buf.len() < n {
+            buf.try_reserve(n).map_err(|_| format!("out of memory reading {what} `{}`", path.display()))?;
+        }
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
