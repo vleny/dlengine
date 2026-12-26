@@ -676,10 +676,14 @@ impl Engine {
             }
             // Entries removed from the queue leave the leader's batch; dropped waiting entries
             // that were never claimed keep their result until their waiter leaves the queue.
+            // Wake every claimed/removed waiter so it re-checks its entry state instead of
+            // staying parked on its event.
             {
                 let mut events = lock(&slot.wait_events);
                 for seq in &remove_seqs {
-                    events.remove(seq);
+                    if let Some(ev) = events.remove(seq) {
+                        ev.notify();
+                    }
                 }
             }
             if let Some(seq) = queue_head_seq(&inner.waiters, Instant::now()) {
