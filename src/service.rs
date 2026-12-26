@@ -634,8 +634,8 @@ impl InferenceService for DlService {
         let engine = self.engine.clone();
         let cancel = CancelToken::new();
         let (tx, rx) = mpsc::channel::<Result<pb::InferResponse, Status>>(16);
-        let inflight: Arc<tokio::sync::Mutex<BTreeSet<String>>> =
-            Arc::new(tokio::sync::Mutex::new(BTreeSet::new()));
+        let inflight: Arc<std::sync::Mutex<BTreeSet<Arc<str>>>> =
+            Arc::new(std::sync::Mutex::new(BTreeSet::new()));
         // Writer task: owns tx; receives completed responses (and terminal transport errors) from
         // worker tasks; removes request_id from inflight when written.
         let (done_tx, mut done_rx) = mpsc::channel::<DoneFrame>(128);
@@ -644,24 +644,28 @@ impl InferenceService for DlService {
         let writer_engine = engine.clone();
         let writer_cancel = cancel.clone();
         let writer = tokio::spawn(async move {
+            // Wait for shutdown and, once started, its drain deadline. Reused across frames so
+            // no new notifier or timer is created per response.
+            let shutdown = async {
+                loop {
+                    let notified = writer_engine.shutdown_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(deadline) = writer_engine.shutdown_deadline() {
+                        tokio::time::sleep_until(deadline.into()).await;
+                        break;
+                    }
+                    notified.await;
+                }
+            };
+            tokio::pin!(shutdown);
             loop {
                 let next = tokio::select! {
                     biased;
                     msg = done_rx.recv() => msg,
-                    _ = async {
-                        loop {
-                            let notified = writer_engine.shutdown_notify.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
-                            if let Some(deadline) = writer_engine.shutdown_deadline() {
-                                tokio::time::sleep_until(deadline.into()).await;
-                                break;
-                            }
-                            notified.await;
-                        }
-                    } => {
+                    _ = &mut shutdown => {
                         writer_cancel.cancel();
-                        writer_inflight.lock().await.clear();
+                        engine::lock(&writer_inflight).clear();
                         let _ = writer_tx.send(Err(shutdown_status())).await;
                         break;
                     }
@@ -673,7 +677,7 @@ impl InferenceService for DlService {
                         // Only the frame that registered the id may clear it; a duplicate
                         // rejection shares the in-flight original's id and must not evict it.
                         if owns_inflight {
-                            writer_inflight.lock().await.remove(&resp.request_id);
+                            engine::lock(&writer_inflight).remove(resp.request_id.as_str());
                         }
                         if writer_tx.send(Ok(resp)).await.is_err() {
                             writer_cancel.cancel();
@@ -681,7 +685,7 @@ impl InferenceService for DlService {
                         }
                     }
                     Err(status) => {
-                        writer_inflight.lock().await.clear();
+                        engine::lock(&writer_inflight).clear();
                         let _ = writer_tx.send(Err(status)).await;
                         break;
                     }
@@ -699,38 +703,47 @@ impl InferenceService for DlService {
         let reader_cancel = cancel.clone();
         let reader = async move {
             let per_stream = Arc::new(tokio::sync::Semaphore::new(engine::MAX_STREAM_FRAMES));
+            // Pin one cancellation future and one shutdown future for the whole stream and poll
+            // them from a single select each frame instead of creating fresh notifiers per frame.
+            let cancelled = reader_cancel.cancelled();
+            tokio::pin!(cancelled);
+            let shutdown = shutdown_signal(&reader_engine);
+            tokio::pin!(shutdown);
+            let mut stream_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+            let mut global_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
             loop {
-                if reader_cancel.is_cancelled() {
-                    break;
-                }
                 // Per-stream window + global frame cap bound accepted in-flight frames; acquire
                 // before reading so a full window stops reading new frames (backpressure).
-                let stream_permit = tokio::select! {
-                    biased;
-                    _ = reader_cancel.cancelled() => break,
-                    p = per_stream.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
-                };
-                let global_permit = tokio::select! {
-                    biased;
-                    _ = reader_cancel.cancelled() => break,
-                    _ = shutdown_signal(&reader_engine) => break,
-                    p = reader_engine.global_stream_frames.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
-                };
                 let msg = tokio::select! {
                     biased;
-                    _ = reader_cancel.cancelled() => break,
-                    _ = shutdown_signal(&reader_engine) => break,
-                    r = inbound.message() => r,
+                    _ = &mut cancelled => break,
+                    _ = &mut shutdown => break,
+                    p = per_stream.clone().acquire_owned(), if stream_permit.is_none() => match p {
+                        Ok(p) => {
+                            stream_permit = Some(p);
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                    p = reader_engine.global_stream_frames.clone().acquire_owned(), if global_permit.is_none() => match p {
+                        Ok(p) => {
+                            global_permit = Some(p);
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                    r = inbound.message(), if stream_permit.is_some() && global_permit.is_some() => r,
+                };
+                let (Some(stream_permit), Some(global_permit)) =
+                    (stream_permit.take(), global_permit.take())
+                else {
+                    break;
                 };
                 match msg {
-                    Ok(Some(frame)) => {
-                        let rid = frame.request_id.clone().unwrap_or_default();
+                    Ok(Some(mut frame)) => {
+                        // Move the request_id out of the frame once and share it by reference
+                        // count instead of cloning the string per frame.
+                        let rid: Arc<str> = Arc::from(frame.request_id.take().unwrap_or_default());
                         // Pre-check request_id before §3.1 validation. A frame owns its
                         // in-flight registration only when it inserted the id itself; duplicate,
                         // empty and oversize rejections never registered.
@@ -745,8 +758,8 @@ impl InferenceService for DlService {
                         } else if rid.len() > engine::MAX_REQUEST_ID_BYTES {
                             (Some(CErr::bad_path("request_id", "request_id exceeds 256 bytes")), false)
                         } else {
-                            let mut set = reader_inflight.lock().await;
-                            if set.contains(&rid) {
+                            let mut set = engine::lock(&reader_inflight);
+                            if set.contains(&*rid) {
                                 (Some(CErr::bad_path("request_id", "duplicate in-flight request_id")), false)
                             } else {
                                 set.insert(rid.clone());
@@ -823,7 +836,7 @@ impl InferenceService for DlService {
                         // Transport decode failure terminates the response stream with a non-OK
                         // status and cancels accepted frames.
                         reader_cancel.cancel();
-                        reader_inflight.lock().await.clear();
+                        engine::lock(&reader_inflight).clear();
                         let _ = reader_done
                             .send(DoneFrame {
                                 out: Err(status),
