@@ -277,7 +277,7 @@ fn cpu_thread_count() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
 }
 
-fn configure_builder(env: &Environment, independent_pool: bool) -> Result<SessionBuilder, String> {
+fn configure_builder(env: &Environment, independent_pool: bool, static_shapes: bool) -> Result<SessionBuilder, String> {
     let mut builder = Session::builder(env)
         .map_err(|e| format!("Failed to create session builder: {e}"))?;
     builder = builder
@@ -285,10 +285,11 @@ fn configure_builder(env: &Environment, independent_pool: bool) -> Result<Sessio
         .map_err(|e| format!("Failed to set optimization level: {e}"))?
         .with_inter_threads(1)
         .map_err(|e| format!("Failed to set inter-op thread count: {e}"))?
-        // Memory pattern only applies to fixed shapes; graphs with dynamic dimensions must
-        // not reuse a pattern across differently shaped runs.
-        .with_memory_pattern(false)
-        .map_err(|e| format!("Failed to disable memory pattern: {e}"))?;
+        // Memory pattern reuse avoids per-run activation allocations, but it only applies to
+        // fixed shapes; graphs with dynamic dimensions must not reuse a pattern across
+        // differently shaped runs.
+        .with_memory_pattern(static_shapes)
+        .map_err(|e| format!("Failed to set memory pattern: {e}"))?;
     if independent_pool {
         // CUDA kernels do not use the CPU thread pool; keep a minimal private pool so this
         // session never competes for the shared CPU pool.
@@ -301,11 +302,11 @@ fn configure_builder(env: &Environment, independent_pool: bool) -> Result<Sessio
     Ok(builder)
 }
 
-fn build_cpu_session(env: &Environment, path: &Path) -> Result<Session, String> {
+fn build_cpu_session(env: &Environment, path: &Path, static_shapes: bool) -> Result<Session, String> {
     // `ort` enables ORT's automatic EP selection by default; pin the policy to CPU explicitly
     // so the fallback session never picks another accelerator. A CPU-only session registers no
     // provider factory, leaving ORT to add the implicit CPU EP after applying this policy.
-    let mut builder = configure_builder(env, false)?;
+    let mut builder = configure_builder(env, false, static_shapes)?;
     builder = builder
         .with_auto_device(AutoDevicePolicy::PreferCPU)
         .map_err(|e| format!("Failed to select CPU execution provider: {e}"))?;
@@ -319,6 +320,7 @@ fn build_cuda_session(
     path: &Path,
     ordinal: usize,
     vram_limit: Option<u64>,
+    static_shapes: bool,
 ) -> Result<Session, String> {
     let mut cuda = CUDA::default()
         .with_device_id(ordinal as i32)
@@ -330,7 +332,7 @@ fn build_cuda_session(
     if let Some(limit) = vram_limit {
         cuda = cuda.with_memory_limit(limit.min(usize::MAX as u64) as usize);
     }
-    let mut builder = configure_builder(env, true)?;
+    let mut builder = configure_builder(env, true, static_shapes)?;
     builder = builder
         .with_config_entry(RECORD_EP_ASSIGNMENT_KEY, "1")
         .map_err(|e| format!("Failed to enable EP graph assignment tracking: {e}"))?
@@ -809,21 +811,23 @@ impl Backend {
         width: usize,
         batch: usize,
         target: &LoadTarget,
+        static_shapes: bool,
     ) -> Result<Self, (bool, String)> {
-        let mut backend = Self::load_unwarmed(path, target)?;
+        let mut backend = Self::load_unwarmed(path, target, static_shapes)?;
         backend.warmup(height, width, batch).map_err(|msg| (true, msg))?;
         Ok(backend)
     }
 
     /// Create the backend session and resolve tensor names without running the warmup pass.
     /// Callers that need to observe the `MODEL_STATE_LOADING` -> `MODEL_STATE_WARMING` transition
-    /// call [`Backend::warmup`] themselves.
-    pub fn load_unwarmed(path: &Path, target: &LoadTarget) -> Result<Self, (bool, String)> {
+    /// call [`Backend::warmup`] themselves. `static_shapes` enables ORT memory pattern reuse
+    /// and must only be set when every graph input/output dimension is static.
+    pub fn load_unwarmed(path: &Path, target: &LoadTarget, static_shapes: bool) -> Result<Self, (bool, String)> {
         let env = environment().map_err(|msg| (true, msg))?;
         match target {
-            LoadTarget::Cpu => Self::load_cpu(&env, path).map_err(|msg| (true, msg)),
+            LoadTarget::Cpu => Self::load_cpu(&env, path, static_shapes).map_err(|msg| (true, msg)),
             LoadTarget::Cuda { ordinal, vram_limit } => {
-                Self::load_cuda(&env, path, *ordinal, *vram_limit).map_err(|msg| (true, msg))
+                Self::load_cuda(&env, path, *ordinal, *vram_limit, static_shapes).map_err(|msg| (true, msg))
             }
         }
     }
@@ -833,8 +837,9 @@ impl Backend {
         path: &Path,
         ordinal: usize,
         vram_limit: Option<u64>,
+        static_shapes: bool,
     ) -> Result<Self, String> {
-        let session = build_cuda_session(env, path, ordinal, vram_limit)?;
+        let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes)?;
         if !session_uses_cuda(&session)? {
             return Err("CUDA execution provider was not assigned any graph nodes".to_string());
         }
@@ -842,8 +847,8 @@ impl Backend {
         Self::from_session(session, device)
     }
 
-    fn load_cpu(env: &Environment, path: &Path) -> Result<Self, String> {
-        let session = build_cpu_session(env, path)?;
+    fn load_cpu(env: &Environment, path: &Path, static_shapes: bool) -> Result<Self, String> {
+        let session = build_cpu_session(env, path, static_shapes)?;
         Self::from_session(session, cpu_backend_device())
     }
 

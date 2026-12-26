@@ -50,6 +50,18 @@ pub struct GraphInfo {
     pub opset: i64,
 }
 
+impl GraphInfo {
+    /// True when every input and output dimension is static, so ORT may safely reuse a
+    /// memory pattern across runs. Empty graphs (metadata unavailable) return false.
+    pub fn all_static(&self) -> bool {
+        let static_tensor =
+            |t: &TensorInfo| !t.dims.is_empty() && t.dims.iter().all(|d| matches!(d, Dim::Static(_)));
+        !self.inputs.is_empty() && !self.outputs.is_empty()
+            && self.inputs.iter().all(static_tensor)
+            && self.outputs.iter().all(static_tensor)
+    }
+}
+
 fn dim_from(d: &onnx_pb::tensor_shape_proto::Dimension) -> Dim {
     use onnx_pb::tensor_shape_proto::dimension::Value;
     match &d.value {
