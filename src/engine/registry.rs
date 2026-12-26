@@ -478,7 +478,7 @@ impl Engine {
     // ---------------- shutdown ----------------
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+        self.shutdown.load(Ordering::Acquire)
     }
 
     /// Begin graceful shutdown: reject new RPCs, stop streaming readers from accepting new
@@ -491,7 +491,9 @@ impl Engine {
                 *sd = Some(deadline);
             }
         }
-        self.shutdown.store(true, Ordering::SeqCst);
+        // Publish after the deadline write: an Acquire reader that observes `shutdown == true`
+        // is guaranteed to see the recorded deadline when it takes the lock.
+        self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         let slots: Vec<Arc<ModelSlot>> = read_lock(&self.models).values().cloned().collect();
         for slot in slots {
@@ -505,6 +507,10 @@ impl Engine {
     }
 
     pub fn shutdown_deadline(&self) -> Option<Instant> {
+        // Shutdown not started yet: no deadline, without taking the mutex on every wait.
+        if !self.is_shutting_down() {
+            return None;
+        }
         *lock(&self.shutdown_deadline)
     }
 
