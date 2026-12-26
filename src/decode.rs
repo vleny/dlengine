@@ -524,12 +524,16 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
+type BilinearSample = (usize, usize, f32, f32);
+type BilinearKey = (usize, usize, usize, usize, Option<(usize, usize, usize, usize)>);
+
 /// Bilinear resize of a f32 grid (half-pixel center, clamp edges) — matches
 /// torch.nn.functional.interpolate(align_corners=False) / OpenCV-style center mapping.
-/// Sampling tables are precomputed once so repeated resizes of the same geometry reuse them.
+/// Sampling tables are keyed by geometry and reused across detections and items.
 struct BilinearTable {
-    xs: Vec<(usize, usize, f32, f32)>,
-    ys: Vec<(usize, usize, f32, f32)>,
+    key: BilinearKey,
+    xs: Vec<BilinearSample>,
+    ys: Vec<BilinearSample>,
 }
 
 impl BilinearTable {
@@ -556,7 +560,7 @@ impl BilinearTable {
             let fy = (v - y0 as f64) as f32;
             ys.push((y0 + top, y1 + top, fy, 1.0 - fy));
         }
-        Ok(Self { xs, ys })
+        Ok(Self { key: (sw, sh, dw, dh, crop), xs, ys })
     }
 
     /// Write output row `j` into `dst` (length >= xs.len()). Same arithmetic as the original
@@ -575,6 +579,336 @@ impl BilinearTable {
             let b = p01 * omx + p11 * fx;
             dst[i] = t * omy + b * fy;
         }
+    }
+}
+
+/// Bounded per-thread cache of bilinear sampling tables, keyed by geometry.
+#[derive(Default)]
+struct BilinearCache {
+    entries: Vec<BilinearTable>,
+}
+
+const BILINEAR_CACHE_MAX_ENTRIES: usize = 8;
+const BILINEAR_CACHE_MAX_BYTES: usize = 1 << 20;
+
+thread_local! {
+    static BILINEAR_CACHE: std::cell::RefCell<BilinearCache> = std::cell::RefCell::new(BilinearCache::default());
+}
+
+/// Approximate bytes held by the cached table for `key`.
+fn bilinear_table_bytes(key: BilinearKey) -> usize {
+    std::mem::size_of::<BilinearTable>() + (key.2 + key.3) * std::mem::size_of::<BilinearSample>()
+}
+
+impl BilinearCache {
+    /// Return cached indices for `key_a` and optional `key_b` (the same index when equal),
+    /// computing missing tables and evicting oldest entries (never the requested keys) to stay
+    /// within the entry/byte bounds. Returns `None` when the requested tables cannot fit
+    /// together in the cache budget.
+    fn get_or_compute_pair(
+        &mut self,
+        key_a: BilinearKey,
+        key_b: Option<BilinearKey>,
+    ) -> CResult<Option<(usize, Option<usize>)>> {
+        let same = key_b == Some(key_a);
+        let distinct_b = match key_b {
+            Some(k) if k != key_a => Some(k),
+            _ => None,
+        };
+        let has_a = self.entries.iter().any(|t| t.key == key_a);
+        let has_b = distinct_b.is_some_and(|k| self.entries.iter().any(|t| t.key == k));
+        let size_a = if has_a { 0 } else { bilinear_table_bytes(key_a) };
+        let size_b = match distinct_b {
+            Some(k) if !has_b => bilinear_table_bytes(k),
+            _ => 0,
+        };
+        if size_a + size_b > BILINEAR_CACHE_MAX_BYTES {
+            return Ok(None);
+        }
+        let new_a = if has_a { None } else { Some(BilinearTable::new(key_a.0, key_a.1, key_a.2, key_a.3, key_a.4)?) };
+        let new_b = match distinct_b {
+            Some(k) if !has_b => Some(BilinearTable::new(k.0, k.1, k.2, k.3, k.4)?),
+            _ => None,
+        };
+        let new_count = usize::from(new_a.is_some()) + usize::from(new_b.is_some());
+        let mut total: usize = self.entries.iter().map(|t| bilinear_table_bytes(t.key)).sum();
+        while self.entries.len() + new_count > BILINEAR_CACHE_MAX_ENTRIES
+            || total + size_a + size_b > BILINEAR_CACHE_MAX_BYTES
+        {
+            let Some(pos) = self
+                .entries
+                .iter()
+                .position(|t| t.key != key_a && Some(t.key) != distinct_b)
+            else {
+                break;
+            };
+            let old = self.entries.remove(pos);
+            total -= bilinear_table_bytes(old.key);
+        }
+        if let Some(t) = new_a {
+            self.entries.push(t);
+        }
+        if let Some(t) = new_b {
+            self.entries.push(t);
+        }
+        let Some(ia) = self.entries.iter().position(|t| t.key == key_a) else { return Ok(None) };
+        let ib = match key_b {
+            None => None,
+            Some(_) if same => Some(ia),
+            Some(_) => match self.entries.iter().position(|t| Some(t.key) == distinct_b) {
+                Some(i) => Some(i),
+                None => return Ok(None),
+            },
+        };
+        Ok(Some((ia, ib)))
+    }
+}
+
+/// Run `f` with the sampling tables for `key_a` and optional `key_b` (when equal to `key_a`
+/// the same table is passed). Tables are cached per thread; oversized tables and reentrant
+/// calls compute local tables instead. `f` must not call this function.
+fn with_bilinear_tables<R>(
+    key_a: BilinearKey,
+    key_b: Option<BilinearKey>,
+    f: impl FnOnce(&BilinearTable, Option<&BilinearTable>) -> CResult<R>,
+) -> CResult<R> {
+    let same = key_b == Some(key_a);
+    let mut f = Some(f);
+    let cached = BILINEAR_CACHE.with(|cell| {
+        let mut cache = cell.try_borrow_mut().ok()?;
+        let (ia, ib) = match cache.get_or_compute_pair(key_a, key_b) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let a = &cache.entries[ia];
+        let b = ib.map(|i| &cache.entries[i]);
+        Some(f.take().expect("closure used once")(a, b))
+    });
+    if let Some(res) = cached {
+        return res;
+    }
+    let f = f.expect("closure used once");
+    let a = BilinearTable::new(key_a.0, key_a.1, key_a.2, key_a.3, key_a.4)?;
+    let b = match key_b {
+        Some(_) if same => None,
+        Some(k) => Some(BilinearTable::new(k.0, k.1, k.2, k.3, k.4)?),
+        None => None,
+    };
+    let b_ref = match key_b {
+        None => None,
+        Some(_) => Some(b.as_ref().unwrap_or(&a)),
+    };
+    f(&a, b_ref)
+}
+
+/// Reusable segmentation decode buffers, retained per thread up to a bounded size and reused
+/// across items and detections instead of being zero-allocated per item.
+#[derive(Default)]
+struct SegScratch {
+    logits: Vec<f32>,
+    canvas_rows: Vec<f32>,
+    /// Row generation marks; a row is valid for the current detection when its mark equals `gen`.
+    row_gen: Vec<u32>,
+    gen: u32,
+}
+
+const SEG_SCRATCH_MAX_BYTES: usize = 16 << 20;
+
+thread_local! {
+    static SEG_SCRATCH: std::cell::RefCell<SegScratch> = std::cell::RefCell::new(SegScratch::default());
+}
+
+/// Resize a scratch buffer to `len` while keeping its existing capacity (input sizes may vary
+/// between requests). Newly added elements are zeroed; existing elements are left as-is.
+fn resize_scratch<T: Clone + Default>(buf: &mut Vec<T>, len: usize) -> Result<(), std::collections::TryReserveError> {
+    if buf.len() < len {
+        buf.try_reserve(len - buf.len())?;
+    }
+    buf.resize(len, T::default());
+    Ok(())
+}
+
+impl SegScratch {
+    /// Resize the buffers to the requested shapes. Existing buffers of the same length are
+    /// kept as-is: stale `logits` values are cleared per detection sub-rectangle and stale
+    /// `canvas_rows` are guarded by `row_gen`.
+    fn prepare(&mut self, proto_cells: usize, canvas_cells: usize, canvas_h: usize) -> CResult<()> {
+        resize_scratch(&mut self.logits, proto_cells).map_err(|_| oom())?;
+        resize_scratch(&mut self.canvas_rows, canvas_cells).map_err(|_| oom())?;
+        resize_scratch(&mut self.row_gen, canvas_h).map_err(|_| oom())?;
+        Ok(())
+    }
+
+}
+
+fn next_row_gen(gen: &mut u32, row_gen: &mut [u32]) -> u32 {
+    match gen.checked_add(1) {
+        Some(g) => {
+            *gen = g;
+            g
+        }
+        None => {
+            row_gen.fill(0);
+            *gen = 1;
+            1
+        }
+    }
+}
+
+/// Inputs for decoding the kept segmentation detections into RLE masks.
+struct SegDecode<'a, 'b> {
+    ctx: &'a DecodeCtx<'b>,
+    data: &'a [f32],
+    proto: &'a [f32],
+    nc: usize,
+    nm: usize,
+    hm: usize,
+    wm: usize,
+    canvas_w: usize,
+    ow: usize,
+    oh: usize,
+    base: usize,
+    a: usize,
+    cands: &'a [Cand],
+    keep: &'a [usize],
+    to_canvas: &'a BilinearTable,
+    to_orig: &'a BilinearTable,
+}
+
+impl SegDecode<'_, '_> {
+    fn run(&self, scratch: &mut SegScratch) -> CResult<ItemOutput> {
+        let SegDecode {
+            ctx,
+            data,
+            proto,
+            nc,
+            nm,
+            hm,
+            wm,
+            canvas_w,
+            ow,
+            oh,
+            base,
+            a,
+            cands,
+            keep,
+            to_canvas,
+            to_orig,
+        } = *self;
+        let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+        let SegScratch { logits, canvas_rows, row_gen, gen: row_gen_counter } = scratch;
+        let mut window: Vec<u8> = Vec::new();
+        let mut detections = Vec::with_capacity(keep.len());
+        for &i in keep {
+            let cd = &cands[i];
+            // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
+            // Only pixels whose center lies in the bbox can be foreground; everything else stays 0.
+            // Each original pixel is independent, so restricting to that window is bit-identical.
+            // A one-pixel margin absorbs f32 rounding in the window bounds; the exact condition is
+            // still applied per pixel below.
+            let b = cd.bbox;
+            let x_lo = (((b[0] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, ow as i64) as usize;
+            let x_hi = (((b[2] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, ow as i64) as usize;
+            let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
+            let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
+            if x_lo >= x_hi || y_lo >= y_hi {
+                let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &[]);
+                detections.push(Detection {
+                    class_id: cd.class_id as i32,
+                    label: ctx.pd.labels[cd.class_id].clone(),
+                    score: cd.score,
+                    bbox: Some(b),
+                    mask_rle: Some(rle),
+                    ..Default::default()
+                });
+                continue;
+            }
+            // Proto grid cells needed by the window: map the window's original pixels to canvas
+            // coordinates and those to proto cells; only this sub-rectangle is combined with the
+            // detection coefficients. Same per-cell addition order, so results are bit-identical.
+            let (mut px_lo, mut px_hi, mut py_lo, mut py_hi) = (wm, 0usize, hm, 0usize);
+            for &(cx0, cx1, _, _) in &to_orig.xs[x_lo..x_hi] {
+                for c in [cx0, cx1] {
+                    let (p0, p1, _, _) = to_canvas.xs[c];
+                    px_lo = px_lo.min(p0).min(p1);
+                    px_hi = px_hi.max(p0).max(p1);
+                }
+            }
+            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
+                for r in [cy0, cy1] {
+                    let (p0, p1, _, _) = to_canvas.ys[r];
+                    py_lo = py_lo.min(p0).min(p1);
+                    py_hi = py_hi.max(p0).max(p1);
+                }
+            }
+            for py in py_lo..=py_hi {
+                logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
+            }
+            for j in 0..nm {
+                let coef = at(4 + nc + j, cd.anchor);
+                let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
+                for py in py_lo..=py_hi {
+                    let row = py * wm;
+                    let src = &plane[row + px_lo..row + px_hi + 1];
+                    let dst = &mut logits[row + px_lo..row + px_hi + 1];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += coef * s;
+                    }
+                }
+            }
+            let win_w = x_hi - x_lo;
+            let win_h = y_hi - y_lo;
+            window.clear();
+            let win_len = win_w.checked_mul(win_h).ok_or_else(oom)?;
+            window.try_reserve(win_len).map_err(|_| oom())?;
+            window.resize(win_len, 0);
+            // Upsample only the canvas rows the window needs, once per detection. Generation
+            // marks avoid clearing the whole row-ready array for every detection.
+            // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
+            let gen = next_row_gen(row_gen_counter, row_gen);
+            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
+                for r in [cy0, cy1] {
+                    if row_gen[r] != gen {
+                        let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
+                        to_canvas.row(logits, wm, r, row);
+                        row_gen[r] = gen;
+                    }
+                }
+            }
+            for y in y_lo..y_hi {
+                let (y0, y1, fy, omy) = to_orig.ys[y];
+                let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
+                let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
+                let cy = y as f32 + 0.5;
+                let win_row = (y - y_lo) * win_w;
+                for x in x_lo..x_hi {
+                    let (x0, x1, fx, omx) = to_orig.xs[x];
+                    let p00 = row0[x0];
+                    let p10 = row0[x1];
+                    let p01 = row1[x0];
+                    let p11 = row1[x1];
+                    let t = p00 * omx + p10 * fx;
+                    let bb = p01 * omx + p11 * fx;
+                    let v = t * omy + bb * fy;
+                    let cx = x as f32 + 0.5;
+                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
+                        window[win_row + (x - x_lo)] = 1;
+                    }
+                }
+            }
+            let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &window);
+            detections.push(Detection {
+                class_id: cd.class_id as i32,
+                label: ctx.pd.labels[cd.class_id].clone(),
+                score: cd.score,
+                bbox: Some(b),
+                mask_rle: Some(rle),
+                ..Default::default()
+            });
+        }
+        Ok(ItemOutput { detections, scores: vec![] })
     }
 }
 
@@ -605,8 +939,6 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let c = 4 + nc + nm;
     let a = shape[2];
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
-
     let canvas_w = ctx.input_size.width as usize;
     let canvas_h = ctx.input_size.height as usize;
     let g = &ctx.geom;
@@ -614,127 +946,55 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     let oh = ctx.oh as usize;
     let crop = Some((g.left as usize, g.top as usize, g.content_w as usize, g.content_h as usize));
 
-    // Sampling tables depend only on geometry, not on the detection: compute once and reuse.
-    let to_canvas = BilinearTable::new(wm, hm, canvas_w, canvas_h, None)?;
-    let to_orig = BilinearTable::new(canvas_w, canvas_h, ow, oh, crop)?;
-    // Reused per-detection buffers; only the proto logits and the bbox window mask are sized to
-    // the detection rather than the full image.
+    // Validate sampling dimensions even when there is nothing to decode, matching the error
+    // behaviour of sampling-table construction.
+    if canvas_w == 0 || canvas_h == 0 || ow == 0 || oh == 0 || g.content_w == 0 || g.content_h == 0 {
+        return Err(CErr::package("outputs", "invalid spatial dimensions for mask resampling"));
+    }
+    // No detections: skip canvas/logits allocation and sampling-table setup entirely.
+    if keep.is_empty() {
+        return Ok(ItemOutput { detections: Vec::new(), scores: vec![] });
+    }
     let proto_cells = hm.checked_mul(wm).ok_or_else(oom)?;
     let canvas_cells = canvas_h.checked_mul(canvas_w).ok_or_else(oom)?;
-    let mut logits: Vec<f32> = crate::alloc::zeroed(proto_cells).map_err(|_| oom())?;
-    let mut canvas_rows: Vec<f32> = crate::alloc::zeroed(canvas_cells).map_err(|_| oom())?;
-    let mut canvas_row_ready: Vec<bool> = crate::alloc::zeroed(canvas_h).map_err(|_| oom())?;
-    let mut window: Vec<u8> = Vec::new();
-
-    let mut detections = Vec::with_capacity(keep.len());
-    for &i in &keep {
-        let cd = &cands[i];
-        // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
-        // Only pixels whose center lies in the bbox can be foreground; everything else stays 0.
-        // Each original pixel is independent, so restricting to that window is bit-identical.
-        // A one-pixel margin absorbs f32 rounding in the window bounds; the exact condition is
-        // still applied per pixel below.
-        let b = cd.bbox;
-        let x_lo = (((b[0] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, ow as i64) as usize;
-        let x_hi = (((b[2] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, ow as i64) as usize;
-        let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
-        let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
-        if x_lo >= x_hi || y_lo >= y_hi {
-            let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &[]);
-            detections.push(Detection {
-                class_id: cd.class_id as i32,
-                label: ctx.pd.labels[cd.class_id].clone(),
-                score: cd.score,
-                bbox: Some(b),
-                mask_rle: Some(rle),
-                ..Default::default()
-            });
-            continue;
-        }
-        // Proto grid cells needed by the window: map the window's original pixels to canvas
-        // coordinates and those to proto cells; only this sub-rectangle is combined with the
-        // detection coefficients. Same per-cell addition order, so results are bit-identical.
-        let (mut px_lo, mut px_hi, mut py_lo, mut py_hi) = (wm, 0usize, hm, 0usize);
-        for &(cx0, cx1, _, _) in &to_orig.xs[x_lo..x_hi] {
-            for c in [cx0, cx1] {
-                let (p0, p1, _, _) = to_canvas.xs[c];
-                px_lo = px_lo.min(p0).min(p1);
-                px_hi = px_hi.max(p0).max(p1);
+    let scratch_bytes = (proto_cells + canvas_cells) * std::mem::size_of::<f32>()
+        + canvas_h * std::mem::size_of::<u32>();
+    let key_canvas = (wm, hm, canvas_w, canvas_h, None);
+    let key_orig = (canvas_w, canvas_h, ow, oh, crop);
+    with_bilinear_tables(key_canvas, Some(key_orig), |to_canvas, to_orig| {
+        let to_orig = to_orig.expect("to_orig table requested");
+        let seg = SegDecode {
+            ctx,
+            data,
+            proto,
+            nc,
+            nm,
+            hm,
+            wm,
+            canvas_w,
+            ow,
+            oh,
+            base,
+            a,
+            cands: &cands,
+            keep: &keep,
+            to_canvas,
+            to_orig,
+        };
+        let decode_with = |scratch: &mut SegScratch| -> CResult<ItemOutput> {
+            scratch.prepare(proto_cells, canvas_cells, canvas_h)?;
+            seg.run(scratch)
+        };
+        if scratch_bytes <= SEG_SCRATCH_MAX_BYTES {
+            if let Some(res) = SEG_SCRATCH.with(|cell| {
+                let mut scratch = cell.try_borrow_mut().ok()?;
+                Some(decode_with(&mut scratch))
+            }) {
+                return res;
             }
         }
-        for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
-            for r in [cy0, cy1] {
-                let (p0, p1, _, _) = to_canvas.ys[r];
-                py_lo = py_lo.min(p0).min(p1);
-                py_hi = py_hi.max(p0).max(p1);
-            }
-        }
-        for py in py_lo..=py_hi {
-            logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
-        }
-        for j in 0..nm {
-            let coef = at(4 + nc + j, cd.anchor);
-            let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
-            for py in py_lo..=py_hi {
-                let row = py * wm;
-                let src = &plane[row + px_lo..row + px_hi + 1];
-                let dst = &mut logits[row + px_lo..row + px_hi + 1];
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d += coef * s;
-                }
-            }
-        }
-        let win_w = x_hi - x_lo;
-        let win_h = y_hi - y_lo;
-        window.clear();
-        let win_len = win_w.checked_mul(win_h).ok_or_else(oom)?;
-        window.try_reserve(win_len).map_err(|_| oom())?;
-        window.resize(win_len, 0);
-        // Upsample only the canvas rows the window needs, once per detection.
-        // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
-        canvas_row_ready.fill(false);
-        for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
-            for r in [cy0, cy1] {
-                if !canvas_row_ready[r] {
-                    let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
-                    to_canvas.row(&logits, wm, r, row);
-                    canvas_row_ready[r] = true;
-                }
-            }
-        }
-        for y in y_lo..y_hi {
-            let (y0, y1, fy, omy) = to_orig.ys[y];
-            let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
-            let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
-            let cy = y as f32 + 0.5;
-            let win_row = (y - y_lo) * win_w;
-            for x in x_lo..x_hi {
-                let (x0, x1, fx, omx) = to_orig.xs[x];
-                let p00 = row0[x0];
-                let p10 = row0[x1];
-                let p01 = row1[x0];
-                let p11 = row1[x1];
-                let t = p00 * omx + p10 * fx;
-                let bb = p01 * omx + p11 * fx;
-                let v = t * omy + bb * fy;
-                let cx = x as f32 + 0.5;
-                let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
-                if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
-                    window[win_row + (x - x_lo)] = 1;
-                }
-            }
-        }
-        let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &window);
-        detections.push(Detection {
-            class_id: cd.class_id as i32,
-            label: ctx.pd.labels[cd.class_id].clone(),
-            score: cd.score,
-            bbox: Some(b),
-            mask_rle: Some(rle),
-            ..Default::default()
-        });
-    }
-    Ok(ItemOutput { detections, scores: vec![] })
+        decode_with(&mut SegScratch::default())
+    })
 }
 
 /// Validate infer params (name declared, passable, type/range, count<=64, name<=64B, string<=1024B).
