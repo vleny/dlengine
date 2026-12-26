@@ -112,44 +112,66 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn next_message_or_shutdown<T: prost::Message + Default>(
-    engine: &Engine,
-    stream: &mut Streaming<T>,
+/// Reusable wait state for chunked package uploads. The shutdown notification and the
+/// idle/deadline timer are created once per upload and reset for each chunk instead of
+/// registering a new `Notified` and a new timer for every message.
+struct UploadWait<'a> {
+    engine: &'a Engine,
     deadline: Option<Instant>,
     idle: Option<Duration>,
-) -> Result<Option<T>, Status> {
-    let notified = engine.shutdown_notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if engine.is_shutting_down() {
-        return Err(shutdown_status());
+    notified: Pin<Box<tokio::sync::futures::Notified<'a>>>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<'a> UploadWait<'a> {
+    fn new(engine: &'a Engine, idle: Option<Duration>, deadline: Option<Instant>) -> Self {
+        let mut notified = Box::pin(engine.shutdown_notify.notified());
+        // Register in the waiter list before the first wait so a shutdown between messages is
+        // not missed.
+        notified.as_mut().enable();
+        Self { engine, deadline, idle, notified, timer: None }
     }
-    let now = Instant::now();
-    if deadline.is_some_and(|d| now >= d) {
-        return Err(CErr::new(Code::EngineUnavailable, "request deadline exceeded during package upload").to_status(""));
-    }
-    // Wait budget: the idle timeout, bounded by the remaining `grpc-timeout` deadline.
-    let mut budget = idle;
-    if let Some(d) = deadline {
-        let rem = d.saturating_duration_since(now);
-        budget = Some(budget.map_or(rem, |b| b.min(rem)));
-    }
-    tokio::select! {
-        biased;
-        _ = &mut notified => Err(shutdown_status()),
-        r = stream.message() => r,
-        _ = async {
-            match budget {
-                Some(b) => tokio::time::sleep(b).await,
-                None => std::future::pending::<()>().await,
-            }
-        } => {
-            let msg = if deadline.is_some_and(|d| Instant::now() >= d) {
-                "request deadline exceeded during package upload"
-            } else {
-                "package upload idle timeout"
+
+    async fn next_message<T: prost::Message + Default>(
+        &mut self,
+        stream: &mut Streaming<T>,
+    ) -> Result<Option<T>, Status> {
+        if self.engine.is_shutting_down() {
+            return Err(shutdown_status());
+        }
+        let now = Instant::now();
+        if self.deadline.is_some_and(|d| now >= d) {
+            return Err(CErr::new(Code::EngineUnavailable, "request deadline exceeded during package upload").to_status(""));
+        }
+        // Wait budget: the idle timeout, bounded by the remaining `grpc-timeout` deadline.
+        let mut budget = self.idle;
+        if let Some(d) = self.deadline {
+            let rem = d.saturating_duration_since(now);
+            budget = Some(budget.map_or(rem, |b| b.min(rem)));
+        }
+        let Some(target) = budget.and_then(|b| now.checked_add(b)).map(tokio::time::Instant::from_std) else {
+            return tokio::select! {
+                biased;
+                _ = self.notified.as_mut() => Err(shutdown_status()),
+                r = stream.message() => r,
             };
-            Err(CErr::new(Code::EngineUnavailable, msg).to_status(""))
+        };
+        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
+        if timer.deadline() != target {
+            timer.as_mut().reset(target);
+        }
+        tokio::select! {
+            biased;
+            _ = self.notified.as_mut() => Err(shutdown_status()),
+            r = stream.message() => r,
+            _ = timer.as_mut() => {
+                let msg = if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                    "request deadline exceeded during package upload"
+                } else {
+                    "package upload idle timeout"
+                };
+                Err(CErr::new(Code::EngineUnavailable, msg).to_status(""))
+            }
         }
     }
 }
@@ -316,14 +338,38 @@ fn validate_stream_model_id(model_id: &str, expected: &str) -> Result<(), Status
     Ok(())
 }
 
-fn extend_package(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Status> {
-    if (buf.len() as u64).saturating_add(chunk.len() as u64) > engine::MAX_PACKAGE_BYTES {
-        return Err(CErr::package("package", "package exceeds 4 GiB limit").to_status(""));
+/// Reassembles a streamed package into one contiguous buffer. Capacity grows geometrically
+/// (capped at `MAX_PACKAGE_BYTES`) so chunks only reallocate when the spare capacity is
+/// exhausted instead of checking/reserving on every chunk.
+struct PackageBuffer {
+    buf: Vec<u8>,
+}
+
+impl PackageBuffer {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
     }
-    buf.try_reserve(chunk.len())
-        .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory buffering package").to_status(""))?;
-    buf.extend_from_slice(chunk);
-    Ok(())
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), Status> {
+        let total = (self.buf.len() as u64).saturating_add(chunk.len() as u64);
+        if total > engine::MAX_PACKAGE_BYTES {
+            return Err(CErr::package("package", "package exceeds 4 GiB limit").to_status(""));
+        }
+        if self.buf.capacity() - self.buf.len() < chunk.len() {
+            let max = usize::try_from(engine::MAX_PACKAGE_BYTES).unwrap_or(usize::MAX);
+            let needed = usize::try_from(total).unwrap_or(usize::MAX);
+            let target = self.buf.capacity().saturating_mul(2).max(needed).min(max);
+            self.buf
+                .try_reserve_exact(target - self.buf.len())
+                .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory buffering package").to_status(""))?;
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
 }
 
 async fn read_source_load(
@@ -333,7 +379,8 @@ async fn read_source_load(
 ) -> Result<(String, StreamSource), Status> {
     use pb::load_model_request::Source;
     let idle = package_upload_idle_timeout();
-    let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+    let mut wait = UploadWait::new(engine, idle, deadline);
+    let first = match wait.next_message(&mut stream).await? {
         Some(m) => m,
         None => return Err(CErr::bad_path("source", "empty LoadModel stream").to_status("")),
     };
@@ -360,7 +407,7 @@ async fn read_source_load(
             return Err(CErr::bad_path("source.path", "path must be non-empty").to_status(""));
         }
         let path = p.clone();
-        if let Some(m) = next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+        if let Some(m) = wait.next_message(&mut stream).await? {
             validate_stream_model_id(&m.model_id, &model_id)?;
             return Err(match m.source.as_ref() {
                 Some(Source::Path(_)) => {
@@ -379,16 +426,16 @@ async fn read_source_load(
             return Err(CErr::bad_path("source", "source is not set").to_status(""));
         };
         check_package_chunk(&c.data)?;
-        let mut buf = Vec::new();
-        extend_package(&mut buf, &c.data)?;
+        let mut pkg = PackageBuffer::new();
+        pkg.push(&c.data)?;
         loop {
-            match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
+            match wait.next_message(&mut stream).await {
                 Ok(Some(m)) => {
                     validate_stream_model_id(&m.model_id, &model_id)?;
                     match m.source.as_ref() {
                         Some(Source::PackageChunk(c2)) => {
                             check_package_chunk(&c2.data)?;
-                            extend_package(&mut buf, &c2.data)?;
+                            pkg.push(&c2.data)?;
                         }
                         _ => {
                             return Err(CErr::bad_path("source", "mixed or missing source branch in stream")
@@ -400,7 +447,7 @@ async fn read_source_load(
                 Err(status) => return Err(status),
             }
         }
-        Ok((model_id, StreamSource::Bytes(buf)))
+        Ok((model_id, StreamSource::Bytes(pkg.into_bytes())))
     }
 }
 
@@ -411,7 +458,8 @@ async fn read_source_inspect(
 ) -> Result<StreamSource, Status> {
     use pb::inspect_model_request::Source;
     let idle = package_upload_idle_timeout();
-    let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+    let mut wait = UploadWait::new(engine, idle, deadline);
+    let first = match wait.next_message(&mut stream).await? {
         Some(m) => m,
         None => return Err(CErr::bad_path("source", "empty InspectModel stream").to_status("")),
     };
@@ -428,7 +476,7 @@ async fn read_source_inspect(
             return Err(CErr::bad_path("source.path", "path must be non-empty").to_status(""));
         }
         let path = p.clone();
-        if let Some(m) = next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+        if let Some(m) = wait.next_message(&mut stream).await? {
             return Err(match m.source.as_ref() {
                 Some(Source::Path(_)) => {
                     CErr::bad_path("source.path", "multiple messages with path source")
@@ -446,14 +494,14 @@ async fn read_source_inspect(
             return Err(CErr::bad_path("source", "source is not set").to_status(""));
         };
         check_package_chunk(&c.data)?;
-        let mut buf = Vec::new();
-        extend_package(&mut buf, &c.data)?;
+        let mut pkg = PackageBuffer::new();
+        pkg.push(&c.data)?;
         loop {
-            match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
+            match wait.next_message(&mut stream).await {
                 Ok(Some(m)) => match m.source.as_ref() {
                     Some(Source::PackageChunk(c2)) => {
                         check_package_chunk(&c2.data)?;
-                        extend_package(&mut buf, &c2.data)?;
+                        pkg.push(&c2.data)?;
                     }
                     _ => {
                         return Err(CErr::bad_path("source", "mixed or missing source branch in stream")
@@ -464,7 +512,7 @@ async fn read_source_inspect(
                 Err(status) => return Err(status),
             }
         }
-        Ok(StreamSource::Bytes(buf))
+        Ok(StreamSource::Bytes(pkg.into_bytes()))
     }
 }
 
