@@ -507,6 +507,9 @@ pub struct Engine {
     pub batch_max_items: AtomicUsize,
     /// Number of cross-request batches executed (more than one request merged into one run).
     pub batch_executions: AtomicU64,
+    /// Monotonic milliseconds since process start at which the next collection expiry scan is
+    /// due (`0` = scan on the next call). Throttles full scans of `collections`.
+    pub collection_expire_next_ms: AtomicU64,
 }
 
 /// Counts one accepted blocking task until dropped; brackets shutdown drain waits.
