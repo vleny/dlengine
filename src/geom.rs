@@ -1872,7 +1872,7 @@ fn write_resize_pil_crop_planes(
     // Horizontal pass: only the crop columns are produced when the width changes, mapped to
     // `dst_color`.
     let inter: Option<Image> = if dst_w != src.width {
-        let plan = pil_plan(src.width as usize, dst_w as usize, sch)?;
+        let plan = cached_pil_plan(src.width as usize, dst_w as usize, sch)?;
         let sw = src.width as usize;
         let dw = dst_w as usize;
         let mut inter = Image::try_new(target_w, src.height, dst_color)?;
@@ -1908,7 +1908,7 @@ fn write_resize_pil_crop_planes(
         };
         let cur_w = cur_w as usize;
         let row_stride = cur_w * cur_ch;
-        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        let plan = cached_pil_plan(src.height as usize, dst_h as usize, row_stride)?;
         for y in 0..target_h as usize {
             let sy = top as usize + y;
             if sy >= dst_h as usize {
