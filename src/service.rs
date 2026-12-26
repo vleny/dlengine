@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Arc as StdArc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -48,6 +49,28 @@ fn stream_error_response(e: &CErr, request_id: &str) -> pb::InferResponse {
 
 fn shutdown_status() -> Status {
     Status::unavailable("server shutting down")
+}
+
+/// Response stream of `Collect`. Dropping it (client cancel or disconnect) wakes the blocking
+/// task waiting on the collection condvar so it notices the closed channel promptly instead of
+/// relying on a polling interval.
+struct CollectStream {
+    rx: mpsc::Receiver<Result<pb::InferResponse, Status>>,
+    slot: Arc<engine::CollectionSlot>,
+}
+
+impl Stream for CollectStream {
+    type Item = Result<pb::InferResponse, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+impl Drop for CollectStream {
+    fn drop(&mut self) {
+        self.slot.cv.notify_all();
+    }
 }
 
 /// Parse the `grpc-timeout` header into an absolute deadline (None when absent/invalid).
@@ -1075,6 +1098,8 @@ impl InferenceService for DlService {
             }
             c.last_active = Instant::now();
             drop(c);
+            // Wake an in-flight Collect so it observes the new accepted request and the seal.
+            slot.cv.notify_all();
             (slot, rid)
         };
         // Background execution: holds the registration snapshot (and its in-flight reference)
@@ -1193,7 +1218,10 @@ impl InferenceService for DlService {
                     if tx.is_closed() {
                         break false;
                     }
-                    if engine.shutdown_expired() {
+                    // The shutdown deadline is fixed once shutdown begins; reading it once per
+                    // wakeup also serves as the condvar wait bound below.
+                    let deadline = engine.shutdown_deadline();
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         shutdown_aborted = true;
                         break false;
                     }
@@ -1210,48 +1238,56 @@ impl InferenceService for DlService {
                             break false;
                         }
                     }
-                    let wait = {
-                        let cap = Duration::from_millis(100);
-                        match engine.shutdown_deadline() {
-                            Some(d) => cap.min(d.saturating_duration_since(Instant::now())),
-                            None => cap,
+                    // Wait for a result, seal, Collect end, client cancel or shutdown instead of
+                    // polling on a timer.
+                    c = match deadline {
+                        Some(d) => {
+                            let wait = d.saturating_duration_since(Instant::now());
+                            slot_clone.cv.wait_timeout(c, wait).unwrap_or_else(|e| e.into_inner()).0
                         }
+                        None => slot_clone.cv.wait(c).unwrap_or_else(|e| e.into_inner()),
                     };
-                    let (g, _) = slot_clone
-                        .cv
-                        .wait_timeout(c, wait)
-                        .unwrap_or_else(|e| e.into_inner());
-                    c = g;
                 }
             };
             let mut consumed_ok = true;
             if ok {
-                let order: Vec<String> = {
-                    let c = engine::lock(&slot_clone.inner);
-                    c.accepted.iter().take(expected as usize).cloned().collect()
+                // Take the results in `accepted` order under a single lock, moving both the
+                // response and its request_id out of the map so no id needs to be cloned. Send
+                // outside the lock; on abort put every unsent entry back for a later Collect.
+                let (batch, leftovers) = {
+                    let mut c = engine::lock(&slot_clone.inner);
+                    let mut results = std::mem::take(&mut c.results);
+                    let mut batch = Vec::with_capacity(expected as usize);
+                    for rid in c.accepted.iter().take(expected as usize) {
+                        if let Some(entry) = results.remove_entry(rid) {
+                            batch.push(entry);
+                        }
+                    }
+                    (batch, results)
                 };
-                for rid in order {
+                let mut rest = batch.into_iter();
+                let mut unsent: Vec<(String, pb::InferResponse)> = Vec::new();
+                for (rid, resp) in rest.by_ref() {
                     if engine.shutdown_expired() || tx.is_closed() {
+                        unsent.push((rid, resp));
                         consumed_ok = false;
                         break;
                     }
-                    // Move the result out of the collection instead of cloning the whole
-                    // InferResponse; put it back if the receiver is gone so a later Collect can
-                    // still observe it.
-                    let resp = {
-                        let mut c = engine::lock(&slot_clone.inner);
-                        c.results.remove(&rid)
-                    };
-                    if let Some(resp) = resp {
-                        if let Err(err) = tx.blocking_send(Ok(resp)) {
-                            if let Ok(resp) = err.0 {
-                                let mut c = engine::lock(&slot_clone.inner);
-                                c.results.insert(rid, resp);
-                            }
-                            consumed_ok = false;
-                            break;
+                    if let Err(err) = tx.blocking_send(Ok(resp)) {
+                        if let Ok(resp) = err.0 {
+                            unsent.push((rid, resp));
                         }
+                        consumed_ok = false;
+                        break;
                     }
+                }
+                if !consumed_ok {
+                    // Put the untouched entries and every unsent result back so a later Collect
+                    // still observes them.
+                    unsent.extend(rest);
+                    let mut c = engine::lock(&slot_clone.inner);
+                    c.results.extend(leftovers);
+                    c.results.extend(unsent);
                 }
             }
             let released;
@@ -1283,7 +1319,7 @@ impl InferenceService for DlService {
             }
             slot_clone.cv.notify_all();
         });
-        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let stream = CollectStream { rx, slot };
         Ok(Response::new(Box::pin(stream)))
     }
 
