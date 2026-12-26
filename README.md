@@ -149,7 +149,7 @@ just build
 
 ### 预处理与批处理
 
-- **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换（stderr 记 `dlengine: color fallback ...`）。detection/segmentation/obb/pose 等 letterbox 任务的通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致；classification 仍走显式转换路径。
+- **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换。服务端主路径（classification 与非 classification）及 `preprocess_canvas` 的 letterbox 路径都将通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致。
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox；目标尺寸均为本次请求的有效尺寸（`input_size` 或模型默认尺寸），整请求全部输入项共享，解码的画布、锚点尺度、`prototypes` 上采样与坐标还原同样以有效尺寸为准。
 - **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
 - **合批**：仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
