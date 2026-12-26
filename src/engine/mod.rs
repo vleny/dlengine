@@ -740,7 +740,7 @@ pub(crate) fn wait_budget(engine: &Engine, deadline: Option<Instant>, cap: Durat
 }
 
 pub use execute::{
-    execute_bound, execute_prepared, SnapshotItem, SnapshotStorage, PayloadSnapshot,
+    execute_bound, execute_prepared, execute_validated_bound, SnapshotItem, SnapshotStorage, PayloadSnapshot,
     snapshot_payloads, snapshot_to_request,
 };
 pub use prepare::{
