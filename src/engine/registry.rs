@@ -302,6 +302,7 @@ impl Engine {
                     in_flight: AtomicUsize::new(0),
                     last_used: AtomicU64::new(lru_now()),
                     wait_events: Mutex::new(BTreeMap::new()),
+                    needs_cleanup: AtomicBool::new(false),
                 })
             };
 
@@ -432,6 +433,7 @@ impl Engine {
                 in_flight: AtomicUsize::new(0),
                 last_used: AtomicU64::new(lru_now()),
                 wait_events: Mutex::new(BTreeMap::new()),
+                needs_cleanup: AtomicBool::new(false),
             });
             write_lock(&self.models).insert(model_id, slot);
         }
@@ -575,6 +577,7 @@ impl Engine {
             if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
                 inner.unloaded = true;
+                slot.needs_cleanup.store(true, Ordering::SeqCst);
                 slot.notify_waiters();
             }
             removed
@@ -595,6 +598,9 @@ impl Engine {
     /// Safe to call repeatedly and concurrently; cleanup runs exactly once. Skipped while a
     /// primary load is in progress (state Loading/Warming); that loader calls back here when done.
     pub(crate) fn cleanup_unloaded_if_idle(self: &Arc<Self>, slot: &Arc<ModelSlot>) {
+        if !slot.needs_cleanup.load(Ordering::SeqCst) {
+            return;
+        }
         let (vram, ordinal, replicas) = {
             let mut inner = lock(&slot.inner);
             if !inner.unloaded
@@ -605,6 +611,7 @@ impl Engine {
                 return;
             }
             inner.cleaned = true;
+            slot.needs_cleanup.store(false, Ordering::SeqCst);
             let vram = inner.vram_bytes.saturating_mul(inner.replicas.len() as u64);
             let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
             inner.vram_bytes = 0;
@@ -770,6 +777,7 @@ impl Engine {
             in_flight: AtomicUsize::new(0),
             last_used: AtomicU64::new(lru_now()),
             wait_events: Mutex::new(BTreeMap::new()),
+            needs_cleanup: AtomicBool::new(false),
         });
         let resp = make_model_response(&slot);
         {

@@ -306,6 +306,9 @@ pub struct ModelSlot {
     /// Per-waiter wake events of requests queued for a replica, keyed by waiter sequence number.
     /// Guarded separately from `inner` so cancellation can wake waiters without the slot lock.
     pub wait_events: Mutex<BTreeMap<u64, Arc<WaiterEvent>>>,
+    /// Fast-path flag set when the slot is unloaded and waits for deferred cleanup; cleared once
+    /// cleanup has run. Lets lease drops and cleanup calls skip the slot lock while registered.
+    pub needs_cleanup: AtomicBool,
 }
 
 /// Wake event of one queued waiter so releases and queue changes can wake a single waiter.
@@ -696,8 +699,11 @@ impl Drop for SlotLease {
     fn drop(&mut self) {
         let prev = self.slot.in_flight.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0);
-        self.slot.cv.notify_all();
-        self.engine.cleanup_unloaded_if_idle(&self.slot);
+        // Plain requests only decrement a counter that no waiter blocks on; only an unloaded
+        // slot needs deferred cleanup (which wakes its own waiters).
+        if self.slot.needs_cleanup.load(Ordering::SeqCst) {
+            self.engine.cleanup_unloaded_if_idle(&self.slot);
+        }
     }
 }
 

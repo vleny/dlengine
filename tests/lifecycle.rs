@@ -9,7 +9,7 @@ use dlengine::manifest::{ColorFormat, InputSpec, Manifest, ProfileData, Task};
 use dlengine::onnx_check::GraphInfo;
 use dlengine::{pb, service};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -73,6 +73,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         in_flight: AtomicUsize::new(0),
         last_used: AtomicU64::new(0),
         wait_events: Mutex::new(BTreeMap::new()),
+        needs_cleanup: AtomicBool::new(false),
     })
 }
 
