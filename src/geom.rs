@@ -1678,8 +1678,10 @@ fn letterbox_to_planes(
     Ok(geom)
 }
 
-/// Classification Resize + CenterCrop directly into the NCHW f32 planes (u8 canvas avoided).
-/// The color fallback to `dst_color` is fused into the PIL resize sampling.
+/// Classification Resize + CenterCrop directly into the NCHW f32 planes: the crop window is
+/// sampled without materializing the full resized image, each sample is mapped to `dst_color`
+/// through the color fallback, and normalized through `norm_lut()`. Out-of-range crop pixels
+/// stay 0 (as in the zero-initialized u8 canvas).
 fn resize_center_crop_to_planes(
     src: ImageRef<'_>,
     target_w: u32,
@@ -1688,51 +1690,158 @@ fn resize_center_crop_to_planes(
     planes: &mut [f32],
 ) -> Result<LetterboxGeom, ()> {
     let lut = norm_lut();
-    let tw = target_w as usize;
-    let th = target_h as usize;
-    let dch = dst_color.channels();
-    debug_assert_eq!(dch, 3);
-    let hw = tw * th;
+    let hw = target_w as usize * target_h as usize;
     let (r_plane, rest) = planes.split_at_mut(hw);
     let (g_plane, b_plane) = rest.split_at_mut(hw);
     if target_w != target_h {
-        let resized = try_resize_pil_mapped(src, target_w, target_h, dst_color)?;
-        for y in 0..th {
-            let row = y * tw;
-            for x in 0..tw {
-                let si = (row + x) * dch;
-                let di = row + x;
-                r_plane[di] = lut[resized.pix[si] as usize];
-                g_plane[di] = lut[resized.pix[si + 1] as usize];
-                b_plane[di] = lut[resized.pix[si + 2] as usize];
-            }
-        }
+        write_resize_pil_crop_planes(
+            src, target_w, target_h, 0, 0, target_w, target_h, dst_color, r_plane, g_plane, b_plane, lut,
+        )?;
         return Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 });
     }
     let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
-    let resized = try_resize_pil_mapped(src, rw, rh, dst_color)?;
     // Out-of-range crop pixels stay 0 (as in the zero-initialized u8 canvas).
     r_plane.fill(0.0);
     g_plane.fill(0.0);
     b_plane.fill(0.0);
-    for y in 0..target_h {
-        let sy = top + y;
-        if sy >= resized.height {
-            continue;
-        }
-        for x in 0..target_w {
-            let sx = left + x;
-            if sx >= resized.width {
+    write_resize_pil_crop_planes(
+        src, rw, rh, left, top, target_w, target_h, dst_color, r_plane, g_plane, b_plane, lut,
+    )?;
+    Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left, top })
+}
+
+/// Two-pass PIL bilinear resize producing only the crop window `[left, left + target_w)` ×
+/// `[top, top + target_h)` of the `dst_w`×`dst_h` resized image, normalized directly into the
+/// NCHW planes. The color fallback to `dst_color` is fused into the sampling (same channel
+/// mapping as [`try_resize_pil_mapped`]); sample plans and arithmetic match
+/// [`try_resize_pil_crop`]. Out-of-range crop pixels are left untouched (callers pre-fill them
+/// with 0).
+#[allow(clippy::too_many_arguments)]
+fn write_resize_pil_crop_planes(
+    src: ImageRef<'_>,
+    dst_w: u32,
+    dst_h: u32,
+    left: u32,
+    top: u32,
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    r_plane: &mut [f32],
+    g_plane: &mut [f32],
+    b_plane: &mut [f32],
+    lut: &[f32; 256],
+) -> Result<(), ()> {
+    let sch = src.color.channels();
+    let dch = dst_color.channels();
+    debug_assert_eq!(dch, 3);
+    let map: [usize; 3] = [
+        map_src_channel(src.color, dst_color, 0),
+        map_src_channel(src.color, dst_color, 1),
+        map_src_channel(src.color, dst_color, 2),
+    ];
+    let tw = target_w as usize;
+    let mut put = |di: usize, pix: &[u8], si: usize| {
+        r_plane[di] = lut[pix[si + map[0]] as usize];
+        g_plane[di] = lut[pix[si + map[1]] as usize];
+        b_plane[di] = lut[pix[si + map[2]] as usize];
+    };
+    if dst_w == src.width && dst_h == src.height {
+        for y in 0..target_h {
+            let sy = top + y;
+            if sy >= src.height {
                 continue;
             }
-            let di = (y * target_w + x) as usize;
-            let si = ((sy * resized.width + sx) as usize) * dch;
-            r_plane[di] = lut[resized.pix[si] as usize];
-            g_plane[di] = lut[resized.pix[si + 1] as usize];
-            b_plane[di] = lut[resized.pix[si + 2] as usize];
+            for x in 0..target_w {
+                let sx = left + x;
+                if sx >= src.width {
+                    continue;
+                }
+                put((y * target_w + x) as usize, src.pix, ((sy * src.width + sx) as usize) * sch);
+            }
+        }
+        return Ok(());
+    }
+    // Horizontal pass: only the crop columns are produced when the width changes, mapped to
+    // `dst_color`.
+    let inter: Option<Image> = if dst_w != src.width {
+        let plan = pil_plan(src.width as usize, dst_w as usize, sch)?;
+        let sw = src.width as usize;
+        let dw = dst_w as usize;
+        let mut inter = Image::try_new(target_w, src.height, dst_color)?;
+        for y in 0..src.height as usize {
+            let src_row = &src.pix[y * sw * sch..(y + 1) * sw * sch];
+            let dst_row = &mut inter.pix[y * tw * dch..(y + 1) * tw * dch];
+            for i in 0..tw {
+                let x = left as usize + i;
+                if x >= dw {
+                    break;
+                }
+                let mut sums = [1i64 << 21; 3];
+                for t in &plan.taps[plan.offsets[x]..plan.offsets[x + 1]] {
+                    for c in 0..dch {
+                        sums[c] += src_row[t.off + map[c]] as i64 * t.w as i64;
+                    }
+                }
+                for c in 0..dch {
+                    dst_row[i * dch + c] = clip8_fixed(sums[c]);
+                }
+            }
+        }
+        Some(inter)
+    } else {
+        None
+    };
+    if dst_h != src.height {
+        let (cur_w, cur_pix): (u32, &[u8]) = match &inter {
+            Some(im) => (im.width, im.pix.as_slice()),
+            None => (src.width, src.pix),
+        };
+        let cur_w = cur_w as usize;
+        let row_stride = cur_w * dch;
+        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        for y in 0..target_h as usize {
+            let sy = top as usize + y;
+            if sy >= dst_h as usize {
+                continue;
+            }
+            for i in 0..tw {
+                // With a horizontal intermediate its columns are already the crop columns;
+                // otherwise the source is full-width and the crop offset applies here.
+                let x = if inter.is_some() { i } else { left as usize + i };
+                if x >= cur_w {
+                    break;
+                }
+                let mut sums = [1i64 << 21; 3];
+                for t in &plan.taps[plan.offsets[sy]..plan.offsets[sy + 1]] {
+                    let p = t.off + x * dch;
+                    for c in 0..dch {
+                        sums[c] += cur_pix[p + c] as i64 * t.w as i64;
+                    }
+                }
+                let mut row = [0u8; 3];
+                for c in 0..dch {
+                    row[c] = clip8_fixed(sums[c]);
+                }
+                put(y * tw + i, &row, 0);
+            }
+        }
+        return Ok(());
+    }
+    // Height unchanged: the horizontal intermediate already has the crop columns; copy the
+    // crop rows.
+    let inter = inter.ok_or(())?;
+    let row_stride = target_w as usize * dch;
+    for y in 0..target_h {
+        let sy = top + y;
+        if sy >= inter.height {
+            continue;
+        }
+        let s = sy as usize * row_stride;
+        for i in 0..tw {
+            put(y as usize * tw + i, &inter.pix[s..], i * dch);
         }
     }
-    Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left, top })
+    Ok(())
 }
 
 /// Full profile preprocessing into a caller-provided NCHW f32 buffer (1,3,H,W), which must
