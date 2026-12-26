@@ -637,8 +637,16 @@ pub(crate) fn run_session(
         backend.run(input, shape)
     }));
     match res {
-        Ok(r) => r,
+        Ok(r) => {
+            if r.is_err() {
+                // Inference failed: drop the cached CUDA device so the next run re-checks the
+                // driver's current context instead of trusting the thread-local shortcut.
+                crate::runtime::reset_current_cuda_device();
+            }
+            r
+        }
         Err(payload) => {
+            crate::runtime::reset_current_cuda_device();
             // The session state is unknown after a panic: mark the replica so the guard drops
             // and discards it instead of reusing it for later requests.
             if let Some(replica) = guard.replica() {

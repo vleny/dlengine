@@ -431,6 +431,7 @@ mod cuda_driver {
     type CuCtxPushCurrent = unsafe extern "system" fn(*mut c_void) -> i32;
     type CuCtxPopCurrent = unsafe extern "system" fn(*mut *mut c_void) -> i32;
     type CuCtxSetCurrent = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuCtxGetCurrent = unsafe extern "system" fn(*mut *mut c_void) -> i32;
     type CuCtxSynchronize = unsafe extern "system" fn() -> i32;
 
     struct CudaDriver {
@@ -445,6 +446,7 @@ mod cuda_driver {
         cu_ctx_push_current: Option<CuCtxPushCurrent>,
         cu_ctx_pop_current: Option<CuCtxPopCurrent>,
         cu_ctx_set_current: Option<CuCtxSetCurrent>,
+        cu_ctx_get_current: Option<CuCtxGetCurrent>,
         cu_ctx_synchronize: Option<CuCtxSynchronize>,
     }
 
@@ -497,6 +499,7 @@ mod cuda_driver {
                     let cu_ctx_pop_current: Option<CuCtxPopCurrent> = symbol(handle, b"cuCtxPopCurrent_v2\0")
                         .or_else(|| symbol(handle, b"cuCtxPopCurrent\0"));
                     let cu_ctx_set_current: Option<CuCtxSetCurrent> = symbol(handle, b"cuCtxSetCurrent\0");
+                    let cu_ctx_get_current: Option<CuCtxGetCurrent> = symbol(handle, b"cuCtxGetCurrent\0");
                     let cu_ctx_synchronize: Option<CuCtxSynchronize> = symbol(handle, b"cuCtxSynchronize\0");
                     match (cu_init, cu_device_get, cu_device_get_name, cu_device_total_mem) {
                         (Some(cu_init), Some(cu_device_get), Some(cu_device_get_name), Some(cu_device_total_mem)) => {
@@ -512,6 +515,7 @@ mod cuda_driver {
                                 cu_ctx_push_current,
                                 cu_ctx_pop_current,
                                 cu_ctx_set_current,
+                                cu_ctx_get_current,
                                 cu_ctx_synchronize,
                             })
                         }
@@ -643,12 +647,43 @@ mod cuda_driver {
         }
     }
 
+    /// True when the calling thread's current CUDA context is `ctx`. Returns `None` when the
+    /// driver or `cuCtxGetCurrent` is unavailable.
+    #[cfg(windows)]
+    pub fn current_context_matches(ctx: *mut c_void) -> Option<bool> {
+        if ctx.is_null() {
+            return Some(false);
+        }
+        let driver = driver()?;
+        let get_current = driver.cu_ctx_get_current?;
+        let mut current: *mut c_void = std::ptr::null_mut();
+        // SAFETY: driver function pointer is valid and called with the CUDA driver API signature.
+        let status = unsafe { get_current(&mut current) };
+        Some(status == 0 && current == ctx)
+    }
+
+    /// Primary context previously retained for `ordinal`, if any.
+    #[cfg(windows)]
+    pub fn primary_context(ordinal: usize) -> Option<*mut c_void> {
+        let contexts = primary_contexts();
+        let guard = contexts.lock().ok()?;
+        guard.get(&ordinal).map(|&PrimaryCtx(ctx)| ctx)
+    }
+
+    fn primary_contexts() -> &'static Mutex<HashMap<usize, PrimaryCtx>> {
+        // Retain each device's primary context once for the process lifetime; releasing it
+        // would reset a context shared with ONNX Runtime.
+        static PRIMARY_CONTEXTS: OnceLock<Mutex<HashMap<usize, PrimaryCtx>>> = OnceLock::new();
+        PRIMARY_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     /// Make the device's primary context current on the calling thread. Sessions for several
     /// GPUs may be run from the same blocking thread; ONNX Runtime's CUDA EP caches per-thread
     /// state and expects the thread's current device to match the session's device.
     ///
     /// On success returns `Ok(())`; on failure returns the CUDA driver error code that failed
     /// (or `-1` when the driver or a required symbol is unavailable), so the caller can log it.
+    #[cfg(windows)]
     pub fn try_set_current_device(ordinal: usize) -> Result<(), i32> {
         let Some(driver) = driver() else { return Err(-1) };
         let (Some(retain), Some(set_current)) = (driver.cu_primary_ctx_retain, driver.cu_ctx_set_current) else {
@@ -664,11 +699,7 @@ mod cuda_driver {
             if status != 0 {
                 return Err(status);
             }
-            // Retain the primary context once per device for the process lifetime; releasing it
-            // would reset a context shared with ONNX Runtime. Later calls only set it current.
-            static PRIMARY_CONTEXTS: OnceLock<Mutex<HashMap<usize, PrimaryCtx>>> = OnceLock::new();
-            let contexts = PRIMARY_CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()));
-            let mut guard = contexts.lock().map_err(|_| -1)?;
+            let mut guard = primary_contexts().lock().map_err(|_| -1)?;
             let ctx = match guard.get(&ordinal) {
                 Some(&PrimaryCtx(ctx)) => ctx,
                 None => {
@@ -681,6 +712,12 @@ mod cuda_driver {
                     ctx
                 }
             };
+            if let Some(get_current) = driver.cu_ctx_get_current {
+                let mut current: *mut c_void = std::ptr::null_mut();
+                if get_current(&mut current) == 0 && current == ctx {
+                    return Ok(());
+                }
+            }
             let status = set_current(ctx);
             if status != 0 {
                 return Err(status);
@@ -745,16 +782,43 @@ pub fn set_current_cuda_device(ordinal: usize) -> bool {
     }
 }
 
+thread_local! {
+    /// `(ordinal, primary context)` last made current on this thread by
+    /// `try_set_current_cuda_device`, so consecutive runs can confirm it with `cuCtxGetCurrent`
+    /// without the device lookup, primary-context map lock or `cuCtxSetCurrent`.
+    static CURRENT_CUDA_DEVICE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reset the per-thread cached CUDA device so the next run re-checks the driver's current
+/// context (used after inference failed or panicked).
+pub fn reset_current_cuda_device() {
+    CURRENT_CUDA_DEVICE.with(|c| c.set(None));
+}
+
 /// Set the calling thread's current CUDA device, logging a `dlengine:` diagnostic on failure.
+/// Skips the driver's device lookup, primary-context lock and `cuCtxSetCurrent` when
+/// `cuCtxGetCurrent` confirms the cached primary context for `ordinal` is still current.
 pub fn try_set_current_cuda_device(ordinal: usize) {
     #[cfg(windows)]
     {
+        if let Some((cached_ordinal, ctx)) = CURRENT_CUDA_DEVICE.with(|c| c.get()) {
+            if cached_ordinal == ordinal
+                && cuda_driver::current_context_matches(ctx as *mut std::ffi::c_void) == Some(true)
+            {
+                return;
+            }
+        }
         if let Err(code) = cuda_driver::try_set_current_device(ordinal) {
+            CURRENT_CUDA_DEVICE.with(|c| c.set(None));
             eprintln!(
                 "dlengine: failed to set current CUDA device {ordinal} (driver error {code}); \
                  continuing with the current context"
             );
+            return;
         }
+        let context = cuda_driver::primary_context(ordinal);
+        let verified = context.is_some_and(|ctx| cuda_driver::current_context_matches(ctx) == Some(true));
+        CURRENT_CUDA_DEVICE.with(|c| c.set(if verified { context.map(|ctx| (ordinal, ctx as usize)) } else { None }));
     }
     #[cfg(not(windows))]
     {
@@ -890,14 +954,24 @@ impl Backend {
         if let Some(ordinal) = self.device.ordinal {
             try_set_current_cuda_device(ordinal);
         }
-        let shape_i64: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-        let tensor = TensorRef::from_array_view((shape_i64, input))
+        // `&[usize]` implements `ToShape`; no per-run heap `Vec<i64>` is allocated.
+        let tensor = TensorRef::from_array_view((shape, input))
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create input tensor: {e}")))?;
         let mut outputs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => tensor])
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")))?;
+        let names_match = outputs.len() == self.output_names.len()
+            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
         let mut out = Vec::with_capacity(self.output_names.len());
+        if names_match {
+            // Graph outputs arrive in `session.outputs()` order: move each value out directly
+            // instead of looking up names one by one and cloning the value handles.
+            for (name, value) in outputs {
+                out.push((name.to_string(), value));
+            }
+            return Ok(out);
+        }
         for name in &self.output_names {
             let value = outputs
                 .remove(name.as_str())
