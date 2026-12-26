@@ -8,6 +8,79 @@ use std::collections::BTreeMap;
 
 pub const ENDPOINT_VERSION: u32 = 1;
 pub const PROTO_PACKAGE: &str = "dl.engine.v1";
+/// Major version fixed by [`PROTO_PACKAGE`] (`dl.engine.v1`).
+pub const PROTO_PACKAGE_MAJOR: u32 = 1;
+
+/// Protocol version `"<major>.<minor>"` (inference-protocol §2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProtocolVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ProtocolVersion {
+    /// Parse the §2.7 grammar: two decimal segments `0` or `[1-9][0-9]{0,8}`, separated by `.`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (major, minor) = s.split_once('.')?;
+        if minor.contains('.') {
+            return None;
+        }
+        Some(Self { major: parse_version_segment(major)?, minor: parse_version_segment(minor)? })
+    }
+}
+
+impl std::fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+fn parse_version_segment(segment: &str) -> Option<u32> {
+    let bytes = segment.as_bytes();
+    if bytes.is_empty() || bytes.len() > 9 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    segment.parse::<u32>().ok()
+}
+
+/// Current engine protocol version range `["1.0", "1.0"]` (inference-protocol §2.7, §9).
+pub const MIN_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+pub const MAX_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+
+/// Closed protocol version range `[min, max]`; both ends share the same major version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolRange {
+    pub min: ProtocolVersion,
+    pub max: ProtocolVersion,
+}
+
+impl ProtocolRange {
+    pub fn parse(min: &str, max: &str) -> Option<Self> {
+        let min = ProtocolVersion::parse(min)?;
+        let max = ProtocolVersion::parse(max)?;
+        if min.major != max.major || min > max {
+            return None;
+        }
+        Some(Self { min, max })
+    }
+
+    /// Compatible iff both ranges share a major version and have a non-empty intersection.
+    pub fn intersects(&self, other: &Self) -> bool {
+        if self.min.major != other.min.major {
+            return false;
+        }
+        let low = if self.min > other.min { self.min } else { other.min };
+        let high = if self.max < other.max { self.max } else { other.max };
+        low <= high
+    }
+}
+
+/// Compile-time protocol version range of this runtime (`[MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION]`).
+pub const RUNTIME_PROTOCOL_RANGE: ProtocolRange =
+    ProtocolRange { min: MIN_PROTOCOL_VERSION, max: MAX_PROTOCOL_VERSION };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -128,10 +201,49 @@ fn parse_loopback_address(addr: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// Validate a descriptor JSON object (unknown fields are ignored).
+fn descriptor_protocol_version(
+    obj: &serde_json::Map<String, Value>,
+    key: &'static str,
+) -> Result<ProtocolVersion, EndpointError> {
+    let Some(Value::String(s)) = obj.get(key) else {
+        return Err(EndpointError::new(
+            "ENDPOINT_INVALID",
+            key,
+            format!("{key} must be a string"),
+        ));
+    };
+    let Some(version) = ProtocolVersion::parse(s) else {
+        return Err(EndpointError::new(
+            "ENDPOINT_INVALID",
+            key,
+            format!("{key} `{s}` is not a valid \"<major>.<minor>\" version"),
+        ));
+    };
+    if version.major != PROTO_PACKAGE_MAJOR {
+        return Err(EndpointError::new(
+            "ENDPOINT_INVALID",
+            key,
+            format!("{key} major version must match proto package `{PROTO_PACKAGE}`"),
+        ));
+    }
+    Ok(version)
+}
+
+/// Validate a descriptor JSON object against the runtime's protocol version range (unknown
+/// fields are ignored).
 pub fn validate_descriptor(
     descriptor: &Value,
     platform: Platform,
+) -> Result<ValidatedDescriptor, EndpointError> {
+    validate_descriptor_with_caller_range(descriptor, platform, RUNTIME_PROTOCOL_RANGE)
+}
+
+/// Validate a descriptor JSON object against an explicit caller protocol version range
+/// (unknown fields are ignored).
+pub fn validate_descriptor_with_caller_range(
+    descriptor: &Value,
+    platform: Platform,
+    caller_protocol_range: ProtocolRange,
 ) -> Result<ValidatedDescriptor, EndpointError> {
     let obj = descriptor.as_object().ok_or_else(|| {
         EndpointError::new("ENDPOINT_INVALID", "endpoint_version", "descriptor must be a JSON object")
@@ -190,6 +302,30 @@ pub fn validate_descriptor(
             "ENDPOINT_INVALID",
             "transport",
             "unix transport is not supported on Windows",
+        ));
+    }
+
+    let min_protocol_version = descriptor_protocol_version(obj, "min_protocol_version")?;
+    let max_protocol_version = descriptor_protocol_version(obj, "max_protocol_version")?;
+    if min_protocol_version > max_protocol_version {
+        return Err(EndpointError::new(
+            "ENDPOINT_INVALID",
+            "max_protocol_version",
+            "min_protocol_version must not exceed max_protocol_version",
+        ));
+    }
+    let engine_range = ProtocolRange { min: min_protocol_version, max: max_protocol_version };
+    if !engine_range.intersects(&caller_protocol_range) {
+        return Err(EndpointError::new(
+            "ENDPOINT_PROTOCOL_VERSION_UNSUPPORTED",
+            "protocol_version",
+            format!(
+                "engine protocol range [{}, {}] does not intersect caller range [{}, {}]",
+                engine_range.min,
+                engine_range.max,
+                caller_protocol_range.min,
+                caller_protocol_range.max
+            ),
         ));
     }
 

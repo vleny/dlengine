@@ -24,7 +24,9 @@
         "IMAGE_FORMAT_TIFF",
         "IMAGE_FORMAT_JPEG2000"
       ],
-      "protocol_version": "1.0"
+      "protocol_version": "1.0",
+      "min_protocol_version": "1.0",
+      "max_protocol_version": "1.0"
     }
   },
   "expect": {

@@ -1,5 +1,6 @@
 //! Engine residency: model loading, replica pool management and eviction.
 
+use crate::endpoint::{MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION};
 use crate::manifest::{ColorFormat, Manifest, Task};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
@@ -15,7 +16,7 @@ use super::{
     MAX_INLINE_PAYLOAD_BYTES, MAX_ITEMS, MAX_ITEM_PAYLOAD_BYTES,
     MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
-    ModelSlot, ModelState, PROTOCOL_VERSION,
+    ModelSlot, ModelState,
     Replica, SlotInner, SlotLease,
     check_wait_abort, lock, read_lock,
     replica_backoff_delay, replica_idle_expired, wait_budget,
@@ -902,7 +903,9 @@ impl Engine {
                 pb::ImageFormat::Tiff as i32,
                 pb::ImageFormat::Jpeg2000 as i32,
             ],
-            protocol_version: PROTOCOL_VERSION.to_string(),
+            protocol_version: MAX_PROTOCOL_VERSION.to_string(),
+            min_protocol_version: MIN_PROTOCOL_VERSION.to_string(),
+            max_protocol_version: MAX_PROTOCOL_VERSION.to_string(),
             limits: Some(pb::EngineLimits {
                 max_items: MAX_ITEMS as u32,
                 max_model_id_bytes: MAX_MODEL_ID_BYTES as u32,

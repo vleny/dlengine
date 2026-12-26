@@ -788,6 +788,17 @@ fn parse_dacl(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec<DaclEntr
     Ok(Some(out))
 }
 
+fn caller_protocol_range(obj: &Map<String, Value>) -> Result<endpoint::ProtocolRange, ExecError> {
+    let Some(v) = obj.get("caller_protocol_range") else {
+        return Ok(endpoint::RUNTIME_PROTOCOL_RANGE);
+    };
+    let range = as_object(v, "caller_protocol_range")?;
+    let min = get_str(range, "min_protocol_version")?;
+    let max = get_str(range, "max_protocol_version")?;
+    endpoint::ProtocolRange::parse(min, max)
+        .ok_or_else(|| invalid("caller_protocol_range is invalid"))
+}
+
 fn run_endpoint(input: &Value) -> Result<Value, ExecError> {
     let obj = as_object(input, "input")?;
     let op = get_str(obj, "op")?;
@@ -795,8 +806,10 @@ fn run_endpoint(input: &Value) -> Result<Value, ExecError> {
         "validate_descriptor" => {
             let platform = parse_platform(obj)?;
             let descriptor = get(obj, "descriptor")?;
+            let caller_range = caller_protocol_range(obj)?;
             let validated =
-                endpoint::validate_descriptor(descriptor, platform).map_err(ep_err)?;
+                endpoint::validate_descriptor_with_caller_range(descriptor, platform, caller_range)
+                    .map_err(ep_err)?;
             match validated {
                 ValidatedDescriptor::Tcp { host, port, tls_enabled, server_name, ca_cert_path } => {
                     let mut m = Map::new();

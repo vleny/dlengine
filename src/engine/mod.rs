@@ -27,7 +27,6 @@ pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 536_870_912;
 pub const MAX_INLINE_PAYLOAD_BYTES: u64 = 134_217_728;
 pub const MAX_MESSAGE_BYTES: u32 = 135_266_304;
 pub const MAX_RESPONSE_BYTES: usize = 135_266_304;
-pub const PROTOCOL_VERSION: &str = "1.0";
 pub const ENGINE_VERSION: &str = concat!("dlengine-", env!("CARGO_PKG_VERSION"));
 pub const MAX_COLLECTION_RESULTS: usize = 4096;
 pub const MAX_GLOBAL_COLLECTION_PENDING: usize = 4096;

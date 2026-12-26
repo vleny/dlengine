@@ -11,7 +11,8 @@
 
 | 目录 | 来源 tag |
 |---|---|
-| `cases/manifest/`、`cases/vlenym/`、`cases/geometry/`、`cases/rle/`、`cases/preprocess/`、`cases/decode/`、`cases/endpoint/`、`cases/imaging/`、`cases/protocol/` | `inference-v1-rc.5` |
+| `cases/manifest/`、`cases/vlenym/`、`cases/geometry/`、`cases/rle/`、`cases/preprocess/`、`cases/decode/`、`cases/imaging/` | `inference-v1-rc.5` |
+| `cases/endpoint/`、`cases/protocol/` | `inference-v1-rc.6` |
 
 ## 覆盖范围
 
@@ -25,9 +26,9 @@
 | `cases/rle/` | 14 | `specs/inference-protocol.md` §4.2 |
 | `cases/preprocess/` | 16 | `profiles/yolov8/common.md` §2.1、§2.2 |
 | `cases/decode/` | 26 | `profiles/README.md` 与各 Profile |
-| `cases/endpoint/` | 31 | `specs/inference-protocol.md` §1.2 |
+| `cases/endpoint/` | 39 | `specs/inference-protocol.md` §1.2 |
 | `cases/imaging/` | 17 | `specs/inference-protocol.md` §3.2、`specs/annotation-export.md`（由 `tests/imaging_conformance.rs` 独立运行） |
-| `cases/protocol/` | 50 | `specs/inference-protocol.md` §2–§4 |
+| `cases/protocol/` | 54 | `specs/inference-protocol.md` §2–§4 |
 
 `imaging` 用例已纳入快照，由 `tests/imaging_conformance.rs` 独立运行；`vleny-conformance` 运行器覆盖其余八类（含 `protocol`），不运行 imaging。
 
@@ -42,10 +43,12 @@
 在有上游检出的环境中，按上表来源 tag 将各类别整目录复制到本目录（只增删文件，不修改内容；上游工作树不干净时先用 `git archive <tag>` 解到临时目录再复制）：
 
 ```bash
-# 全部已覆盖类别均取自 inference-v1-rc.5（示例：manifest）
+# manifest 取自 inference-v1-rc.5（vlenym/geometry/rle/preprocess/decode/imaging 同）
 git -C ../dl-specifications archive inference-v1-rc.5 conformance/cases/manifest | tar -x -C /tmp/spec-sync
 cp -r /tmp/spec-sync/conformance/cases/manifest conformance/cases/manifest
-# vlenym/geometry/rle/preprocess/decode/endpoint/imaging/protocol 同样取自 inference-v1-rc.5
+# endpoint、protocol 取自 inference-v1-rc.6
+git -C ../dl-specifications archive inference-v1-rc.6 conformance/cases/endpoint conformance/cases/protocol | tar -x -C /tmp/spec-sync
+cp -r /tmp/spec-sync/conformance/cases/endpoint /tmp/spec-sync/conformance/cases/protocol conformance/cases/
 ```
 
 同步后更新本文件的用例数，并运行：

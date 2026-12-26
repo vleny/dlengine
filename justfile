@@ -9,7 +9,7 @@ set positional-arguments
 
 version := replace_regex(read('Cargo.toml'), '(?s)^.*?\nversion = "([^"]+)".*$', '$1')
 # Supported protocol and Profile versions, shown in every release's notes.
-supported_versions := "支持的协议版本：推理协议 v1（dl.engine.v1，protocol_version=1.0，endpoint_version=1）；支持的 Profile 版本：v1.0（yolov8 / yolov11 × classification、detection、segmentation、obb、pose）"
+supported_versions := "支持的协议版本：推理协议 v1（dl.engine.v1，protocol_version=1.0，min_protocol_version=1.0，max_protocol_version=1.0，endpoint_version=1）；支持的 Profile 版本：v1.0（yolov8 / yolov11 × classification、detection、segmentation、obb、pose）"
 ort_version := "1.32.0"
 # CUDA 13 is the default ORT GPU build; set VLENY_ORT_CUDA=12 on CUDA 12 hosts.
 default_cuda := env('VLENY_ORT_CUDA', '13')

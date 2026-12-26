@@ -14,7 +14,7 @@ Vleny 推理引擎，Rust crate `dlengine` 0.1.0。以独立进程运行，通�
 
 | 版本 | 支持的协议版本 | 支持的 Profile 版本 |
 |---|---|---|
-| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容） |
+| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，协议版本区间 `["1.0", "1.0"]`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容） |
 
 ## 快速开始
 
@@ -28,7 +28,7 @@ just build
 - **启动**：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
 ```json
-{"endpoint_version":1,"proto_package":"dl.engine.v1","transport":"tcp","address":"127.0.0.1:<port>","tls":{"enabled":false}}
+{"endpoint_version":1,"proto_package":"dl.engine.v1","min_protocol_version":"1.0","max_protocol_version":"1.0","transport":"tcp","address":"127.0.0.1:<port>","tls":{"enabled":false}}
 ```
 
 - **连接**：客户端读取端点文件后连接 `dl.engine.v1.InferenceService`，无需约定端口。
@@ -268,7 +268,7 @@ dlengine status --endpoint /path/to/engine-endpoint.json
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `--endpoint PATH` | 同 server 端点路径规则 | 必须为绝对路径，否则 exit 2 |
-| `--json` | 关 | 输出结构化 JSON：`engine_version`、`protocol_version`、`backend`、`device`、`vram_total_bytes`、`vram_used_bytes`、`models`（`model_id`、`state`、`task_type`、`family`、`sha256`、`profile_version`、`vram_bytes`、仅出错时的 `last_error`） |
+| `--json` | 关 | 输出结构化 JSON：`engine_version`、`protocol_version`、`min_protocol_version`、`max_protocol_version`、`backend`、`device`、`vram_total_bytes`、`vram_used_bytes`、`models`（`model_id`、`state`、`task_type`、`family`、`sha256`、`profile_version`、`vram_bytes`、仅出错时的 `last_error`） |
 
 - 模型状态名：`loading`、`warming`、`ready`、`idle`、`error`、`unknown`；`last_error.reason` 为 `package` / `backend` / `unknown`。
 - 连接与 RPC 超时均为 5 秒；仅支持明文 TCP，描述符要求 TLS 或使用 unix 传输时给出明确错误。
@@ -339,7 +339,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ### `GetSystemInfo`
 
-- 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
+- 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`min_protocol_version="1.0"`、`max_protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
 - `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为最近一次加载的实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
 - `vram_used_bytes`：各 `READY` 模型每副本估算显存之和（`vram_bytes × 副本数`；CPU 模型计 0）；`models[].vram_bytes` 为该模型全部副本的估算值之和。
 - `limits`：见下表。

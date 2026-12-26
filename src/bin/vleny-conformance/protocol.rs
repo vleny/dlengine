@@ -1,6 +1,7 @@
 //! Protocol conformance adapter (inference-protocol §2/§3/§5).
 
 use super::{as_str, invalid, ExecError};
+use dlengine::endpoint::{ProtocolRange, ProtocolVersion};
 use dlengine::err::CErr;
 use dlengine::imaging;
 use dlengine::manifest::{self, ColorFormat, ParamValue, Task};
@@ -36,6 +37,15 @@ fn proto_from_cerr(e: CErr) -> ProtoErr {
 
 fn non_compliant(field_path: &str) -> ExecError {
     ProtoErr::new("ENGINE_NON_COMPLIANT", field_path, "engine response is not compliant").into_exec()
+}
+
+fn protocol_version_unsupported() -> ExecError {
+    ProtoErr::new(
+        "ENDPOINT_PROTOCOL_VERSION_UNSUPPORTED",
+        "protocol_version",
+        "engine protocol version range does not support the caller",
+    )
+    .into_exec()
 }
 
 pub fn run_protocol(input: &Value) -> Result<Value, ExecError> {
@@ -1773,6 +1783,23 @@ fn run_get_system_info(obj: &Map<String, Value>) -> Result<Value, ExecError> {
     let expected = ["jpeg", "png", "webp", "bmp", "tiff", "jpeg2000"];
     if seen.len() != expected.len() || !expected.iter().all(|f| seen.contains(f)) {
         return Err(non_compliant("supported_image_formats"));
+    }
+    let (Some(min), Some(max)) = (
+        resp.get("min_protocol_version").and_then(Value::as_str),
+        resp.get("max_protocol_version").and_then(Value::as_str),
+    ) else {
+        return Err(protocol_version_unsupported());
+    };
+    let Some(engine_range) = ProtocolRange::parse(min, max) else {
+        return Err(protocol_version_unsupported());
+    };
+    match resp.get("protocol_version").and_then(Value::as_str) {
+        Some(pv) if pv == max && ProtocolVersion::parse(pv).is_some() => {}
+        _ => return Err(protocol_version_unsupported()),
+    }
+    let caller_range = super::caller_protocol_range(obj)?;
+    if !engine_range.intersects(&caller_range) {
+        return Err(protocol_version_unsupported());
     }
     Ok(json!({"compliant": true}))
 }

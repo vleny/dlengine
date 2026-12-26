@@ -361,4 +361,6 @@ message GetSystemInfoResponse {
   repeated ImageFormat supported_image_formats = 7; // 引擎支持的编码图像格式，语义见推理协议 §2.7
   string protocol_version = 8; // 引擎协议版本 "<major>.<minor>"，当前 "1.0"，语义见推理协议 §2.7
   EngineLimits limits = 9;     // 引擎上限，必带，语义见推理协议 §2.7
+  string min_protocol_version = 10; // 引擎接受的对端协议最低版本，语义见推理协议 §2.7
+  string max_protocol_version = 11; // 引擎实现的协议最高版本，语义见推理协议 §2.7
 }
