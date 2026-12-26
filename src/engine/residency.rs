@@ -647,7 +647,7 @@ impl Engine {
         target: &LoadTarget,
     ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
         let is_cuda = matches!(target, LoadTarget::Cuda { .. });
-        let backend = match Backend::load_unwarmed(&slot.onnx_path, target) {
+        let backend = match Backend::load_unwarmed(&slot.onnx_path, target, slot.graph.all_static()) {
             Ok(b) => b,
             Err((_, msg)) => {
                 return Err(if is_cuda {
@@ -687,7 +687,8 @@ impl Engine {
         slot: &Arc<ModelSlot>,
         target: &LoadTarget,
     ) -> Result<Backend, String> {
-        let mut backend = Backend::load_unwarmed(&slot.onnx_path, target).map_err(|(_, msg)| msg)?;
+        let mut backend =
+            Backend::load_unwarmed(&slot.onnx_path, target, slot.graph.all_static()).map_err(|(_, msg)| msg)?;
         let (h, w) = (
             slot.manifest.profile_data.input.height as usize,
             slot.manifest.profile_data.input.width as usize,
