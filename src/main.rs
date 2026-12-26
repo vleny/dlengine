@@ -15,6 +15,27 @@ const PROTO_PACKAGE: &str = "dl.engine.v1";
 /// graceful drain deadline has passed.
 const SHUTDOWN_RUNTIME_DRAIN: Duration = Duration::from_secs(1);
 
+// HTTP/2 transport tuning for the gRPC server. These only affect transport flow control and
+// connection limits; the wire format and service semantics are unchanged.
+/// Per-stream receive window (4 MiB): large responses up to `MAX_RESPONSE_BYTES` no longer stall
+/// on frequent 64 KiB-level `WINDOW_UPDATE` round trips.
+const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+/// Connection-level receive window, kept bounded (not streams × stream window) so a connection
+/// with many concurrent streams does not reserve memory proportional to the stream count.
+const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 32 * 1024 * 1024;
+/// Maximum HTTP/2 frame payload size (1 MiB): larger frames mean fewer send/recv calls and
+/// headers per byte while staying far below the protocol maximum (16 MiB - 1).
+const HTTP2_MAX_FRAME_BYTES: u32 = 1024 * 1024;
+/// Concurrent HTTP/2 streams per connection (bounds connection resources from slow clients).
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
+/// Max concurrent in-flight RPC handlers per connection; excess requests wait for a slot
+/// (backpressure) instead of being rejected.
+const HTTP2_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 256;
+/// Keepalive ping interval: detects half-open or idle-dead peer connections.
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for a keepalive ping acknowledgement before closing the connection.
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Resolve the endpoint descriptor path: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform
 /// default. Every source must yield an absolute path; errors carry `ENDPOINT_PATH_INVALID(path)`.
 fn resolve_endpoint_path() -> Result<PathBuf, String> {
@@ -352,6 +373,13 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         shutdown_engine.begin_shutdown();
     };
     let result = tonic::transport::Server::builder()
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES)
+        .max_frame_size(HTTP2_MAX_FRAME_BYTES)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+        .concurrency_limit_per_connection(HTTP2_CONCURRENCY_LIMIT_PER_CONNECTION)
+        .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
         .add_service(service)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
