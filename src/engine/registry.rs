@@ -25,6 +25,17 @@ use super::{
 };
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_inner(path, data, true)
+}
+
+/// Write `data` to a temp sibling and rename it into place without flushing to disk. Used for
+/// `meta.json` after `model.onnx` has already been synced: a missing or partial `meta.json` is
+/// treated as an incomplete persist by `restore_persisted`, so the rename itself is the commit.
+fn write_atomic_unsynced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_inner(path, data, false)
+}
+
+fn write_atomic_inner(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(
         ".{}.tmp-{}-{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
@@ -35,7 +46,9 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, path)
     })();
@@ -43,6 +56,44 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Temp persistence dir produced while unpacking a package for `register_model`.
+struct StreamedPersist {
+    models_root: PathBuf,
+    dir_name: String,
+    tmp_dir: PathBuf,
+}
+
+/// Stream the package from `reader` into a fresh temp dir under `<store_dir>/models`, validating
+/// and syncing `model.onnx`. The temp dir is removed if validation fails.
+fn stream_package_for_register<R: std::io::Read + std::io::Seek>(
+    store_dir: &Path,
+    model_id: &str,
+    reader: R,
+) -> CResult<(vlenym::StreamedPackage, StreamedPersist)> {
+    let models_root = store_dir.join("models");
+    std::fs::create_dir_all(&models_root).map_err(|e| {
+        CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
+    })?;
+    let dir_name = model_dir_name(model_id);
+    let tmp_dir = models_root.join(format!(
+        ".tmp-{}-{}-{}",
+        dir_name,
+        std::process::id(),
+        REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp_onnx = tmp_dir.join("model.onnx");
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
+    }
+    match vlenym::load_package_stream(reader, &tmp_onnx) {
+        Ok(loaded) => Ok((loaded, StreamedPersist { models_root, dir_name, tmp_dir })),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            Err(e)
+        }
+    }
 }
 
 /// Open a local model package path, checking it is a regular file within the 4 GiB package cap.
@@ -671,15 +722,9 @@ impl Engine {
                 }
             }
         }
-        // A Path source streams `model.onnx` into the private store's temp dir while validating;
-        // a Bytes source (gRPC upload / tests) is validated from memory and then persisted.
-        struct StreamedPersist {
-            models_root: PathBuf,
-            dir_name: String,
-            tmp_dir: PathBuf,
-            tmp_onnx: PathBuf,
-        }
-        let (manifest, graph, model_onnx, sha, key_sem, streamed) = match source {
+        // Both sources stream `model.onnx` into the private store's temp dir while validating and
+        // computing its SHA-256; the ONNX graph is decoded once from that written file.
+        let (loaded, streamed) = match source {
             SourceInput::Path(p) => {
                 if p.is_empty() {
                     return Err(CErr::bad("path must be non-empty"));
@@ -688,49 +733,18 @@ impl Engine {
                     e.field_path = Some("source.path".into());
                     e
                 })?;
-                let models_root = self.store_dir.join("models");
-                std::fs::create_dir_all(&models_root).map_err(|e| {
-                    CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
-                })?;
-                let dir_name = model_dir_name(model_id);
-                let tmp_dir = models_root.join(format!(
-                    ".tmp-{}-{}-{}",
-                    dir_name,
-                    std::process::id(),
-                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-                ));
-                let tmp_onnx = tmp_dir.join("model.onnx");
-                if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-                    return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
-                }
-                match vlenym::load_package_stream(f, &tmp_onnx) {
-                    Ok(loaded) => {
-                        let key_sem = crate::manifest::key_semantics(&loaded.manifest);
-                        (
-                            loaded.manifest,
-                            loaded.graph,
-                            None,
-                            loaded.model_sha256,
-                            key_sem,
-                            Some(StreamedPersist { models_root, dir_name, tmp_dir, tmp_onnx }),
-                        )
-                    }
-                    Err(e) => {
-                        let _ = std::fs::remove_dir_all(&tmp_dir);
-                        return Err(e);
-                    }
-                }
+                stream_package_for_register(&self.store_dir, model_id, f)?
             }
             SourceInput::Bytes(b) => {
                 if b.len() as u64 > MAX_PACKAGE_BYTES {
                     return Err(CErr::package("package", "package exceeds 4 GiB limit"));
                 }
-                let vlenym::LoadedPackage { manifest, graph, model_onnx, model_sha256 } =
-                    vlenym::load_package(b)?;
-                let key_sem = crate::manifest::key_semantics(&manifest);
-                (manifest, graph, Some(model_onnx), model_sha256, key_sem, None)
+                stream_package_for_register(&self.store_dir, model_id, std::io::Cursor::new(b))?
             }
         };
+        let vlenym::StreamedPackage { manifest, graph, model_sha256: sha } = loaded;
+        let key_sem = crate::manifest::key_semantics(&manifest);
+        let StreamedPersist { models_root, dir_name, tmp_dir } = streamed;
 
         // Serialize the check-persist-register section so concurrent LoadModel/UnloadModel calls
         // for the same model_id cannot interleave their persistence writes.
@@ -738,9 +752,7 @@ impl Engine {
         {
             let models = read_lock(&self.models);
             if let Some(existing) = models.get(model_id) {
-                if let Some(s) = &streamed {
-                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
-                }
+                let _ = std::fs::remove_dir_all(&tmp_dir);
                 if let ModelState::Error { .. } = existing.state() {
                     return Err(CErr::new(
                         Code::ModelFailed,
@@ -757,56 +769,28 @@ impl Engine {
             }
         }
 
-        // Persist private copy into a fresh temp directory, then rename it into place atomically.
-        let (models_root, dir_name, tmp_dir, tmp_onnx, onnx_bytes) = match streamed {
-            Some(s) => (s.models_root, s.dir_name, s.tmp_dir, s.tmp_onnx, None),
-            None => {
-                let models_root = self.store_dir.join("models");
-                std::fs::create_dir_all(&models_root).map_err(|e| {
-                    CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
-                })?;
-                let dir_name = model_dir_name(model_id);
-                let tmp_dir = models_root.join(format!(
-                    ".tmp-{}-{}-{}",
-                    dir_name,
-                    std::process::id(),
-                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-                ));
-                let tmp_onnx = tmp_dir.join("model.onnx");
-                (models_root, dir_name, tmp_dir, tmp_onnx, model_onnx)
-            }
-        };
-        let dir = models_root.join(&dir_name);
+        // `model.onnx` is already written and synced in the temp dir; write `meta.json` last
+        // without another fsync. A crash before meta.json is complete leaves a dir that
+        // `restore_persisted` treats as incomplete, so the rename is the commit point.
         let tmp_meta = tmp_dir.join("meta.json");
-        let persist = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(&tmp_dir)?;
-            if let Some(bytes) = &onnx_bytes {
-                write_atomic(&tmp_onnx, bytes)?;
-            }
-            let meta = serde_json::json!({
-                "model_id": model_id,
-                "sha256": sha,
-                "family": manifest.family,
-                "task_type": manifest.task_type,
-                "profile_version": manifest.profile_version,
-                "manifest": manifest_to_value(&manifest),
-                "key_semantics": key_sem,
-                "graph": &graph,
-            });
-            // meta.json is written last: a dir without meta.json is an incomplete persist.
-            write_atomic(&tmp_meta, meta.to_string().as_bytes())
-        })();
-        if let Err(e) = persist {
+        let meta = serde_json::json!({
+            "model_id": model_id,
+            "sha256": sha,
+            "family": manifest.family,
+            "task_type": manifest.task_type,
+            "profile_version": manifest.profile_version,
+            "manifest": manifest_to_value(&manifest),
+            "key_semantics": key_sem,
+            "graph": &graph,
+        });
+        if let Err(e) = write_atomic_unsynced(&tmp_meta, meta.to_string().as_bytes()) {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
-        // The model bytes (in-memory upload or streamed temp file) are persisted; release before
-        // slot setup.
-        drop(onnx_bytes);
         // A pre-existing final dir can be an orphan from a crashed earlier run, or the still-
         // referenced copy of an unloaded slot with in-flight requests. Never delete it here;
         // publish under a fresh sibling directory name instead.
-        let mut final_dir = dir;
+        let mut final_dir = models_root.join(&dir_name);
         if final_dir.exists() {
             final_dir = models_root.join(format!(
                 "{}-{}-{}",
@@ -822,6 +806,9 @@ impl Engine {
         let dir = final_dir;
         let onnx_path = dir.join("model.onnx");
 
+        // The streamed model.onnx was hashed and decoded from the file just written and synced;
+        // record its identity so the initial load does not re-read, re-hash or re-parse it.
+        let verified = ModelSlot::onnx_stamp(&onnx_path);
         let slot = Arc::new(ModelSlot {
             model_id: model_id.to_string(),
             sha256: sha.clone(),
@@ -850,7 +837,7 @@ impl Engine {
             last_used: AtomicU64::new(lru_now()),
             wait_events: Mutex::new(BTreeMap::new()),
             needs_cleanup: AtomicBool::new(false),
-            verified_onnx: Mutex::new(None),
+            verified_onnx: Mutex::new(verified),
         });
         let resp = make_model_response(&slot);
         {
