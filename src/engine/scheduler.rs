@@ -228,11 +228,15 @@ impl Replica {
 /// default 64 MiB). Larger requests allocate a one-off buffer instead of retaining it.
 pub const DEFAULT_TENSOR_SCRATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Resolved once and cached for the lifetime of the process.
 pub(crate) fn tensor_scratch_max_bytes() -> usize {
-    std::env::var("VLENY_TENSOR_SCRATCH_MAX_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_TENSOR_SCRATCH_MAX_BYTES)
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        std::env::var("VLENY_TENSOR_SCRATCH_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_TENSOR_SCRATCH_MAX_BYTES)
+    })
 }
 
 /// Run `f` with a slice of `len` f32 elements backed by the replica's reusable buffer when it
