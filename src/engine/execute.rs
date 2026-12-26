@@ -6,6 +6,7 @@ use crate::manifest::{ColorFormat, InputSize, Task};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::ReadError;
+use bytes::Bytes;
 use ort::value::DynValue;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -511,7 +512,7 @@ pub(crate) fn item_result_from(out: decode::ItemOutput) -> pb::ItemResult {
             label: d.label,
             score: d.score,
             bbox: d.bbox.map(|b| pb::BBox { x1: b[0], y1: b[1], x2: b[2], y2: b[3] }),
-            mask_rle: d.mask_rle.unwrap_or_default(),
+            mask_rle: d.mask_rle.map(Bytes::from).unwrap_or_default(),
             quad: d.quad.map(|q| pb::Quad {
                 x1: q[0],
                 y1: q[1],
@@ -718,8 +719,8 @@ pub(crate) fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> 
 // ---------------------------------------------------------------------------
 
 pub enum SnapshotStorage {
-    Pixels(Vec<u8>),
-    Encoded { data: Vec<u8>, format: Option<i32> },
+    Pixels(Bytes),
+    Encoded { data: Bytes, format: Option<i32> },
     /// Valid shm reference whose slot bytes are read once validation passes.
     PendingShm(pb::ShmSlot),
     /// Placeholder: the item must be rejected with this error (already determined at Submit time).
@@ -944,7 +945,7 @@ pub fn snapshot_payloads(
                 reg.expire();
                 for (idx, r) in reads {
                     match r {
-                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data),
+                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data.into()),
                         Err(e) => {
                             item_err.insert(idx, shm_read_error(idx as u32, e));
                         }

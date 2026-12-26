@@ -21,9 +21,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PROTOC");
     let mut config = tonic_prost_build::Config::new();
     config.protoc_executable(protoc);
-    // Weight payloads are never inspected by graph validation; generate raw_data as Bytes so
-    // the decoder can skip it without copying the payload into the decoded model.
-    config.bytes([".onnx.TensorProto.raw_data"]);
+    // Large byte payloads are generated as Bytes so prost/tonic can slice them out of the
+    // decoded request buffer (BytesMut::copy_to_bytes) without an extra copy per field.
+    config.bytes([
+        ".onnx.TensorProto.raw_data",
+        ".dl.engine.v1.ModelPackageChunk.data",
+        ".dl.engine.v1.EncodedImage.data",
+        ".dl.engine.v1.PixelPayload.pixels",
+        ".dl.engine.v1.Detection.mask_rle",
+    ]);
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)

@@ -595,7 +595,7 @@ mod tests {
                 label: "cat".into(),
                 score: 0.6,
                 bbox: Some(BBox { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0 }),
-                mask_rle: vec![1, 2],
+                mask_rle: vec![1, 2].into(),
                 ..Default::default()
             }],
             scores: vec![],

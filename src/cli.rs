@@ -7,6 +7,7 @@ use crate::manifest::Task;
 use crate::pb;
 use crate::runtime;
 use crate::status::StatusArgs;
+use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -343,7 +344,7 @@ struct InferOutcome {
     /// Image dimensions parsed from the bytes read for inference (populated for `--format`).
     dims: Vec<Result<export::ImageDims, String>>,
     /// Original encoded image bytes recovered after inference (populated for `--render`).
-    images: Vec<Vec<u8>>,
+    images: Vec<Bytes>,
     result: pb::InferResult,
 }
 
@@ -414,7 +415,10 @@ async fn run_async(args: &PredictArgs, files: Vec<PathBuf>, state_dir: PathBuf) 
         items.push(pb::InferItem {
             frame: None,
             payload: Some(pb::PixelPayload {
-                storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage { data, format: None })),
+                storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage {
+                    data: Bytes::from(data),
+                    format: None,
+                })),
             }),
         });
     }

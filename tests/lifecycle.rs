@@ -96,7 +96,7 @@ fn frame(w: u32, h: u32, stride: u32) -> pb::Frame {
 fn pixels_item(f: pb::Frame, data: Vec<u8>) -> pb::InferItem {
     pb::InferItem {
         frame: Some(f),
-        payload: Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(data)) }),
+        payload: Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(data.into())) }),
     }
 }
 
