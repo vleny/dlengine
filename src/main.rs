@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use dlengine::cli::{self, Cli, Command};
+use dlengine::endpoint::{MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION};
 use dlengine::engine::{self, Engine};
 use dlengine::runtime;
 use std::net::SocketAddr;
@@ -152,6 +153,8 @@ fn publish_endpoint(path: &Path, addr: SocketAddr) -> std::io::Result<()> {
     let doc = serde_json::json!({
         "endpoint_version": ENDPOINT_VERSION,
         "proto_package": PROTO_PACKAGE,
+        "min_protocol_version": MIN_PROTOCOL_VERSION.to_string(),
+        "max_protocol_version": MAX_PROTOCOL_VERSION.to_string(),
         "transport": "tcp",
         "address": endpoint_address(addr),
         "tls": {"enabled": false},

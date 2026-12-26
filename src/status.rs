@@ -102,7 +102,7 @@ pub fn tcp_url_from_descriptor(descriptor: &serde_json::Value) -> Result<String,
         Ok(ValidatedDescriptor::Unix { .. }) => {
             Err("ENDPOINT_TRANSPORT_UNSUPPORTED: unix transport is not supported by `dlengine status`".to_string())
         }
-        Err(e) => Err(format!("ENDPOINT_INVALID: {e}")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -179,6 +179,8 @@ struct StatusFailure {
 struct StatusOutput {
     engine_version: String,
     protocol_version: String,
+    min_protocol_version: String,
+    max_protocol_version: String,
     backend: String,
     device: String,
     vram_total_bytes: u64,
@@ -190,6 +192,8 @@ fn status_output(info: &pb::GetSystemInfoResponse) -> StatusOutput {
     StatusOutput {
         engine_version: info.engine_version.clone(),
         protocol_version: info.protocol_version.clone(),
+        min_protocol_version: info.min_protocol_version.clone(),
+        max_protocol_version: info.max_protocol_version.clone(),
         backend: info.backend.clone(),
         device: info.device.clone(),
         vram_total_bytes: info.vram_total_bytes,
@@ -221,9 +225,11 @@ fn render_json(out: &StatusOutput) -> Result<String, String> {
 fn render_text(out: &StatusOutput) -> String {
     let mut s = String::new();
     s.push_str(&format!(
-        "engine: version={} protocol={} backend={} device={} vram_used={} vram_total={}\n",
+        "engine: version={} protocol={} protocol_range={}..{} backend={} device={} vram_used={} vram_total={}\n",
         out.engine_version,
         out.protocol_version,
+        out.min_protocol_version,
+        out.max_protocol_version,
         out.backend,
         out.device,
         out.vram_used_bytes,
@@ -349,13 +355,15 @@ mod tests {
     #[test]
     fn tcp_descriptor_builds_plaintext_url() {
         let v4 = serde_json::json!({
-            "endpoint_version": 1, "proto_package": "dl.engine.v1", "transport": "tcp",
-            "address": "127.0.0.1:50051", "tls": {"enabled": false}
+            "endpoint_version": 1, "proto_package": "dl.engine.v1",
+            "min_protocol_version": "1.0", "max_protocol_version": "1.0",
+            "transport": "tcp", "address": "127.0.0.1:50051", "tls": {"enabled": false}
         });
         assert_eq!(tcp_url_from_descriptor(&v4).unwrap(), "http://127.0.0.1:50051");
         let v6 = serde_json::json!({
-            "endpoint_version": 1, "proto_package": "dl.engine.v1", "transport": "tcp",
-            "address": "[::1]:50052", "tls": {"enabled": false}
+            "endpoint_version": 1, "proto_package": "dl.engine.v1",
+            "min_protocol_version": "1.0", "max_protocol_version": "1.0",
+            "transport": "tcp", "address": "[::1]:50052", "tls": {"enabled": false}
         });
         assert_eq!(tcp_url_from_descriptor(&v6).unwrap(), "http://[::1]:50052");
     }
@@ -363,14 +371,16 @@ mod tests {
     #[test]
     fn tls_and_unix_descriptors_are_rejected() {
         let tls = serde_json::json!({
-            "endpoint_version": 1, "proto_package": "dl.engine.v1", "transport": "tcp",
-            "address": "127.0.0.1:50051", "tls": {"enabled": true}
+            "endpoint_version": 1, "proto_package": "dl.engine.v1",
+            "min_protocol_version": "1.0", "max_protocol_version": "1.0",
+            "transport": "tcp", "address": "127.0.0.1:50051", "tls": {"enabled": true}
         });
         let err = tcp_url_from_descriptor(&tls).unwrap_err();
         assert!(err.contains("TLS"), "{err}");
         let unix = serde_json::json!({
-            "endpoint_version": 1, "proto_package": "dl.engine.v1", "transport": "unix",
-            "address": "/tmp/engine.sock"
+            "endpoint_version": 1, "proto_package": "dl.engine.v1",
+            "min_protocol_version": "1.0", "max_protocol_version": "1.0",
+            "transport": "unix", "address": "/tmp/engine.sock"
         });
         let err = tcp_url_from_descriptor(&unix).unwrap_err();
         assert!(err.contains("unix"), "{err}");
@@ -392,6 +402,8 @@ mod tests {
             vram_total_bytes: 8 << 30,
             vram_used_bytes: 1 << 30,
             protocol_version: "1.0".into(),
+            min_protocol_version: "1.0".into(),
+            max_protocol_version: "1.0".into(),
             models: vec![
                 pb::ModelStatus {
                     model_id: "m1".into(),

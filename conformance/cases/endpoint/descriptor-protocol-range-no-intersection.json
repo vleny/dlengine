@@ -1,0 +1,28 @@
+{
+  "id": "descriptor-protocol-range-no-intersection",
+  "category": "endpoint",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_descriptor",
+    "descriptor": {
+      "endpoint_version": 1,
+      "proto_package": "dl.engine.v1",
+      "min_protocol_version": "1.0",
+      "max_protocol_version": "1.0",
+      "transport": "tcp",
+      "address": "127.0.0.1:50051"
+    },
+    "platform": "posix",
+    "caller_protocol_range": {
+      "min_protocol_version": "1.1",
+      "max_protocol_version": "1.1"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PROTOCOL_VERSION_UNSUPPORTED",
+      "field_path": "protocol_version"
+    }
+  }
+}
