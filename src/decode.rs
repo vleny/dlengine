@@ -601,24 +601,66 @@ fn bilinear_table_bytes(key: BilinearKey) -> usize {
 }
 
 impl BilinearCache {
-    /// Return the index of the cached table for `key`, computing and inserting it when missing.
-    /// Oldest entries are evicted to keep the cache within its entry/byte bounds.
-    fn get_or_compute(&mut self, key: BilinearKey) -> CResult<usize> {
-        if let Some(pos) = self.entries.iter().position(|t| t.key == key) {
-            return Ok(pos);
+    /// Return cached indices for `key_a` and optional `key_b` (the same index when equal),
+    /// computing missing tables and evicting oldest entries (never the requested keys) to stay
+    /// within the entry/byte bounds. Returns `None` when the requested tables cannot fit
+    /// together in the cache budget.
+    fn get_or_compute_pair(
+        &mut self,
+        key_a: BilinearKey,
+        key_b: Option<BilinearKey>,
+    ) -> CResult<Option<(usize, Option<usize>)>> {
+        let same = key_b == Some(key_a);
+        let distinct_b = match key_b {
+            Some(k) if k != key_a => Some(k),
+            _ => None,
+        };
+        let has_a = self.entries.iter().any(|t| t.key == key_a);
+        let has_b = distinct_b.is_some_and(|k| self.entries.iter().any(|t| t.key == k));
+        let size_a = if has_a { 0 } else { bilinear_table_bytes(key_a) };
+        let size_b = match distinct_b {
+            Some(k) if !has_b => bilinear_table_bytes(k),
+            _ => 0,
+        };
+        if size_a + size_b > BILINEAR_CACHE_MAX_BYTES {
+            return Ok(None);
         }
-        let size = bilinear_table_bytes(key);
+        let new_a = if has_a { None } else { Some(BilinearTable::new(key_a.0, key_a.1, key_a.2, key_a.3, key_a.4)?) };
+        let new_b = match distinct_b {
+            Some(k) if !has_b => Some(BilinearTable::new(k.0, k.1, k.2, k.3, k.4)?),
+            _ => None,
+        };
+        let new_count = usize::from(new_a.is_some()) + usize::from(new_b.is_some());
         let mut total: usize = self.entries.iter().map(|t| bilinear_table_bytes(t.key)).sum();
-        while self.entries.len() >= BILINEAR_CACHE_MAX_ENTRIES || total + size > BILINEAR_CACHE_MAX_BYTES {
-            if self.entries.is_empty() {
+        while self.entries.len() + new_count > BILINEAR_CACHE_MAX_ENTRIES
+            || total + size_a + size_b > BILINEAR_CACHE_MAX_BYTES
+        {
+            let Some(pos) = self
+                .entries
+                .iter()
+                .position(|t| t.key != key_a && Some(t.key) != distinct_b)
+            else {
                 break;
-            }
-            let old = self.entries.remove(0);
+            };
+            let old = self.entries.remove(pos);
             total -= bilinear_table_bytes(old.key);
         }
-        let table = BilinearTable::new(key.0, key.1, key.2, key.3, key.4)?;
-        self.entries.push(table);
-        Ok(self.entries.len() - 1)
+        if let Some(t) = new_a {
+            self.entries.push(t);
+        }
+        if let Some(t) = new_b {
+            self.entries.push(t);
+        }
+        let Some(ia) = self.entries.iter().position(|t| t.key == key_a) else { return Ok(None) };
+        let ib = match key_b {
+            None => None,
+            Some(_) if same => Some(ia),
+            Some(_) => match self.entries.iter().position(|t| Some(t.key) == distinct_b) {
+                Some(i) => Some(i),
+                None => return Ok(None),
+            },
+        };
+        Ok(Some((ia, ib)))
     }
 }
 
@@ -631,30 +673,20 @@ fn with_bilinear_tables<R>(
     f: impl FnOnce(&BilinearTable, Option<&BilinearTable>) -> CResult<R>,
 ) -> CResult<R> {
     let same = key_b == Some(key_a);
-    let fits = |k: BilinearKey| bilinear_table_bytes(k) <= BILINEAR_CACHE_MAX_BYTES;
     let mut f = Some(f);
-    if fits(key_a) && key_b.is_none_or(|k| k == key_a || fits(k)) {
-        let cached = BILINEAR_CACHE.with(|cell| {
-            let mut cache = cell.try_borrow_mut().ok()?;
-            let ia = match cache.get_or_compute(key_a) {
-                Ok(i) => i,
-                Err(e) => return Some(Err(e)),
-            };
-            let ib = match key_b {
-                Some(k) if k == key_a => Some(ia),
-                Some(k) => match cache.get_or_compute(k) {
-                    Ok(i) => Some(i),
-                    Err(e) => return Some(Err(e)),
-                },
-                None => None,
-            };
-            let a = &cache.entries[ia];
-            let b = ib.map(|i| &cache.entries[i]);
-            Some(f.take().expect("closure used once")(a, b))
-        });
-        if let Some(res) = cached {
-            return res;
-        }
+    let cached = BILINEAR_CACHE.with(|cell| {
+        let mut cache = cell.try_borrow_mut().ok()?;
+        let (ia, ib) = match cache.get_or_compute_pair(key_a, key_b) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let a = &cache.entries[ia];
+        let b = ib.map(|i| &cache.entries[i]);
+        Some(f.take().expect("closure used once")(a, b))
+    });
+    if let Some(res) = cached {
+        return res;
     }
     let f = f.expect("closure used once");
     let a = BilinearTable::new(key_a.0, key_a.1, key_a.2, key_a.3, key_a.4)?;
