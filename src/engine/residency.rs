@@ -543,20 +543,28 @@ impl Engine {
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
     ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
-        // Re-verify stored private copy identity (load review, §2.1) by streaming the file through
-        // SHA-256 and decoding only the graph metadata (weight payloads are not copied).
-        let parsed = crate::onnx_check::parse_onnx_file_with_sha256(&slot.onnx_path, &slot.manifest)
-            .map_err(|e| {
-                LoadFail::Terminal(
-                    pb::ModelFailureReason::Package,
-                    format!("cannot read stored model.onnx: {e}"),
-                )
-            })?;
-        if parsed.sha256 != slot.sha256 {
-            return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
-        }
-        if let Err(e) = parsed.graph {
-            return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
+        // Re-verify stored private copy identity (load review, §2.1). Startup restore already
+        // streamed the file through SHA-256; skip the second full read while the file on disk
+        // still matches the verified size/mtime identity. Otherwise stream the file through
+        // SHA-256 and decode only the graph metadata (weight payloads are not copied).
+        let stamp = ModelSlot::onnx_stamp(&slot.onnx_path);
+        if !stamp.as_ref().is_some_and(|s| slot.is_onnx_verified(s)) {
+            let parsed = crate::onnx_check::parse_onnx_file_with_sha256(&slot.onnx_path, &slot.manifest)
+                .map_err(|e| {
+                    LoadFail::Terminal(
+                        pb::ModelFailureReason::Package,
+                        format!("cannot read stored model.onnx: {e}"),
+                    )
+                })?;
+            if parsed.sha256 != slot.sha256 {
+                return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
+            }
+            if let Err(e) = parsed.graph {
+                return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
+            }
+            if let Some(stamp) = stamp {
+                slot.mark_onnx_verified(stamp);
+            }
         }
 
         let candidates = self.device_request.cuda_candidates();
