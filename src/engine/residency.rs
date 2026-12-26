@@ -855,38 +855,33 @@ impl Engine {
 
     pub fn system_info(&self) -> pb::GetSystemInfoResponse {
         let models = read_lock(&self.models);
-        let mut statuses = Vec::new();
+        let mut statuses = Vec::with_capacity(models.len());
         let mut vram_used = 0u64;
         for slot in models.values() {
             let inner = lock(&slot.inner);
-            let state = inner.state.clone();
-            let vram = match state {
-                ModelState::Ready => inner.vram_bytes.saturating_mul(inner.replicas.len() as u64),
-                ModelState::Warming => inner.vram_bytes,
-                _ => 0,
+            let (vram, last_error) = match &inner.state {
+                ModelState::Ready => (inner.vram_bytes.saturating_mul(inner.replicas.len() as u64), None),
+                ModelState::Warming => (inner.vram_bytes, None),
+                ModelState::Error { reason, message } => (
+                    0,
+                    Some(pb::ModelFailure { reason: *reason as i32, message: message.clone() }),
+                ),
+                ModelState::Idle | ModelState::Loading => (0, None),
             };
             vram_used = vram_used.saturating_add(vram);
-            let last_error = match &state {
-                ModelState::Error { reason, message } => Some(pb::ModelFailure {
-                    reason: *reason as i32,
-                    message: message.clone(),
-                }),
-                _ => None,
-            };
             statuses.push(pb::ModelStatus {
                 model_id: slot.model_id.clone(),
                 sha256: slot.sha256.clone(),
                 family: slot.manifest.family.clone(),
                 task_type: slot.manifest.task.proto() as i32,
                 vram_bytes: vram,
-                state: state.proto() as i32,
+                state: inner.state.proto() as i32,
                 profile_version: slot.manifest.profile_version.clone(),
                 last_error,
             });
         }
-        let active = lock(&self.active_device).clone();
-        let (device_name, vram_total_bytes) = match active {
-            Some(d) => (d.name, d.vram_total_bytes),
+        let (device_name, vram_total_bytes) = match lock(&self.active_device).as_ref() {
+            Some(d) => (d.name.clone(), d.vram_total_bytes),
             None => ("CPU".to_string(), 0),
         };
         pb::GetSystemInfoResponse {
