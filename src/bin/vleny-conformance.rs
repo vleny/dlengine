@@ -4,7 +4,7 @@
 //! vendored cases under `conformance/cases/` through the engine's pure-logic modules.
 
 use dlengine::decode;
-use dlengine::endpoint::{self, CaCertStat, FileStat, Platform, ValidatedDescriptor};
+use dlengine::endpoint::{self, CaCertStat, DaclEntry, FileStat, Platform, ValidatedDescriptor};
 use dlengine::err::{CErr, Code};
 use dlengine::geom;
 use dlengine::manifest::{self, ColorFormat, ParamValue, Task};
@@ -17,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const KNOWN_CATEGORIES: &[&str] =
-    &["manifest", "vlenym", "geometry", "rle", "preprocess", "decode", "endpoint"];
+    &["manifest", "vlenym", "geometry", "rle", "preprocess", "decode", "endpoint", "protocol"];
+
+#[path = "vleny-conformance/protocol.rs"]
+mod protocol;
 
 const USAGE: &str = "usage: vleny-conformance [--cases <dir>] [--json] [--filter <cat>]";
 
@@ -179,6 +182,7 @@ fn run_case(category: &str, input: &Value) -> Result<Value, ExecError> {
         "preprocess" => run_preprocess(input),
         "decode" => run_decode(input),
         "endpoint" => run_endpoint(input),
+        "protocol" => protocol::run_protocol(input),
         other => Err(ExecError::Unsupported(format!("unknown category `{other}`"))),
     }
 }
@@ -757,6 +761,33 @@ fn parse_platform(obj: &Map<String, Value>) -> Result<Platform, ExecError> {
     }
 }
 
+fn opt_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, ExecError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(as_str(v, key)?.to_string())),
+    }
+}
+
+fn parse_dacl(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec<DaclEntry>>, ExecError> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let entries = as_array(v, key)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let eobj = as_object(entry, &format!("{key}[{i}]"))?;
+        let principal = get_str(eobj, "principal")?.to_string();
+        let rights_arr = as_array(get(eobj, "rights")?, "rights")?;
+        let mut rights = Vec::with_capacity(rights_arr.len());
+        for (j, r) in rights_arr.iter().enumerate() {
+            rights.push(as_str(r, &format!("{key}[{i}].rights[{j}]"))?.to_string());
+        }
+        out.push(DaclEntry { principal, rights });
+    }
+    Ok(Some(out))
+}
+
 fn run_endpoint(input: &Value) -> Result<Value, ExecError> {
     let obj = as_object(input, "input")?;
     let op = get_str(obj, "op")?;
@@ -800,9 +831,8 @@ fn run_endpoint(input: &Value) -> Result<Value, ExecError> {
         }
         "validate_file_stat" => {
             let platform = parse_platform(obj)?;
-            let expected_uid = get_u64(obj, "expected_uid")?;
             let stat_obj = as_object(get(obj, "stat")?, "stat")?;
-            let stat = FileStat {
+            let mut stat = FileStat {
                 is_regular: get_bool(stat_obj, "is_regular")?,
                 is_symlink: get_bool(stat_obj, "is_symlink")?,
                 is_dir: opt_bool(stat_obj, "is_dir")?.unwrap_or(false),
@@ -811,8 +841,26 @@ fn run_endpoint(input: &Value) -> Result<Value, ExecError> {
                 parent_is_real_dir: opt_bool(stat_obj, "parent_is_real_dir")?,
                 parent_owner_uid: opt_u64(stat_obj, "parent_owner_uid")?,
                 parent_mode: opt_u32(stat_obj, "parent_mode")?,
+                is_reparse_point: false,
+                owner: None,
+                dacl: None,
+                parent_owner: None,
+                parent_dacl: None,
             };
-            endpoint::validate_file_stat(platform, expected_uid, &stat).map_err(ep_err)?;
+            let (expected_uid, expected_user) = match platform {
+                Platform::Posix => (get_u64(obj, "expected_uid")?, String::new()),
+                Platform::Windows => {
+                    stat.is_reparse_point =
+                        opt_bool(stat_obj, "is_reparse_point")?.unwrap_or(false);
+                    stat.owner = opt_string(stat_obj, "owner")?;
+                    stat.dacl = parse_dacl(stat_obj, "dacl")?;
+                    stat.parent_owner = opt_string(stat_obj, "parent_owner")?;
+                    stat.parent_dacl = parse_dacl(stat_obj, "parent_dacl")?;
+                    (0, get_str(obj, "expected_user")?.to_string())
+                }
+            };
+            endpoint::validate_file_stat(platform, expected_uid, &expected_user, &stat)
+                .map_err(ep_err)?;
             Ok(json!({"ok": true}))
         }
         "validate_ca_cert_stat" => {

@@ -1,0 +1,64 @@
+{
+  "id": "file-stat-windows-parent-owner-mismatch",
+  "category": "endpoint",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "validate_file_stat",
+    "platform": "windows",
+    "expected_user": "alice",
+    "stat": {
+      "is_regular": true,
+      "is_symlink": false,
+      "is_reparse_point": false,
+      "owner": "alice",
+      "dacl": [
+        {
+          "principal": "alice",
+          "rights": [
+            "read",
+            "write"
+          ]
+        },
+        {
+          "principal": "SYSTEM",
+          "rights": [
+            "read",
+            "write"
+          ]
+        },
+        {
+          "principal": "Administrators",
+          "rights": [
+            "read",
+            "write"
+          ]
+        }
+      ],
+      "parent_is_real_dir": true,
+      "parent_owner": "bob",
+      "parent_dacl": [
+        {
+          "principal": "alice",
+          "rights": [
+            "read",
+            "write"
+          ]
+        },
+        {
+          "principal": "SYSTEM",
+          "rights": [
+            "read",
+            "write"
+          ]
+        }
+      ]
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENDPOINT_PERMISSION_INVALID",
+      "field_path": "parent"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "infer-not-loaded-before-sha",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "infer",
+    "request": {
+      "model_id": "missing",
+      "sha256": "bad",
+      "items": []
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "MODEL_NOT_LOADED",
+      "field_path": "model_id"
+    }
+  }
+}

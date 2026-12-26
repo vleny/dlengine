@@ -742,11 +742,14 @@ pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult
     use crate::pb::param_value::Kind;
     let mut out = BTreeMap::new();
     if params.len() > 64 {
-        return Err(CErr::bad("too many params (max 64)"));
+        return Err(CErr::bad_path("params", "too many params (max 64)"));
     }
     for p in params {
+        if p.name.is_empty() {
+            return Err(CErr::bad_path("params", "param name must be non-empty"));
+        }
         if p.name.len() > 64 {
-            return Err(CErr::bad("param name exceeds 64 bytes"));
+            return Err(CErr::bad_path("params", "param name exceeds 64 bytes"));
         }
         let path = format!("params.{}", p.name);
         let d = param_decl(task, &p.name)

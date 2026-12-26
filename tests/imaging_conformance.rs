@@ -74,7 +74,6 @@ fn run_op(input: &Value) -> Outcome {
                     "height": d.height,
                     "color_format": d.color.as_str(),
                     "bit_depth": 8,
-                    "pixels_hex": hex::encode(&d.pixels),
                 })
             })
         }

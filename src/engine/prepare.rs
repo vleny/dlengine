@@ -62,11 +62,15 @@ pub fn validate_bound_request(
             return Err(CErr::bad_path("sha256", "sha256 must be 64 lowercase hex characters"));
         }
         if *sha != slot.sha256 {
-            return Err(CErr::new(Code::Sha256Mismatch, "sha256 does not match registered model"));
+            return Err(CErr::path(
+                Code::Sha256Mismatch,
+                "sha256",
+                "sha256 does not match registered model",
+            ));
         }
     }
     if req.items.is_empty() || req.items.len() > MAX_ITEMS {
-        return Err(CErr::bad("items must contain 1..64 entries"));
+        return Err(CErr::bad_path("items", "items must contain 1..64 entries"));
     }
     let req_params = decode::validate_infer_params(slot.manifest.task, &req.params)?;
     let _ = request_input_size(&slot.manifest.profile_data.input, req)?;
@@ -94,10 +98,20 @@ pub fn validate_request_level(
     };
     let slot = match slot {
         Some(s) => s,
-        None => return Err(CErr::new(Code::ModelNotLoaded, format!("model `{}` is not loaded", req.model_id))),
+        None => {
+            return Err(CErr::path(
+                Code::ModelNotLoaded,
+                "model_id",
+                format!("model `{}` is not loaded", req.model_id),
+            ));
+        }
     };
     if let ModelState::Error { message, .. } = &slot.state() {
-        return Err(CErr::new(Code::ModelFailed, format!("model `{}` failed: {message}", slot.model_id)));
+        return Err(CErr::path(
+            Code::ModelFailed,
+            "model_id",
+            format!("model `{}` failed: {message}", slot.model_id),
+        ));
     }
     let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
     Ok((slot, params))
@@ -333,11 +347,11 @@ pub fn prepare_bound(
                 if bytes > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(CErr::new(Code::PayloadTooLarge, "item payload exceeds 128 MB").with_item(idx_u32));
                 }
+                validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
+                check_color_compat(cf, target_color, idx_u32)?;
                 if !same_machine {
                     return Err(CErr::input_item(idx_u32, "shm payload requires a same-machine connection"));
                 }
-                validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
-                check_color_compat(cf, target_color, idx_u32)?;
                 // Step 5: shm slot static validation (item order; first occurrence valid).
                 {
                     let mut reg = lock(&engine.shm);

@@ -1,0 +1,33 @@
+{
+  "id": "protocol-load-error-model-priority",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "models": [
+      {
+        "model_id": "broken",
+        "state": "MODEL_STATE_ERROR"
+      }
+    ],
+    "messages": [
+      {
+        "model_id": "broken",
+        "source": {
+          "path": "missing"
+        }
+      },
+      {
+        "model_id": "other",
+        "source": {}
+      }
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "MODEL_FAILED",
+      "field_path": "model_id"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "id": "protocol-load-multiple-path",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "messages": [
+      {
+        "model_id": "m",
+        "source": {
+          "path": "pkg"
+        }
+      },
+      {
+        "model_id": "m",
+        "source": {
+          "path": "pkg"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "source.path"
+    }
+  }
+}

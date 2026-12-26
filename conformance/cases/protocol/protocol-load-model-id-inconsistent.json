@@ -1,0 +1,33 @@
+{
+  "id": "protocol-load-model-id-inconsistent",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "messages": [
+      {
+        "model_id": "m1",
+        "source": {
+          "package_chunk": {
+            "data_hex": "00"
+          }
+        }
+      },
+      {
+        "model_id": "m2",
+        "source": {
+          "package_chunk": {
+            "data_hex": "00"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "model_id"
+    }
+  }
+}

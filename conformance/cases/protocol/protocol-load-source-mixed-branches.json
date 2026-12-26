@@ -1,0 +1,31 @@
+{
+  "id": "protocol-load-source-mixed-branches",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "messages": [
+      {
+        "model_id": "m",
+        "source": {
+          "path": "pkg"
+        }
+      },
+      {
+        "model_id": "m",
+        "source": {
+          "package_chunk": {
+            "data_hex": "00"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "source"
+    }
+  }
+}

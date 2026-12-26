@@ -1,0 +1,16 @@
+{
+  "id": "protocol-load-empty-stream",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "messages": []
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "source"
+    }
+  }
+}

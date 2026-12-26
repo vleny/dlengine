@@ -1,0 +1,20 @@
+{
+  "id": "protocol-load-source-unset",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "load_model",
+    "messages": [
+      {
+        "model_id": "m"
+      }
+    ]
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "source"
+    }
+  }
+}

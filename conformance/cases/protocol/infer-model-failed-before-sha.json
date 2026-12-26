@@ -1,0 +1,26 @@
+{
+  "id": "infer-model-failed-before-sha",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "infer",
+    "models": [
+      {
+        "model_id": "broken",
+        "state": "MODEL_STATE_ERROR"
+      }
+    ],
+    "request": {
+      "model_id": "broken",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "items": []
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "MODEL_FAILED",
+      "field_path": "model_id"
+    }
+  }
+}

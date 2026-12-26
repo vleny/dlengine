@@ -52,8 +52,17 @@ pub enum ValidatedDescriptor {
     },
 }
 
+/// One Windows DACL entry: principal name and granted rights (`read` / `write`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaclEntry {
+    pub principal: String,
+    pub rights: Vec<String>,
+}
+
 /// Descriptor file / parent directory metadata used by `validate_file_stat`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// POSIX uses the `*_uid` / `mode` fields; Windows uses `is_reparse_point`, `owner` and the
+/// `dacl` arrays (with `parent_*` counterparts for the parent directory).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileStat {
     pub is_regular: bool,
     pub is_symlink: bool,
@@ -63,6 +72,11 @@ pub struct FileStat {
     pub parent_is_real_dir: Option<bool>,
     pub parent_owner_uid: Option<u64>,
     pub parent_mode: Option<u32>,
+    pub is_reparse_point: bool,
+    pub owner: Option<String>,
+    pub dacl: Option<Vec<DaclEntry>>,
+    pub parent_owner: Option<String>,
+    pub parent_dacl: Option<Vec<DaclEntry>>,
 }
 
 /// CA certificate file metadata used by `validate_ca_cert_stat`.
@@ -309,23 +323,69 @@ pub fn resolve_path(
     }
 }
 
+fn windows_dacl_ok(dacl: Option<&[DaclEntry]>, expected_user: &str) -> bool {
+    let Some(entries) = dacl else { return false };
+    let allowed = |principal: &str| {
+        principal == expected_user || principal == "SYSTEM" || principal == "Administrators"
+    };
+    for entry in entries {
+        let mut grants_access = false;
+        for right in &entry.rights {
+            if right != "read" && right != "write" {
+                return false;
+            }
+            grants_access = true;
+        }
+        if grants_access && !allowed(&entry.principal) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validate descriptor file and parent directory permissions.
 /// POSIX: regular non-symlink file, owner == expected_uid, mode 0600; real parent directory,
-/// owner == expected_uid, mode 0700. Windows: regular non-symlink file (ACL enforced by OS).
+/// owner == expected_uid, mode 0700. Windows: regular file (not a symlink or other reparse
+/// point), owner == expected_user, DACL only grants the expected user plus SYSTEM /
+/// Administrators; parent must be a real directory with the same owner and DACL rules.
 pub fn validate_file_stat(
     platform: Platform,
     expected_uid: u64,
+    expected_user: &str,
     stat: &FileStat,
 ) -> Result<(), EndpointError> {
     let file_err = |message: &str| EndpointError::new("ENDPOINT_PERMISSION_INVALID", "file", message);
     let parent_err =
         |message: &str| EndpointError::new("ENDPOINT_PERMISSION_INVALID", "parent", message);
-    if !stat.is_regular || stat.is_symlink || stat.is_dir {
-        return Err(file_err("descriptor must be a regular file (not a symlink or directory)"));
+    if !stat.is_regular || stat.is_symlink {
+        return Err(file_err("descriptor must be a regular file (not a symlink)"));
     }
     match platform {
-        Platform::Windows => Ok(()),
+        Platform::Windows => {
+            if stat.is_reparse_point {
+                return Err(file_err("descriptor must not be a reparse point"));
+            }
+            if stat.owner.as_deref() != Some(expected_user) {
+                return Err(file_err("descriptor file owner does not match expected user"));
+            }
+            if !windows_dacl_ok(stat.dacl.as_deref(), expected_user) {
+                return Err(file_err("descriptor file DACL grants access to other principals"));
+            }
+            if stat.parent_is_real_dir != Some(true) {
+                return Err(parent_err("parent must be a real directory (not a symlink or reparse point)"));
+            }
+            if stat.parent_owner.as_deref() != Some(expected_user) {
+                return Err(parent_err("parent directory owner does not match expected user"));
+            }
+            if !windows_dacl_ok(stat.parent_dacl.as_deref(), expected_user) {
+                return Err(parent_err("parent directory DACL grants access to other principals"));
+            }
+            Ok(())
+        }
         Platform::Posix => {
+            if stat.is_dir {
+                return Err(file_err("descriptor must be a regular file (not a directory)"));
+            }
             if stat.mode != Some(0o600) {
                 return Err(file_err("descriptor file mode must be 0600"));
             }

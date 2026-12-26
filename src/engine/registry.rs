@@ -174,6 +174,7 @@ impl Engine {
             shutdown: AtomicBool::new(false),
             shutdown_notify: tokio::sync::Notify::new(),
             global_stream_frames: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_STREAM_FRAMES)),
+            infer_inflight: AtomicUsize::new(0),
             shutdown_deadline: Mutex::new(None),
             work_count: AtomicUsize::new(0),
             work_notify: tokio::sync::Notify::new(),

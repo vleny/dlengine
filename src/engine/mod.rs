@@ -42,6 +42,8 @@ pub const MAX_COLLECTIONS: usize = 4096;
 pub const MAX_STREAM_FRAMES: usize = 64;
 /// Maximum number of accepted-but-unfinished `InferStream` frames across all streams.
 pub const MAX_GLOBAL_STREAM_FRAMES: usize = 1024;
+/// Maximum number of concurrent unary `Infer` requests executing or queued for the blocking pool.
+pub const MAX_CONCURRENT_INFER: usize = 64;
 /// Default graceful shutdown drain budget in milliseconds (`VLENY_SHUTDOWN_GRACE_MS`).
 pub const DEFAULT_SHUTDOWN_GRACE_MS: u64 = 5_000;
 /// Default idle lifetime of non-primary replicas (`VLENY_REPLICA_IDLE_TTL_MS`, 0 = disabled).
@@ -434,6 +436,8 @@ pub struct Engine {
     pub shutdown_notify: tokio::sync::Notify,
     /// Bounds accepted-but-unfinished `InferStream` frames across all streams.
     pub global_stream_frames: Arc<tokio::sync::Semaphore>,
+    /// Number of accepted unary `Infer` requests not yet completed.
+    pub infer_inflight: AtomicUsize,
     /// Wall-clock deadline of the graceful shutdown drain (`None` until shutdown starts).
     pub shutdown_deadline: Mutex<Option<Instant>>,
     /// Number of accepted blocking tasks still running (for shutdown drain).

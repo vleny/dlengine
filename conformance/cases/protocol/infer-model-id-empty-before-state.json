@@ -1,0 +1,26 @@
+{
+  "id": "infer-model-id-empty-before-state",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "infer",
+    "models": [
+      {
+        "model_id": "broken",
+        "state": "MODEL_STATE_ERROR"
+      }
+    ],
+    "request": {
+      "model_id": "",
+      "sha256": "bad",
+      "items": []
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "BAD_INPUT",
+      "field_path": "model_id"
+    }
+  }
+}

@@ -28,12 +28,20 @@ impl Engine {
     pub fn lease_model(self: &Arc<Self>, model_id: &str) -> CResult<SlotLease> {
         let models = read_lock(&self.models);
         let Some(slot) = models.get(model_id).cloned() else {
-            return Err(CErr::new(Code::ModelNotLoaded, format!("model `{model_id}` is not loaded")));
+            return Err(CErr::path(
+                Code::ModelNotLoaded,
+                "model_id",
+                format!("model `{model_id}` is not loaded"),
+            ));
         };
         {
             let inner = lock(&slot.inner);
             if let ModelState::Error { message, .. } = &inner.state {
-                return Err(CErr::new(Code::ModelFailed, format!("model `{model_id}` failed: {message}")));
+                return Err(CErr::path(
+                    Code::ModelFailed,
+                    "model_id",
+                    format!("model `{model_id}` failed: {message}"),
+                ));
             }
             slot.in_flight.fetch_add(1, Ordering::SeqCst);
         }

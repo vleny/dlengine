@@ -228,6 +228,15 @@ fn estimate_payload_bytes(req: &pb::InferRequest) -> usize {
     total
 }
 
+/// Releases the unary `Infer` concurrency slot when the blocking task completes.
+struct InferInflightGuard(Arc<Engine>);
+
+impl Drop for InferInflightGuard {
+    fn drop(&mut self) {
+        self.0.infer_inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Releases the global pending counters when a Submit finishes (or panics).
 struct SubmitBudgetGuard {
     engine: Arc<Engine>,
@@ -292,7 +301,17 @@ fn terminal_model_error(engine: &Engine, model_id: &str) -> Option<CErr> {
 
 fn check_package_chunk(data: &[u8]) -> Result<(), Status> {
     if data.is_empty() || data.len() > engine::MAX_PACKAGE_CHUNK_BYTES {
-        return Err(CErr::bad("package_chunk data must be 1..1MB").to_status(""));
+        return Err(CErr::bad_path("source.package_chunk", "package_chunk data must be 1..1MB").to_status(""));
+    }
+    Ok(())
+}
+
+fn validate_stream_model_id(model_id: &str, expected: &str) -> Result<(), Status> {
+    if model_id.is_empty() || model_id.len() > engine::MAX_MODEL_ID_BYTES {
+        return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes").to_status(""));
+    }
+    if model_id != expected {
+        return Err(CErr::bad_path("model_id", "model_id differs between stream messages").to_status(""));
     }
     Ok(())
 }
@@ -316,53 +335,72 @@ async fn read_source_load(
     let idle = package_upload_idle_timeout();
     let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
         Some(m) => m,
-        None => return Err(CErr::bad("empty LoadModel stream").to_status("")),
+        None => return Err(CErr::bad_path("source", "empty LoadModel stream").to_status("")),
     };
     // Validate model_id and source branch of first message.
     if first.model_id.is_empty() || first.model_id.len() > engine::MAX_MODEL_ID_BYTES {
         return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes").to_status(""));
     }
     let model_id = first.model_id.clone();
-    // Terminal MODEL_STATE_ERROR check happens before reading the rest of the stream / validating content.
+    let is_path = match first.source.as_ref() {
+        Some(Source::Path(_)) => true,
+        Some(Source::PackageChunk(_)) => false,
+        None => return Err(CErr::bad_path("source", "source is not set").to_status("")),
+    };
+    // Terminal MODEL_STATE_ERROR check happens after the source branch check and before the
+    // remaining stream messages / package content are validated.
     if let Some(e) = terminal_model_error(engine, &model_id) {
         return Err(e.to_status(""));
     }
-    let source = first.source.as_ref().ok_or_else(|| CErr::bad("source is not set").to_status(""))?;
-    match source {
-        Source::Path(p) => {
-            if p.is_empty() {
-                return Err(CErr::bad("path must be non-empty").to_status(""));
-            }
-            // Only one request message allowed with path.
-            if next_message_or_shutdown(engine, &mut stream, deadline, idle).await?.is_some() {
-                return Err(CErr::bad("multiple messages with path source").to_status(""));
-            }
-            Ok((model_id, StreamSource::Path(p.clone())))
+    if is_path {
+        let Some(Source::Path(p)) = first.source.as_ref() else {
+            return Err(CErr::bad_path("source", "source is not set").to_status(""));
+        };
+        if p.is_empty() {
+            return Err(CErr::bad_path("source.path", "path must be non-empty").to_status(""));
         }
-        Source::PackageChunk(c) => {
-            check_package_chunk(&c.data)?;
-            let mut buf = Vec::new();
-            extend_package(&mut buf, &c.data)?;
-            loop {
-                match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
-                    Ok(Some(m)) => {
-                        if m.model_id != model_id {
-                            return Err(CErr::bad("model_id differs between stream messages").to_status(""));
+        let path = p.clone();
+        if let Some(m) = next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+            validate_stream_model_id(&m.model_id, &model_id)?;
+            return Err(match m.source.as_ref() {
+                Some(Source::Path(_)) => {
+                    CErr::bad_path("source.path", "multiple messages with path source")
+                }
+                _ => CErr::bad_path(
+                    "source",
+                    "mixed or missing source branch in stream: multiple messages with path source",
+                ),
+            }
+            .to_status(""));
+        }
+        Ok((model_id, StreamSource::Path(path)))
+    } else {
+        let Some(Source::PackageChunk(c)) = first.source.as_ref() else {
+            return Err(CErr::bad_path("source", "source is not set").to_status(""));
+        };
+        check_package_chunk(&c.data)?;
+        let mut buf = Vec::new();
+        extend_package(&mut buf, &c.data)?;
+        loop {
+            match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
+                Ok(Some(m)) => {
+                    validate_stream_model_id(&m.model_id, &model_id)?;
+                    match m.source.as_ref() {
+                        Some(Source::PackageChunk(c2)) => {
+                            check_package_chunk(&c2.data)?;
+                            extend_package(&mut buf, &c2.data)?;
                         }
-                        match m.source.as_ref() {
-                            Some(Source::PackageChunk(c2)) => {
-                                check_package_chunk(&c2.data)?;
-                                extend_package(&mut buf, &c2.data)?;
-                            }
-                            _ => return Err(CErr::bad("mixed or missing source branch in stream").to_status("")),
+                        _ => {
+                            return Err(CErr::bad_path("source", "mixed or missing source branch in stream")
+                                .to_status(""));
                         }
                     }
-                    Ok(None) => break,
-                    Err(status) => return Err(status),
                 }
+                Ok(None) => break,
+                Err(status) => return Err(status),
             }
-            Ok((model_id, StreamSource::Bytes(buf)))
         }
+        Ok((model_id, StreamSource::Bytes(buf)))
     }
 }
 
@@ -375,38 +413,58 @@ async fn read_source_inspect(
     let idle = package_upload_idle_timeout();
     let first = match next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
         Some(m) => m,
-        None => return Err(CErr::bad("empty InspectModel stream").to_status("")),
+        None => return Err(CErr::bad_path("source", "empty InspectModel stream").to_status("")),
     };
-    let source = first.source.as_ref().ok_or_else(|| CErr::bad("source is not set").to_status(""))?;
-    match source {
-        Source::Path(p) => {
-            if p.is_empty() {
-                return Err(CErr::bad("path must be non-empty").to_status(""));
-            }
-            if next_message_or_shutdown(engine, &mut stream, deadline, idle).await?.is_some() {
-                return Err(CErr::bad("multiple messages with path source").to_status(""));
-            }
-            Ok(StreamSource::Path(p.clone()))
+    let is_path = match first.source.as_ref() {
+        Some(Source::Path(_)) => true,
+        Some(Source::PackageChunk(_)) => false,
+        None => return Err(CErr::bad_path("source", "source is not set").to_status("")),
+    };
+    if is_path {
+        let Some(Source::Path(p)) = first.source.as_ref() else {
+            return Err(CErr::bad_path("source", "source is not set").to_status(""));
+        };
+        if p.is_empty() {
+            return Err(CErr::bad_path("source.path", "path must be non-empty").to_status(""));
         }
-        Source::PackageChunk(c) => {
-            check_package_chunk(&c.data)?;
-            let mut buf = Vec::new();
-            extend_package(&mut buf, &c.data)?;
-            loop {
-                match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
-                    Ok(Some(m)) => match m.source.as_ref() {
-                        Some(Source::PackageChunk(c2)) => {
-                            check_package_chunk(&c2.data)?;
-                            extend_package(&mut buf, &c2.data)?;
-                        }
-                        _ => return Err(CErr::bad("mixed or missing source branch in stream").to_status("")),
-                    },
-                    Ok(None) => break,
-                    Err(status) => return Err(status),
+        let path = p.clone();
+        if let Some(m) = next_message_or_shutdown(engine, &mut stream, deadline, idle).await? {
+            return Err(match m.source.as_ref() {
+                Some(Source::Path(_)) => {
+                    CErr::bad_path("source.path", "multiple messages with path source")
                 }
+                _ => CErr::bad_path(
+                    "source",
+                    "mixed or missing source branch in stream: multiple messages with path source",
+                ),
             }
-            Ok(StreamSource::Bytes(buf))
+            .to_status(""));
         }
+        Ok(StreamSource::Path(path))
+    } else {
+        let Some(Source::PackageChunk(c)) = first.source.as_ref() else {
+            return Err(CErr::bad_path("source", "source is not set").to_status(""));
+        };
+        check_package_chunk(&c.data)?;
+        let mut buf = Vec::new();
+        extend_package(&mut buf, &c.data)?;
+        loop {
+            match next_message_or_shutdown(engine, &mut stream, deadline, idle).await {
+                Ok(Some(m)) => match m.source.as_ref() {
+                    Some(Source::PackageChunk(c2)) => {
+                        check_package_chunk(&c2.data)?;
+                        extend_package(&mut buf, &c2.data)?;
+                    }
+                    _ => {
+                        return Err(CErr::bad_path("source", "mixed or missing source branch in stream")
+                            .to_status(""));
+                    }
+                },
+                Ok(None) => break,
+                Err(status) => return Err(status),
+            }
+        }
+        Ok(StreamSource::Bytes(buf))
     }
 }
 
@@ -428,7 +486,13 @@ impl InferenceService for DlService {
         let resp = tokio::task::spawn_blocking(move || {
             let _work = work;
             let src = match source {
-                StreamSource::Path(p) => engine::SourceInput::Path(p),
+                StreamSource::Path(p) => {
+                    let bytes = engine::read_package_file(&p).map_err(|mut e| {
+                        e.field_path = Some("source.path".into());
+                        e
+                    })?;
+                    engine::SourceInput::Bytes(bytes)
+                }
                 StreamSource::Bytes(b) => engine::SourceInput::Bytes(b),
             };
             engine.register_model(&mid, src)
@@ -463,7 +527,10 @@ impl InferenceService for DlService {
         let r = tokio::task::spawn_blocking(move || {
             let _work = work;
             let bytes = match source {
-                StreamSource::Path(p) => engine::read_package_file(&p)?,
+                StreamSource::Path(p) => engine::read_package_file(&p).map_err(|mut e| {
+                    e.field_path = Some("source.path".into());
+                    e
+                })?,
                 StreamSource::Bytes(b) => b,
             };
             engine.inspect_model(bytes)
@@ -516,6 +583,11 @@ impl InferenceService for DlService {
             ModelBinding::Lease(l) => l,
             ModelBinding::Rejected(e) => return Err(map_err(e, &request_id)),
         };
+        if !engine::reserve_budget(&self.engine.infer_inflight, 1, engine::MAX_CONCURRENT_INFER) {
+            return Err(CErr::new(Code::EngineUnavailable, "infer concurrency capacity reached")
+                .to_status(&request_id));
+        }
+        let inflight = InferInflightGuard(self.engine.clone());
         let cancel = CancelToken::new();
         let _cancel_guard = CancelOnDrop(cancel.clone());
         let engine = self.engine.clone();
@@ -524,6 +596,7 @@ impl InferenceService for DlService {
         let task_cancel = cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
             let _work = work;
+            let _inflight = inflight;
             execute_guarded_bound(&engine, &lease, &req, &rid, sm, Some(&task_cancel), deadline, start)
         })
         .await;
@@ -662,13 +735,19 @@ impl InferenceService for DlService {
                         // in-flight registration only when it inserted the id itself; duplicate,
                         // empty and oversize rejections never registered.
                         let (pre_err, owns_inflight) = if rid.is_empty() {
-                            (Some(CErr::bad("InferStream frame requires non-empty request_id")), false)
+                            (
+                                Some(CErr::bad_path(
+                                    "request_id",
+                                    "InferStream frame requires non-empty request_id",
+                                )),
+                                false,
+                            )
                         } else if rid.len() > engine::MAX_REQUEST_ID_BYTES {
-                            (Some(CErr::bad("request_id exceeds 256 bytes")), false)
+                            (Some(CErr::bad_path("request_id", "request_id exceeds 256 bytes")), false)
                         } else {
                             let mut set = reader_inflight.lock().await;
                             if set.contains(&rid) {
-                                (Some(CErr::bad("duplicate in-flight request_id")), false)
+                                (Some(CErr::bad_path("request_id", "duplicate in-flight request_id")), false)
                             } else {
                                 set.insert(rid.clone());
                                 (None, true)
@@ -780,13 +859,16 @@ impl InferenceService for DlService {
         let req = request.into_inner();
         let collection_id = req.collection_id;
         if collection_id.is_empty() || collection_id.len() > engine::MAX_COLLECTION_ID_BYTES {
-            return Err(CErr::bad("collection_id must be non-empty and at most 256 bytes").to_status(""));
+            return Err(CErr::bad_path("collection_id", "collection_id must be non-empty and at most 256 bytes")
+                .to_status(""));
         }
-        let infer_req = req.request.ok_or_else(|| CErr::bad("request is not set").to_status(""))?;
+        let infer_req = req
+            .request
+            .ok_or_else(|| CErr::bad_path("request", "request is not set").to_status(""))?;
         let explicit_rid = infer_req.request_id.clone().filter(|s| !s.is_empty());
         if let Some(r) = &explicit_rid {
             if r.len() > engine::MAX_REQUEST_ID_BYTES {
-                return Err(CErr::bad("request_id exceeds 256 bytes").to_status(""));
+                return Err(CErr::bad_path("request.request_id", "request_id exceeds 256 bytes").to_status(""));
             }
         }
         // Capture the registration snapshot before accepting: an accepted Submit continues on this
@@ -807,7 +889,10 @@ impl InferenceService for DlService {
                     }
                 }
                 if c.sealed.is_some() || c.consumed {
-                    return Err(CErr::new(Code::CollectionConflict, "collection is sealed or consumed").to_status(""));
+                    return Err(
+                    CErr::path(Code::CollectionConflict, "collection_id", "collection is sealed or consumed")
+                        .to_status(""),
+                );
                 }
                 if c.accepted.len() >= engine::MAX_COLLECTION_RESULTS {
                     return Err(CErr::new(Code::EngineUnavailable, "collection capacity reached").to_status(""));
@@ -903,7 +988,10 @@ impl InferenceService for DlService {
                 }
             }
             if c.sealed.is_some() || c.consumed {
-                return Err(CErr::new(Code::CollectionConflict, "collection is sealed or consumed").to_status(""));
+                return Err(
+                    CErr::path(Code::CollectionConflict, "collection_id", "collection is sealed or consumed")
+                        .to_status(""),
+                );
             }
             if c.accepted.len() >= engine::MAX_COLLECTION_RESULTS {
                 return Err(CErr::new(Code::EngineUnavailable, "collection capacity reached").to_status(""));
@@ -970,14 +1058,15 @@ impl InferenceService for DlService {
             return Err(shutdown_status());
         }
         let req = request.into_inner();
+        if req.collection_id.is_empty() || req.collection_id.len() > engine::MAX_COLLECTION_ID_BYTES {
+            return Err(CErr::bad_path("collection_id", "collection_id must be non-empty and at most 256 bytes")
+                .to_status(""));
+        }
         if req.expected_count == 0 {
-            return Err(CErr::bad("expected_count must be >= 1").to_status(""));
+            return Err(CErr::bad_path("expected_count", "expected_count must be >= 1").to_status(""));
         }
         if req.expected_count as usize > engine::MAX_COLLECTION_RESULTS {
-            return Err(CErr::bad("expected_count exceeds collection limit").to_status(""));
-        }
-        if req.collection_id.len() > engine::MAX_COLLECTION_ID_BYTES {
-            return Err(CErr::bad("collection_id is too long").to_status(""));
+            return Err(CErr::bad_path("expected_count", "expected_count exceeds collection limit").to_status(""));
         }
         let slot = {
             let mut colls = engine::lock(&self.engine.collections);
@@ -986,23 +1075,38 @@ impl InferenceService for DlService {
         };
         let slot = match slot {
             Some(s) => s,
-            None => return Err(CErr::new(Code::CollectionNotFound, "collection not found").to_status("")),
+            None => {
+                return Err(
+                    CErr::path(Code::CollectionNotFound, "collection_id", "collection not found").to_status(""),
+                );
+            }
         };
         {
             let mut c = engine::lock(&slot.inner);
             if c.collecting {
-                return Err(CErr::new(Code::CollectionConflict, "a Collect is already in progress").to_status(""));
+                return Err(
+                    CErr::path(Code::CollectionConflict, "collection_id", "a Collect is already in progress")
+                        .to_status(""),
+                );
             }
             if c.consumed {
-                return Err(CErr::new(Code::CollectionConflict, "collection is consumed").to_status(""));
+                return Err(
+                    CErr::path(Code::CollectionConflict, "collection_id", "collection is consumed").to_status(""),
+                );
             }
             if let Some(sealed) = c.sealed {
                 if sealed != req.expected_count {
-                    return Err(CErr::bad("expected_count differs from sealed value").to_status(""));
+                    return Err(
+                        CErr::bad_path("expected_count", "expected_count differs from sealed value").to_status(""),
+                    );
                 }
             } else {
                 if c.accepted.len() > req.expected_count as usize {
-                    return Err(CErr::bad("collection has more accepted requests than expected_count").to_status(""));
+                    return Err(CErr::bad_path(
+                        "expected_count",
+                        "collection has more accepted requests than expected_count",
+                    )
+                    .to_status(""));
                 }
                 if c.accepted.len() == req.expected_count as usize {
                     c.sealed = Some(req.expected_count);
