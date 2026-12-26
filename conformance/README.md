@@ -11,11 +11,7 @@
 
 | 目录 | 来源 tag |
 |---|---|
-| `cases/manifest/`、`cases/vlenym/` | `model-v1.0-rc.2` |
-| `cases/geometry/` | `annotation-v1-rc.3` |
-| `cases/rle/`、`cases/endpoint/`、`cases/imaging/`、`cases/protocol/` | `inference-v1-rc.5` |
-| `cases/decode/` | `profile-yolov8-detection-v1.0-rc.2` |
-| `cases/preprocess/` | `profile-yolov8-detection-v1.0-rc.3` |
+| `cases/manifest/`、`cases/vlenym/`、`cases/geometry/`、`cases/rle/`、`cases/preprocess/`、`cases/decode/`、`cases/endpoint/`、`cases/imaging/`、`cases/protocol/` | `inference-v1-rc.5` |
 
 ## 覆盖范围
 
@@ -23,12 +19,12 @@
 
 | 目录 | 用例数 | 对应规范 |
 |---|---|---|
-| `cases/manifest/` | 80 | `specs/model-package.md` §4–§9 |
-| `cases/vlenym/` | 81 | `specs/model-package.md` §2–§9、`specs/inference-protocol.md` §2.1、§2.8 |
-| `cases/geometry/` | 39 | `specs/annotation-export.md` §4.4、`profiles/yolov8/common.md` §4 |
+| `cases/manifest/` | 24 | `specs/model-package.md` §4–§9 |
+| `cases/vlenym/` | 24 | `specs/model-package.md` §2–§9、`specs/inference-protocol.md` §2.1、§2.8 |
+| `cases/geometry/` | 18 | `specs/annotation-export.md` §4.4、`profiles/yolov8/common.md` §4 |
 | `cases/rle/` | 14 | `specs/inference-protocol.md` §4.2 |
-| `cases/preprocess/` | 26 | `profiles/yolov8/common.md` §2.1、§2.2 |
-| `cases/decode/` | 42 | `profiles/README.md` 与各 Profile |
+| `cases/preprocess/` | 16 | `profiles/yolov8/common.md` §2.1、§2.2 |
+| `cases/decode/` | 26 | `profiles/README.md` 与各 Profile |
 | `cases/endpoint/` | 31 | `specs/inference-protocol.md` §1.2 |
 | `cases/imaging/` | 17 | `specs/inference-protocol.md` §3.2、`specs/annotation-export.md`（由 `tests/imaging_conformance.rs` 独立运行） |
 | `cases/protocol/` | 50 | `specs/inference-protocol.md` §2–§4 |
@@ -46,11 +42,10 @@
 在有上游检出的环境中，按上表来源 tag 将各类别整目录复制到本目录（只增删文件，不修改内容；上游工作树不干净时先用 `git archive <tag>` 解到临时目录再复制）：
 
 ```bash
-# 按类别来源 tag 同步（示例：manifest 取 model-v1.0-rc.2，其余类推）
-git -C ../dl-specifications archive model-v1.0-rc.2 conformance/cases/manifest | tar -x -C /tmp/spec-sync
+# 全部已覆盖类别均取自 inference-v1-rc.5（示例：manifest）
+git -C ../dl-specifications archive inference-v1-rc.5 conformance/cases/manifest | tar -x -C /tmp/spec-sync
 cp -r /tmp/spec-sync/conformance/cases/manifest conformance/cases/manifest
-# geometry → annotation-v1-rc.3；rle/endpoint/imaging/protocol → inference-v1-rc.5；
-# decode → profile-yolov8-detection-v1.0-rc.2；preprocess → profile-yolov8-detection-v1.0-rc.3；vlenym → model-v1.0-rc.2
+# vlenym/geometry/rle/preprocess/decode/endpoint/imaging/protocol 同样取自 inference-v1-rc.5
 ```
 
 同步后更新本文件的用例数，并运行：
