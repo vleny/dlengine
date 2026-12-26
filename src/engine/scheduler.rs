@@ -466,11 +466,11 @@ impl Engine {
                 continue;
             }
             let event = lock(&slot.wait_events).get(&me.seq).cloned();
-            if let Some(ev) = event {
-                ev.wait(wait);
-            } else {
-                let inner = lock(&slot.inner);
-                let _ = slot.cv.wait_timeout(inner, wait);
+            match event {
+                Some(ev) => ev.wait(wait),
+                // The event was removed because this waiter left the queue (claimed by a batch
+                // or removed by the leader): re-check the entry state instead of sleeping.
+                None => continue,
             }
         }
     }
