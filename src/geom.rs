@@ -1792,18 +1792,21 @@ fn write_resize_pil_crop_planes(
         None
     };
     if dst_h != src.height {
-        let (cur_w, cur_pix): (u32, &[u8]) = match &inter {
-            Some(im) => (im.width, im.pix.as_slice()),
-            None => (src.width, src.pix),
+        // The vertical pass reads the horizontal intermediate (already in `dst_color`) when the
+        // width changed, otherwise the source directly (in `src.color`, mapped via `map`).
+        let (cur_w, cur_pix, cur_ch): (u32, &[u8], usize) = match &inter {
+            Some(im) => (im.width, im.pix.as_slice(), dch),
+            None => (src.width, src.pix, sch),
         };
         let cur_w = cur_w as usize;
-        let row_stride = cur_w * dch;
+        let row_stride = cur_w * cur_ch;
         let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
         for y in 0..target_h as usize {
             let sy = top as usize + y;
             if sy >= dst_h as usize {
                 continue;
             }
+            let di_row = y * tw;
             for i in 0..tw {
                 // With a horizontal intermediate its columns are already the crop columns;
                 // otherwise the source is full-width and the crop offset applies here.
@@ -1813,22 +1816,22 @@ fn write_resize_pil_crop_planes(
                 }
                 let mut sums = [1i64 << 21; 3];
                 for t in &plan.taps[plan.offsets[sy]..plan.offsets[sy + 1]] {
-                    let p = t.off + x * dch;
+                    let p = t.off + x * cur_ch;
                     for c in 0..dch {
-                        sums[c] += cur_pix[p + c] as i64 * t.w as i64;
+                        let sc = if inter.is_some() { c } else { map[c] };
+                        sums[c] += cur_pix[p + sc] as i64 * t.w as i64;
                     }
                 }
-                let mut row = [0u8; 3];
-                for c in 0..dch {
-                    row[c] = clip8_fixed(sums[c]);
-                }
-                put(y * tw + i, &row, 0);
+                let di = di_row + i;
+                r_plane[di] = lut[clip8_fixed(sums[0]) as usize];
+                g_plane[di] = lut[clip8_fixed(sums[1]) as usize];
+                b_plane[di] = lut[clip8_fixed(sums[2]) as usize];
             }
         }
         return Ok(());
     }
-    // Height unchanged: the horizontal intermediate already has the crop columns; copy the
-    // crop rows.
+    // Height unchanged: the horizontal intermediate is already in `dst_color` and has the crop
+    // columns; copy the crop rows.
     let inter = inter.ok_or(())?;
     let row_stride = target_w as usize * dch;
     for y in 0..target_h {
@@ -1837,8 +1840,13 @@ fn write_resize_pil_crop_planes(
             continue;
         }
         let s = sy as usize * row_stride;
+        let di_row = y as usize * tw;
         for i in 0..tw {
-            put(y as usize * tw + i, &inter.pix[s..], i * dch);
+            let si = s + i * dch;
+            let di = di_row + i;
+            r_plane[di] = lut[inter.pix[si] as usize];
+            g_plane[di] = lut[inter.pix[si + 1] as usize];
+            b_plane[di] = lut[inter.pix[si + 2] as usize];
         }
     }
     Ok(())
