@@ -74,6 +74,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         last_used: AtomicU64::new(0),
         wait_events: Mutex::new(BTreeMap::new()),
         needs_cleanup: AtomicBool::new(false),
+        verified_onnx: Mutex::new(None),
     })
 }
 

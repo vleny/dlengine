@@ -303,6 +303,7 @@ impl Engine {
                     last_used: AtomicU64::new(lru_now()),
                     wait_events: Mutex::new(BTreeMap::new()),
                     needs_cleanup: AtomicBool::new(false),
+                    verified_onnx: Mutex::new(None),
                 })
             };
 
@@ -406,6 +407,8 @@ impl Engine {
                     }
                 }
             };
+            // Record the file identity only after the digest (and graph) above were verified.
+            let verified = ModelSlot::onnx_stamp(&onnx_path);
             let slot = Arc::new(ModelSlot {
                 model_id: model_id.clone(),
                 sha256: sha.clone(),
@@ -434,6 +437,7 @@ impl Engine {
                 last_used: AtomicU64::new(lru_now()),
                 wait_events: Mutex::new(BTreeMap::new()),
                 needs_cleanup: AtomicBool::new(false),
+                verified_onnx: Mutex::new(verified),
             });
             write_lock(&self.models).insert(model_id, slot);
         }
@@ -778,6 +782,7 @@ impl Engine {
             last_used: AtomicU64::new(lru_now()),
             wait_events: Mutex::new(BTreeMap::new()),
             needs_cleanup: AtomicBool::new(false),
+            verified_onnx: Mutex::new(None),
         });
         let resp = make_model_response(&slot);
         {

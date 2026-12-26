@@ -309,6 +309,34 @@ pub struct ModelSlot {
     /// Fast-path flag set when the slot is unloaded and waits for deferred cleanup; cleared once
     /// cleanup has run. Lets lease drops and cleanup calls skip the slot lock while registered.
     pub needs_cleanup: AtomicBool,
+    /// Identity (size, mtime) of the `model.onnx` file whose SHA-256 digest was fully verified.
+    /// A later load may skip re-hashing only while the file on disk still has this identity.
+    pub verified_onnx: Mutex<Option<VerifiedOnnx>>,
+}
+
+/// File identity of an `model.onnx` whose SHA-256 was verified by a full read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOnnx {
+    pub len: u64,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+impl ModelSlot {
+    /// Current identity of the model file at `path`, or `None` if it cannot be stat'ed.
+    pub fn onnx_stamp(path: &std::path::Path) -> Option<VerifiedOnnx> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(VerifiedOnnx { len: meta.len(), mtime: meta.modified().ok() })
+    }
+
+    /// Record that the model file was fully verified with identity `stamp`.
+    pub fn mark_onnx_verified(&self, stamp: VerifiedOnnx) {
+        *lock(&self.verified_onnx) = Some(stamp);
+    }
+
+    /// True when `stamp` matches the identity of the last fully verified model file.
+    pub fn is_onnx_verified(&self, stamp: &VerifiedOnnx) -> bool {
+        lock(&self.verified_onnx).as_ref() == Some(stamp)
+    }
 }
 
 /// Wake event of one queued waiter so releases and queue changes can wake a single waiter.
