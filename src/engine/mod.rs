@@ -775,7 +775,7 @@ pub use prepare::{
     color_from_proto, img_format_from_proto, prepare_bound, validate_and_prepare, validate_bound_request,
     validate_request_level, PreparedItem, PreparedRequest, ShmLease,
 };
-pub use registry::{json_values_equal, manifest_to_value, read_package_file};
+pub use registry::{json_values_equal, manifest_to_value, open_package_file, read_package_file};
 pub use residency::{estimate_model_vram, LoadFail};
 pub use scheduler::{
     is_queue_head, waiter_precedes, BatchEntry, Replica, ReplicaGuard, Waiter, DEFAULT_TENSOR_SCRATCH_MAX_BYTES,

@@ -45,11 +45,9 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Read a local model package path, enforcing the 4 GiB package cap before allocating.
-pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
-    use std::io::Read;
-    let oom = || CErr::new(Code::EngineUnavailable, format!("out of memory reading package `{p}`"));
-    let mut f = std::fs::File::open(p)
+/// Open a local model package path, checking it is a regular file within the 4 GiB package cap.
+pub fn open_package_file(p: &str) -> CResult<std::fs::File> {
+    let f = std::fs::File::open(p)
         .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
     let meta = f
         .metadata()
@@ -60,6 +58,17 @@ pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
     if meta.len() > MAX_PACKAGE_BYTES {
         return Err(CErr::package("package", "package exceeds 4 GiB limit"));
     }
+    Ok(f)
+}
+
+/// Read a local model package path, enforcing the 4 GiB package cap before allocating.
+pub fn read_package_file(p: &str) -> CResult<Vec<u8>> {
+    use std::io::Read;
+    let oom = || CErr::new(Code::EngineUnavailable, format!("out of memory reading package `{p}`"));
+    let mut f = open_package_file(p)?;
+    let meta = f
+        .metadata()
+        .map_err(|e| CErr::package("package", format!("cannot read path `{p}`: {e}")))?;
     let declared = usize::try_from(meta.len()).map_err(|_| oom())?;
     let mut buf: Vec<u8> = crate::alloc::with_capacity(declared).map_err(|_| oom())?;
     let mut chunk = [0u8; 64 * 1024];
@@ -565,6 +574,12 @@ impl Engine {
         vlenym::inspect_package(data)
     }
 
+    /// InspectModel over an already-opened package file: reads only the ZIP central directory
+    /// and `manifest.json`, without loading the package into memory.
+    pub fn inspect_model_file(&self, f: std::fs::File) -> CResult<vlenym::InspectedPackage> {
+        vlenym::inspect_package_reader(f)
+    }
+
     pub fn unload_model(self: &Arc<Self>, model_id: &str) -> CResult<()> {
         if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
@@ -656,25 +671,66 @@ impl Engine {
                 }
             }
         }
-        let bytes = match source {
+        // A Path source streams `model.onnx` into the private store's temp dir while validating;
+        // a Bytes source (gRPC upload / tests) is validated from memory and then persisted.
+        struct StreamedPersist {
+            models_root: PathBuf,
+            dir_name: String,
+            tmp_dir: PathBuf,
+            tmp_onnx: PathBuf,
+        }
+        let (manifest, graph, model_onnx, sha, key_sem, streamed) = match source {
             SourceInput::Path(p) => {
                 if p.is_empty() {
                     return Err(CErr::bad("path must be non-empty"));
                 }
-                // The package is copied into a private, engine-owned store; nothing references
-                // the caller's path afterwards, so it is not recorded in the persisted metadata.
-                read_package_file(&p)?
+                let f = open_package_file(&p).map_err(|mut e| {
+                    e.field_path = Some("source.path".into());
+                    e
+                })?;
+                let models_root = self.store_dir.join("models");
+                std::fs::create_dir_all(&models_root).map_err(|e| {
+                    CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
+                })?;
+                let dir_name = model_dir_name(model_id);
+                let tmp_dir = models_root.join(format!(
+                    ".tmp-{}-{}-{}",
+                    dir_name,
+                    std::process::id(),
+                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let tmp_onnx = tmp_dir.join("model.onnx");
+                if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+                    return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
+                }
+                match vlenym::load_package_stream(f, &tmp_onnx) {
+                    Ok(loaded) => {
+                        let key_sem = crate::manifest::key_semantics(&loaded.manifest);
+                        (
+                            loaded.manifest,
+                            loaded.graph,
+                            None,
+                            loaded.model_sha256,
+                            key_sem,
+                            Some(StreamedPersist { models_root, dir_name, tmp_dir, tmp_onnx }),
+                        )
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err(e);
+                    }
+                }
             }
             SourceInput::Bytes(b) => {
                 if b.len() as u64 > MAX_PACKAGE_BYTES {
                     return Err(CErr::package("package", "package exceeds 4 GiB limit"));
                 }
-                b
+                let vlenym::LoadedPackage { manifest, graph, model_onnx, model_sha256 } =
+                    vlenym::load_package(b)?;
+                let key_sem = crate::manifest::key_semantics(&manifest);
+                (manifest, graph, Some(model_onnx), model_sha256, key_sem, None)
             }
         };
-        let vlenym::LoadedPackage { manifest, graph, model_onnx, model_sha256: sha } =
-            vlenym::load_package(bytes)?;
-        let key_sem = crate::manifest::key_semantics(&manifest);
 
         // Serialize the check-persist-register section so concurrent LoadModel/UnloadModel calls
         // for the same model_id cannot interleave their persistence writes.
@@ -682,6 +738,9 @@ impl Engine {
         {
             let models = read_lock(&self.models);
             if let Some(existing) = models.get(model_id) {
+                if let Some(s) = &streamed {
+                    let _ = std::fs::remove_dir_all(&s.tmp_dir);
+                }
                 if let ModelState::Error { .. } = existing.state() {
                     return Err(CErr::new(
                         Code::ModelFailed,
@@ -699,23 +758,31 @@ impl Engine {
         }
 
         // Persist private copy into a fresh temp directory, then rename it into place atomically.
-        let models_root = self.store_dir.join("models");
-        std::fs::create_dir_all(&models_root).map_err(|e| {
-            CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
-        })?;
-        let dir_name = model_dir_name(model_id);
+        let (models_root, dir_name, tmp_dir, tmp_onnx, onnx_bytes) = match streamed {
+            Some(s) => (s.models_root, s.dir_name, s.tmp_dir, s.tmp_onnx, None),
+            None => {
+                let models_root = self.store_dir.join("models");
+                std::fs::create_dir_all(&models_root).map_err(|e| {
+                    CErr::new(Code::EngineUnavailable, format!("cannot create model store dir: {e}"))
+                })?;
+                let dir_name = model_dir_name(model_id);
+                let tmp_dir = models_root.join(format!(
+                    ".tmp-{}-{}-{}",
+                    dir_name,
+                    std::process::id(),
+                    REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let tmp_onnx = tmp_dir.join("model.onnx");
+                (models_root, dir_name, tmp_dir, tmp_onnx, model_onnx)
+            }
+        };
         let dir = models_root.join(&dir_name);
-        let tmp_dir = models_root.join(format!(
-            ".tmp-{}-{}-{}",
-            dir_name,
-            std::process::id(),
-            REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp_onnx = tmp_dir.join("model.onnx");
         let tmp_meta = tmp_dir.join("meta.json");
         let persist = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(&tmp_dir)?;
-            write_atomic(&tmp_onnx, &model_onnx)?;
+            if let Some(bytes) = &onnx_bytes {
+                write_atomic(&tmp_onnx, bytes)?;
+            }
             let meta = serde_json::json!({
                 "model_id": model_id,
                 "sha256": sha,
@@ -733,12 +800,13 @@ impl Engine {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}")));
         }
-        // The decoded model bytes are persisted to disk; release them before slot setup.
-        drop(model_onnx);
+        // The model bytes (in-memory upload or streamed temp file) are persisted; release before
+        // slot setup.
+        drop(onnx_bytes);
         // A pre-existing final dir can be an orphan from a crashed earlier run, or the still-
         // referenced copy of an unloaded slot with in-flight requests. Never delete it here;
         // publish under a fresh sibling directory name instead.
-        let mut final_dir = dir.clone();
+        let mut final_dir = dir;
         if final_dir.exists() {
             final_dir = models_root.join(format!(
                 "{}-{}-{}",

@@ -557,13 +557,7 @@ impl InferenceService for DlService {
         let resp = tokio::task::spawn_blocking(move || {
             let _work = work;
             let src = match source {
-                StreamSource::Path(p) => {
-                    let bytes = engine::read_package_file(&p).map_err(|mut e| {
-                        e.field_path = Some("source.path".into());
-                        e
-                    })?;
-                    engine::SourceInput::Bytes(bytes)
-                }
+                StreamSource::Path(p) => engine::SourceInput::Path(p),
                 StreamSource::Bytes(b) => engine::SourceInput::Bytes(b),
             };
             engine.register_model(&mid, src)
@@ -597,14 +591,16 @@ impl InferenceService for DlService {
         let engine = self.engine.clone();
         let r = tokio::task::spawn_blocking(move || {
             let _work = work;
-            let bytes = match source {
-                StreamSource::Path(p) => engine::read_package_file(&p).map_err(|mut e| {
-                    e.field_path = Some("source.path".into());
-                    e
-                })?,
-                StreamSource::Bytes(b) => b,
-            };
-            engine.inspect_model(bytes)
+            match source {
+                StreamSource::Path(p) => {
+                    let f = engine::open_package_file(&p).map_err(|mut e| {
+                        e.field_path = Some("source.path".into());
+                        e
+                    })?;
+                    engine.inspect_model_file(f)
+                }
+                StreamSource::Bytes(b) => engine.inspect_model(b),
+            }
         })
         .await
         .map_err(|e| Status::internal(format!("task join error: {e}")))?

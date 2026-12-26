@@ -5,7 +5,8 @@ use crate::engine;
 use crate::err::{CErr, CResult};
 use crate::manifest::ParamValue;
 use crate::onnx_check::{Dim, GraphInfo, TensorInfo, FLOAT32};
-use crate::vlenym::{self, LoadedPackage};
+use crate::manifest::Manifest;
+use crate::vlenym;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -91,18 +92,17 @@ fn graph_reports(g: &GraphInfo) -> (Vec<TensorReport>, Vec<TensorReport>) {
     (g.inputs.iter().map(tensor_report).collect(), g.outputs.iter().map(tensor_report).collect())
 }
 
-fn model_report(loaded: &LoadedPackage) -> ModelReport {
-    let m = &loaded.manifest;
-    let (inputs, outputs) = graph_reports(&loaded.graph);
+fn model_report(m: &Manifest, graph: &GraphInfo, model_sha256: &str) -> ModelReport {
+    let (inputs, outputs) = graph_reports(graph);
     ModelReport {
         family: m.family.clone(),
         task_type: m.task_type.clone(),
         task: m.task.as_str().to_string(),
         profile_version: m.profile_version.clone(),
-        sha256: loaded.model_sha256.clone(),
+        sha256: model_sha256.to_string(),
         model_format: m.model_format.clone(),
-        opset: loaded.graph.opset,
-        batchable: loaded.graph.batchable,
+        opset: graph.opset,
+        batchable: graph.batchable,
         inputs,
         outputs,
         labels: m.profile_data.labels.clone(),
@@ -118,9 +118,11 @@ pub fn inspect_path(path: &Path) -> CResult<ModelReport> {
     let p = path
         .to_str()
         .ok_or_else(|| CErr::package("path", format!("model package path `{}` is not valid UTF-8", path.display())))?;
-    let bytes = engine::read_package_file(p)?;
-    let loaded = vlenym::load_package(bytes)?;
-    Ok(model_report(&loaded))
+    let dir = tempfile::tempdir()
+        .map_err(|e| CErr::new(crate::err::Code::EngineUnavailable, format!("cannot create temporary directory: {e}")))?;
+    let f = engine::open_package_file(p)?;
+    let loaded = vlenym::load_package_stream(f, &dir.path().join("model.onnx"))?;
+    Ok(model_report(&loaded.manifest, &loaded.graph, &loaded.model_sha256))
 }
 
 fn error_report(e: &CErr) -> ErrorReport {
