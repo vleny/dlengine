@@ -43,8 +43,43 @@ pub fn execute_bound(
     let slot = lease.slot().clone();
     check_wait_abort(engine, cancel, deadline)?;
     let params = validate_bound_request(&slot, req, request_id, check_request_id_len)?;
-    let (prepared, shm_lease) = prepare_bound(engine, &slot, params, req, request_id, same_machine)?;
-    let result = engine.execute_prepared_queued(&slot, prepared, request_id, cancel, deadline, start)?;
+    execute_validated_with(engine, &slot, params, req, request_id, same_machine, cancel, deadline, start)
+}
+
+/// Execute a request whose request-level validation has already produced `params`, skipping the
+/// duplicate validation done by [`execute_bound`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_validated_bound(
+    engine: &Arc<Engine>,
+    lease: &SlotLease,
+    params: DecodeParams,
+    req: &pb::InferRequest,
+    request_id: &str,
+    same_machine: bool,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+    start: Instant,
+) -> CResult<(pb::InferResult, ShmLease)> {
+    reset_panic_log_marker();
+    let slot = lease.slot().clone();
+    check_wait_abort(engine, cancel, deadline)?;
+    execute_validated_with(engine, &slot, params, req, request_id, same_machine, cancel, deadline, start)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_validated_with(
+    engine: &Arc<Engine>,
+    slot: &Arc<ModelSlot>,
+    params: DecodeParams,
+    req: &pb::InferRequest,
+    request_id: &str,
+    same_machine: bool,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+    start: Instant,
+) -> CResult<(pb::InferResult, ShmLease)> {
+    let (prepared, shm_lease) = prepare_bound(engine, slot, params, req, request_id, same_machine)?;
+    let result = engine.execute_prepared_queued(slot, prepared, request_id, cancel, deadline, start)?;
     Ok((result, shm_lease))
 }
 
@@ -715,14 +750,18 @@ impl PayloadSnapshot {
 /// their seq committed and occupancy taken and released within this call after the bytes are
 /// read. Validation errors belonging to individual items are kept per item and reported later
 /// as terminal results.
-pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machine: bool) -> PayloadSnapshot {
-    let input_size = req.input_size;
-    let mut items: Vec<SnapshotItem> = Vec::with_capacity(req.items.len());
+pub fn snapshot_payloads(
+    engine: &Arc<Engine>,
+    items_in: Vec<pb::InferItem>,
+    input_size: Option<pb::ImageSize>,
+    same_machine: bool,
+) -> PayloadSnapshot {
+    let mut items: Vec<SnapshotItem> = Vec::with_capacity(items_in.len());
     let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
     let mut has_reject = false;
-    for (idx, item) in req.items.into_iter().enumerate() {
+    for (idx, item) in items_in.into_iter().enumerate() {
         let frame = item.frame;
         let payload = match item.payload {
             Some(p) => p,
@@ -917,7 +956,6 @@ pub fn snapshot_payloads(engine: &Arc<Engine>, req: pb::InferRequest, same_machi
 pub fn snapshot_to_request(
     model_id: &str,
     sha256: Option<String>,
-    request_id: Option<String>,
     params: Vec<pb::Param>,
     snap: PayloadSnapshot,
 ) -> (pb::InferRequest, BTreeMap<usize, CErr>) {
@@ -948,7 +986,8 @@ pub fn snapshot_to_request(
         pb::InferRequest {
             model_id: model_id.to_string(),
             sha256,
-            request_id,
+            // The request_id travels alongside the request (Submit passes it explicitly).
+            request_id: None,
             params,
             items,
             input_size,

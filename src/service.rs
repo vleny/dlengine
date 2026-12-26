@@ -946,10 +946,10 @@ impl InferenceService for DlService {
             return Err(CErr::bad_path("collection_id", "collection_id must be non-empty and at most 256 bytes")
                 .to_status(""));
         }
-        let infer_req = req
+        let mut infer_req = req
             .request
             .ok_or_else(|| CErr::bad_path("request", "request is not set").to_status(""))?;
-        let explicit_rid = infer_req.request_id.clone().filter(|s| !s.is_empty());
+        let explicit_rid = infer_req.request_id.take().filter(|s| !s.is_empty());
         if let Some(r) = &explicit_rid {
             if r.len() > engine::MAX_REQUEST_ID_BYTES {
                 return Err(CErr::bad_path("request.request_id", "request_id exceeds 256 bytes").to_status(""));
@@ -1000,14 +1000,12 @@ impl InferenceService for DlService {
             bytes: estimated,
             pending: false,
         };
-        let model_id = infer_req.model_id.clone();
-        let sha256 = infer_req.sha256.clone();
-        let params = infer_req.params.clone();
+        let pb::InferRequest { model_id, sha256, params, items, input_size, .. } = infer_req;
         let snap_engine = self.engine.clone();
         let snap_work = snap_engine.begin_work();
         let snapshot = tokio::task::spawn_blocking(move || {
             let _work = snap_work;
-            engine::snapshot_payloads(&snap_engine, infer_req, sm)
+            engine::snapshot_payloads(&snap_engine, items, input_size, sm)
         })
         .await
         .map_err(|e| Status::internal(format!("task join error: {e}")))?;
@@ -1112,7 +1110,7 @@ impl InferenceService for DlService {
             let _budget = budget;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (rebuilt, rejections) =
-                    engine::snapshot_to_request(&model_id, sha256, Some(rid.clone()), params, snapshot);
+                    engine::snapshot_to_request(&model_id, sha256, params, snapshot);
                 run_collected_request(&engine, binding, &rebuilt, &rid, rejections, sm)
             }));
             let resp = match res {
@@ -1377,18 +1375,18 @@ fn run_collected_request(
         ModelBinding::Rejected(e) => return Err(e),
         ModelBinding::Lease(l) => l,
     };
-    engine::validate_bound_request(lease.slot(), req, request_id, true)?;
+    let params = engine::validate_bound_request(lease.slot(), req, request_id, true)?;
     if let Some((_idx, e)) = rejections.iter().next() {
         return Err(e.clone());
     }
     let start = Instant::now();
-    let (result, lease) = engine::execute_bound(
+    let (result, lease) = engine::execute_validated_bound(
         engine,
         &lease,
+        params,
         req,
         request_id,
         same_machine,
-        true,
         None,
         None,
         start,
