@@ -14,7 +14,7 @@ use super::{
     CancelToken, CollectionSlot, DeviceRequest,
     ENGINE_VERSION, Engine, LoadTarget,
     MAX_INLINE_PAYLOAD_BYTES, MAX_ITEMS, MAX_ITEM_PAYLOAD_BYTES,
-    MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
+    MAX_EVENT_WAIT, MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
     ModelSlot, ModelState,
     Replica, SlotInner, SlotLease,
@@ -82,6 +82,9 @@ impl Engine {
         cancel: Option<&CancelToken>,
         deadline: Option<Instant>,
     ) -> CResult<()> {
+        if let Some(token) = cancel {
+            token.watch_slot(slot);
+        }
         let mut observed_generation: Option<u64> = None;
         loop {
             check_wait_abort(self, cancel, deadline)?;
@@ -96,7 +99,7 @@ impl Engine {
                         }
                         // READY with no resident replica is a transient window while eviction or
                         // cleanup settles; wait and re-check.
-                        let wait = wait_budget(self, deadline, Duration::from_millis(20));
+                        let wait = wait_budget(self, deadline, MAX_EVENT_WAIT);
                         if wait.is_zero() {
                             continue;
                         }
@@ -112,7 +115,7 @@ impl Engine {
                     ModelState::Loading | ModelState::Warming => {
                         let g = inner.generation;
                         observed_generation = Some(observed_generation.map_or(g, |o| o.max(g)));
-                        let wait = wait_budget(self, deadline, Duration::from_millis(50));
+                        let wait = wait_budget(self, deadline, MAX_EVENT_WAIT);
                         if wait.is_zero() {
                             continue;
                         }
@@ -208,7 +211,7 @@ impl Engine {
             "dlengine: reclaimed {count} idle replica(s) for model `{}`",
             slot.model_id
         );
-        slot.cv.notify_all();
+        slot.notify_waiters();
     }
 
     /// Reclaim idle replicas for every registered model; used by the background reclaimer.
@@ -260,7 +263,7 @@ impl Engine {
             "dlengine: discarded unhealthy replica for model `{}` ({remaining} replica(s) remaining)",
             slot.model_id
         );
-        slot.cv.notify_all();
+        slot.notify_waiters();
     }
 
     /// Whether another replica may be added for `slot` (count limit and VRAM budget).
@@ -338,7 +341,7 @@ impl Engine {
                     || inner.device.as_ref().and_then(|d| d.ordinal) != device.ordinal
                 {
                     // Slot was evicted or unloaded while we loaded; drop the backend.
-                    slot.cv.notify_all();
+                    slot.notify_waiters();
                     return Ok(None);
                 }
                 let vram = backend_vram_estimate(slot, backend.device_info());
@@ -351,7 +354,7 @@ impl Engine {
                 inner.replica_retry_at = None;
                 let replica = Replica::new(backend);
                 inner.replicas.push(replica.clone());
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 Ok(Some(replica))
             }
             Err(e) => {
@@ -368,7 +371,7 @@ impl Engine {
                     e.message,
                     delay.as_millis()
                 );
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 Ok(None)
             }
         }
@@ -420,7 +423,7 @@ impl Engine {
                     inner.device = None;
                     inner.load_error = None;
                 }
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 drop(inner);
                 self.cleanup_unloaded_if_idle(slot);
                 return;
@@ -463,7 +466,7 @@ impl Engine {
                     inner.device = None;
                     drop(inner);
                     drop(backends);
-                    slot.cv.notify_all();
+                    slot.notify_waiters();
                     self.cleanup_unloaded_if_idle(slot);
                     return;
                 }
@@ -485,7 +488,7 @@ impl Engine {
                         *active = Some(device);
                     }
                 }
-                slot.cv.notify_all();
+                slot.notify_waiters();
             }
             Err(LoadFail::Terminal(reason, msg)) => {
                 inner.state = ModelState::Error { reason, message: msg.clone() };
@@ -495,7 +498,7 @@ impl Engine {
                 inner.load_error = None;
                 drop(inner);
                 Self::persist_error_state(self, slot, reason, &msg);
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
                 return;
             }
@@ -507,7 +510,7 @@ impl Engine {
                 inner.load_error = None;
                 drop(inner);
                 Self::persist_error_state(self, slot, pb::ModelFailureReason::Backend, &msg);
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
                 return;
             }
@@ -520,7 +523,7 @@ impl Engine {
                 inner.replica_failures = 0;
                 inner.replica_retry_at = None;
                 inner.generation = generation;
-                slot.cv.notify_all();
+                slot.notify_waiters();
                 drop(inner);
                 eprintln!("dlengine: model `{}` failed to load: {msg}", slot.model_id);
                 self.cleanup_unloaded_if_idle(slot);
@@ -666,7 +669,7 @@ impl Engine {
             }
             inner.state = ModelState::Warming;
             inner.vram_bytes = backend_vram_estimate(slot, backend.device_info());
-            slot.cv.notify_all();
+            slot.notify_waiters();
         }
         let device = backend.device_info().clone();
         let vram = backend_vram_estimate(slot, &device);
@@ -829,7 +832,7 @@ impl Engine {
                 crate::runtime::cuda_synchronize(ordinal);
             }
         }
-        victim.cv.notify_all();
+        victim.notify_waiters();
         true
     }
 

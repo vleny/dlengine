@@ -37,6 +37,10 @@ pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_GLOBAL_COLLECTION_PENDING_BYTES: usize = 512 * 1024 * 1024;
 /// Upper bound for the number of live result collections.
 pub const MAX_COLLECTIONS: usize = 4096;
+/// Upper bound for one condvar wait in event-driven waits alongside [`wait_budget`]. Failures
+/// and state changes wake the waiter directly, so this is only a safety net.
+pub(crate) const MAX_EVENT_WAIT: Duration = Duration::from_secs(3600);
+
 /// Maximum number of accepted-but-unfinished `InferStream` frames on one stream.
 pub const MAX_STREAM_FRAMES: usize = 64;
 /// Maximum number of accepted-but-unfinished `InferStream` frames across all streams.
@@ -299,6 +303,61 @@ pub struct ModelSlot {
     /// Last use time in monotonic seconds since process start (LRU ordering). Updated with
     /// relaxed atomics and at most once per second, so the hot path does not write under a lock.
     pub last_used: AtomicU64,
+    /// Per-waiter wake events of requests queued for a replica, keyed by waiter sequence number.
+    /// Guarded separately from `inner` so cancellation can wake waiters without the slot lock.
+    pub wait_events: Mutex<BTreeMap<u64, Arc<WaiterEvent>>>,
+}
+
+/// Wake event of one queued waiter so releases and queue changes can wake a single waiter.
+#[derive(Debug)]
+pub struct WaiterEvent {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WaiterEvent {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { notified: Mutex::new(false), cv: Condvar::new() })
+    }
+
+    /// Mark the event notified (persisting until the waiter consumes it) and wake its waiter.
+    pub(crate) fn notify(&self) {
+        {
+            let mut notified = lock(&self.notified);
+            *notified = true;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Sleep until notified or `timeout` elapses; consume a pending notification.
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let mut notified = lock(&self.notified);
+        if !*notified {
+            let (guard, _) = self.cv.wait_timeout(notified, timeout).unwrap_or_else(|p| p.into_inner());
+            notified = guard;
+        }
+        *notified = false;
+    }
+}
+
+impl ModelSlot {
+    /// Wake every waiter of this slot: the shared condvar (state/load waits) and each queued
+    /// replica waiter's own wake event.
+    pub(crate) fn notify_waiters(&self) {
+        let events: Vec<Arc<WaiterEvent>> = lock(&self.wait_events).values().cloned().collect();
+        self.cv.notify_all();
+        for ev in events {
+            ev.notify();
+        }
+    }
+
+    /// Wake the waiter registered under `seq`, if it is still queued.
+    pub(crate) fn notify_waiter(&self, seq: u64) {
+        let event = lock(&self.wait_events).get(&seq).cloned();
+        if let Some(ev) = event {
+            ev.notify();
+        }
+    }
 }
 
 impl ModelSlot {
@@ -482,6 +541,8 @@ pub struct CancelToken {
 struct CancelInner {
     cancelled: AtomicBool,
     notify: tokio::sync::Notify,
+    /// Slots whose queued waiters this token wakes on cancellation.
+    slots: Mutex<Vec<std::sync::Weak<ModelSlot>>>,
 }
 
 impl CancelToken {
@@ -490,13 +551,29 @@ impl CancelToken {
             inner: Arc::new(CancelInner {
                 cancelled: AtomicBool::new(false),
                 notify: tokio::sync::Notify::new(),
+                slots: Mutex::new(Vec::new()),
             }),
         })
+    }
+
+    /// Register `slot` so its waiters are woken when this token cancels, allowing event-driven
+    /// waits to observe cancellation instead of polling. Registered once per slot.
+    pub(crate) fn watch_slot(&self, slot: &Arc<ModelSlot>) {
+        let mut slots = lock(&self.inner.slots);
+        if slots.iter().filter_map(std::sync::Weak::upgrade).any(|s| Arc::ptr_eq(&s, slot)) {
+            return;
+        }
+        slots.push(Arc::downgrade(slot));
     }
 
     pub fn cancel(&self) {
         if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
             self.inner.notify.notify_waiters();
+            let slots: Vec<Arc<ModelSlot>> =
+                lock(&self.inner.slots).iter().filter_map(std::sync::Weak::upgrade).collect();
+            for slot in slots {
+                slot.notify_waiters();
+            }
         }
     }
 
