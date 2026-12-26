@@ -293,7 +293,7 @@ pub fn prepare_bound(
             );
             continue;
         }
-        encoded_jobs.push(EncodedJob { idx, data: enc.data.as_slice(), declared });
+        encoded_jobs.push(EncodedJob { idx, data: enc.data.as_ref(), declared });
     }
     let mut encoded_decoded: BTreeMap<usize, CResult<imaging::DecodedImage>> = BTreeMap::new();
     let mut decoded_ok: BTreeMap<usize, imaging::DecodedImage> = BTreeMap::new();
@@ -335,7 +335,7 @@ pub fn prepare_bound(
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    data: ItemData::Pixels { frame, pixels: pix.as_slice() },
+                    data: ItemData::Pixels { frame, pixels: pix.as_ref() },
                 });
             }
             pb::pixel_payload::Storage::Shm(slot_ref) => {

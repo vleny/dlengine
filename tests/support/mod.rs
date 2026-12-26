@@ -532,7 +532,7 @@ pub fn frame(w: u32, h: u32, color: pb::ColorFormat, stride: u32) -> pb::Frame {
 pub fn pixels_item(frame: Option<pb::Frame>, data: Vec<u8>) -> pb::InferItem {
     pb::InferItem {
         frame,
-        payload: Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(data)) }),
+        payload: Some(pb::PixelPayload { storage: Some(pb::pixel_payload::Storage::Pixels(data.into())) }),
     }
 }
 
@@ -541,7 +541,7 @@ pub fn encoded_item(data: Vec<u8>, format: Option<pb::ImageFormat>) -> pb::Infer
         frame: None,
         payload: Some(pb::PixelPayload {
             storage: Some(pb::pixel_payload::Storage::Encoded(pb::EncodedImage {
-                data,
+                data: data.into(),
                 format: format.map(|f| f as i32),
             })),
         }),
@@ -592,7 +592,7 @@ pub fn load_req_path(model_id: &str, path: &str) -> pb::LoadModelRequest {
 pub fn load_req_chunk(model_id: &str, data: Vec<u8>) -> pb::LoadModelRequest {
     pb::LoadModelRequest {
         model_id: model_id.to_string(),
-        source: Some(pb::load_model_request::Source::PackageChunk(pb::ModelPackageChunk { data })),
+        source: Some(pb::load_model_request::Source::PackageChunk(pb::ModelPackageChunk { data: data.into() })),
     }
 }
 
@@ -602,7 +602,7 @@ pub fn inspect_req_path(path: &str) -> pb::InspectModelRequest {
 
 pub fn inspect_req_chunk(data: Vec<u8>) -> pb::InspectModelRequest {
     pb::InspectModelRequest {
-        source: Some(pb::inspect_model_request::Source::PackageChunk(pb::ModelPackageChunk { data })),
+        source: Some(pb::inspect_model_request::Source::PackageChunk(pb::ModelPackageChunk { data: data.into() })),
     }
 }
 
