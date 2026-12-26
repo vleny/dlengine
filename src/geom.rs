@@ -2,6 +2,8 @@
 
 use crate::err::{CErr, CResult};
 use crate::manifest::{ColorFormat, Task};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pt {
@@ -868,25 +870,24 @@ fn try_resize_opencv_into(
         }
         return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, ch)?;
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * ch)?;
-    for (j, yj) in ys.iter().enumerate() {
-        let row = dst_off + j * dst_stride;
-        for (i, s) in xs.iter().enumerate() {
-            let d = row + i * ch;
-            for c in 0..ch {
-                let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
-                let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
-                let p01 = src.pix[yj.i1 + s.i0 + c] as f64;
-                let p11 = src.pix[yj.i1 + s.i1 + c] as f64;
-                let top = p00 * s.omf + p10 * s.f;
-                let bot = p01 * s.omf + p11 * s.f;
-                let v = top * yj.omf + bot * yj.f;
-                dst[d + c] = clamp_u8(v);
+    with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, ch, |xs, ys| {
+        for (j, yj) in ys.iter().enumerate() {
+            let row = dst_off + j * dst_stride;
+            for (i, s) in xs.iter().enumerate() {
+                let d = row + i * ch;
+                for c in 0..ch {
+                    let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
+                    let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
+                    let p01 = src.pix[yj.i1 + s.i0 + c] as f64;
+                    let p11 = src.pix[yj.i1 + s.i1 + c] as f64;
+                    let top = p00 * s.omf + p10 * s.f;
+                    let bot = p01 * s.omf + p11 * s.f;
+                    let v = top * yj.omf + bot * yj.f;
+                    dst[d + c] = clamp_u8(v);
+                }
             }
         }
-    }
-    Ok(())
+    })
 }
 
 struct AxisSample {
@@ -896,10 +897,55 @@ struct AxisSample {
     omf: f64,
 }
 
-fn opencv_samples(src_len: usize, dst_len: usize, stride: usize) -> Result<Vec<AxisSample>, ()> {
+#[derive(Default)]
+struct SampleScratch {
+    xs: Vec<AxisSample>,
+    ys: Vec<AxisSample>,
+}
+
+thread_local! {
+    /// Per-thread scratch buffers reused across resizes so per-image sampling tables do not
+    /// reallocate each time. Capacity is bounded by the largest table seen on the thread.
+    static SAMPLE_SCRATCH: RefCell<SampleScratch> = RefCell::new(SampleScratch::default());
+}
+
+/// Run `f` with the OpenCV bilinear sample tables for `(src_w, src_h)` → `(dst_w, dst_h)` at
+/// channel count `ch`, reusing thread-local buffers. `f` must not call back into this helper.
+fn with_opencv_samples<R>(
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    ch: usize,
+    f: impl FnOnce(&[AxisSample], &[AxisSample]) -> R,
+) -> Result<R, ()> {
+    SAMPLE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            let SampleScratch { xs, ys } = &mut *scratch;
+            fill_opencv_samples(xs, src_w, dst_w, ch)?;
+            fill_opencv_samples(ys, src_h, dst_h, src_w * ch)?;
+            Ok(f(xs, ys))
+        }
+        Err(_) => {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            fill_opencv_samples(&mut xs, src_w, dst_w, ch)?;
+            fill_opencv_samples(&mut ys, src_h, dst_h, src_w * ch)?;
+            Ok(f(&xs, &ys))
+        }
+    })
+}
+
+fn fill_opencv_samples(
+    out: &mut Vec<AxisSample>,
+    src_len: usize,
+    dst_len: usize,
+    stride: usize,
+) -> Result<(), ()> {
+    out.clear();
+    crate::alloc::reserve_exact(out, dst_len).map_err(|_| ())?;
     let sl = src_len as f64;
     let dl = dst_len as f64;
-    let mut out = crate::alloc::with_capacity::<AxisSample>(dst_len).map_err(|_| ())?;
     for i in 0..dst_len {
         let u = ((i as f64 + 0.5) * sl / dl - 0.5).clamp(0.0, sl - 1.0);
         let i0 = u.floor() as usize;
@@ -907,7 +953,7 @@ fn opencv_samples(src_len: usize, dst_len: usize, stride: usize) -> Result<Vec<A
         let f = u - i0 as f64;
         out.push(AxisSample { i0: i0 * stride, i1: i1 * stride, f, omf: 1.0 - f });
     }
-    Ok(out)
+    Ok(())
 }
 
 fn clamp_u8(v: f64) -> u8 {
@@ -967,26 +1013,25 @@ fn try_resize_mapped_into(
         }
         return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, sch)?;
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * sch)?;
-    for (j, yj) in ys.iter().enumerate() {
-        let row = dst_off + j * dst_stride;
-        for (i, s) in xs.iter().enumerate() {
-            let d = row + i * dch;
-            for c in 0..dch {
-                let sc = map_src_channel(src.color, dst_color, c);
-                let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
-                let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
-                let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
-                let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
-                let top = p00 * s.omf + p10 * s.f;
-                let bot = p01 * s.omf + p11 * s.f;
-                let v = top * yj.omf + bot * yj.f;
-                dst[d + c] = clamp_u8(v);
+    with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, sch, |xs, ys| {
+        for (j, yj) in ys.iter().enumerate() {
+            let row = dst_off + j * dst_stride;
+            for (i, s) in xs.iter().enumerate() {
+                let d = row + i * dch;
+                for c in 0..dch {
+                    let sc = map_src_channel(src.color, dst_color, c);
+                    let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
+                    let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
+                    let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
+                    let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
+                    let top = p00 * s.omf + p10 * s.f;
+                    let bot = p01 * s.omf + p11 * s.f;
+                    let v = top * yj.omf + bot * yj.f;
+                    dst[d + c] = clamp_u8(v);
+                }
             }
         }
-    }
-    Ok(())
+    })
 }
 
 /// Letterbox to `dst_color` with the color fallback fused into the resize sampling, so no
@@ -1073,18 +1118,84 @@ struct PilTap {
     w: i32,
 }
 
+#[derive(Default)]
 struct PilPlan {
     taps: Vec<PilTap>,
     offsets: Vec<usize>,
 }
 
-fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<PilPlan, ()> {
+/// Bounded cache of PIL sample plans per thread. Keys are `(in_size, out_size, stride)`;
+/// `in_size`/`out_size` are axis extents (bounded by the 65536 profile/manifest limit) and
+/// `stride` is either a channel count or a row stride in bytes (bounded by practical canvas
+/// widths), so the key space is bounded. The number of cached plans is capped.
+#[derive(Default)]
+struct PilPlanCache {
+    entries: Vec<(usize, usize, usize, Arc<PilPlan>)>,
+}
+
+const PIL_PLAN_CACHE_MAX: usize = 32;
+const PIL_PLAN_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// Per-thread cache of PIL sample plans keyed by `(in_size, out_size, stride)`, so repeated
+    /// resizes with the same dimensions reuse the computed taps instead of reallocating them.
+    static PIL_PLAN_CACHE: RefCell<PilPlanCache> = RefCell::new(PilPlanCache::default());
+}
+
+fn pil_plan_size(plan: &PilPlan) -> usize {
+    plan.taps.len() * std::mem::size_of::<PilTap>() + plan.offsets.len() * std::mem::size_of::<usize>()
+}
+
+impl PilPlanCache {
+    fn get(&self, in_size: usize, out_size: usize, stride: usize) -> Option<Arc<PilPlan>> {
+        self.entries
+            .iter()
+            .find(|e| e.0 == in_size && e.1 == out_size && e.2 == stride)
+            .map(|e| Arc::clone(&e.3))
+    }
+    fn insert(&mut self, in_size: usize, out_size: usize, stride: usize, plan: Arc<PilPlan>) {
+        if self.entries.iter().any(|e| e.0 == in_size && e.1 == out_size && e.2 == stride) {
+            return;
+        }
+        let size = pil_plan_size(&plan);
+        if size > PIL_PLAN_CACHE_MAX_BYTES {
+            return;
+        }
+        while !self.entries.is_empty() {
+            let total: usize = self.entries.iter().map(|e| pil_plan_size(&e.3)).sum();
+            if self.entries.len() < PIL_PLAN_CACHE_MAX && total + size <= PIL_PLAN_CACHE_MAX_BYTES {
+                break;
+            }
+            self.entries.remove(0);
+        }
+        self.entries.push((in_size, out_size, stride, plan));
+    }
+}
+
+/// Sample plan for `in_size` → `out_size` at `stride`, shared from the thread-local bounded
+/// cache when present; a cache miss computes it once and stores it.
+fn cached_pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<Arc<PilPlan>, ()> {
+    PIL_PLAN_CACHE.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut cache) => {
+            if let Some(plan) = cache.get(in_size, out_size, stride) {
+                return Ok(plan);
+            }
+            let plan = Arc::new(compute_pil_plan(in_size, out_size, stride)?);
+            cache.insert(in_size, out_size, stride, Arc::clone(&plan));
+            Ok(plan)
+        }
+        Err(_) => Ok(Arc::new(compute_pil_plan(in_size, out_size, stride)?)),
+    })
+}
+
+fn compute_pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<PilPlan, ()> {
     let scale = in_size as f64 / out_size as f64;
     let filter_scale = scale.max(1.0);
     let support = filter_scale;
     let mut offsets = crate::alloc::zeroed::<usize>(out_size + 1).map_err(|_| ())?;
-    let mut taps =
-        crate::alloc::with_capacity::<PilTap>(out_size.saturating_mul(2).saturating_add(16)).map_err(|_| ())?;
+    let max_taps_per_out = (2.0 * support + 0.5).ceil() as usize + 1;
+    let mut taps = crate::alloc::with_capacity::<PilTap>(out_size.saturating_mul(max_taps_per_out))
+        .map_err(|_| ())?;
     for (xx, offset) in offsets.iter_mut().enumerate().take(out_size) {
         *offset = taps.len();
         let center = (xx as f64 + 0.5) * scale;
@@ -1110,12 +1221,10 @@ fn pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<PilPlan, (
                 (0.5 + w * ((1u64 << 22) as f64)) as i64
             };
             if q != 0 {
-                taps.try_reserve(1).map_err(|_| ())?;
                 taps.push(PilTap { off: x * stride, w: q as i32 });
             }
         }
         if taps.len() == start {
-            taps.try_reserve(1).map_err(|_| ())?;
             taps.push(PilTap { off: xmin * stride, w: 1 << 22 });
         }
     }
@@ -1185,7 +1294,7 @@ fn try_resize_pil_mapped(
         // from `src.color` to `dst_color`.
         let w = src.width as usize;
         let row_stride = w * sch;
-        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        let plan = cached_pil_plan(src.height as usize, dst_h as usize, row_stride)?;
         let out_stride = w * dch;
         let mut out = Image::try_new(src.width, dst_h, dst_color)?;
         for y in 0..dst_h as usize {
@@ -1205,7 +1314,7 @@ fn try_resize_pil_mapped(
         }
         return Ok(out);
     }
-    let plan = pil_plan(src.width as usize, dst_w as usize, sch)?;
+    let plan = cached_pil_plan(src.width as usize, dst_w as usize, sch)?;
     let sw = src.width as usize;
     let dw = dst_w as usize;
     let mut inter = Image::try_new(dst_w, src.height, dst_color)?;
@@ -1230,7 +1339,7 @@ fn try_resize_pil_mapped(
     // Vertical pass: the horizontal intermediate is already in `dst_color`.
     let cur_w = dw;
     let out_stride = cur_w * dch;
-    let plan = pil_plan(src.height as usize, dst_h as usize, out_stride)?;
+    let plan = cached_pil_plan(src.height as usize, dst_h as usize, out_stride)?;
     let mut out = Image::try_new(dst_w, dst_h, dst_color)?;
     for y in 0..dst_h as usize {
         let dst_row = &mut out.pix[y * out_stride..(y + 1) * out_stride];
@@ -1291,7 +1400,7 @@ fn try_resize_pil_crop(
     }
     // Horizontal pass: only the crop columns are produced when the width changes.
     let inter: Option<Image> = if dst_w != src.width {
-        let plan = pil_plan(src.width as usize, dst_w as usize, ch)?;
+        let plan = cached_pil_plan(src.width as usize, dst_w as usize, ch)?;
         let sw = src.width as usize;
         let dw = dst_w as usize;
         let tw = target_w as usize;
@@ -1327,7 +1436,7 @@ fn try_resize_pil_crop(
         let cur_w = cur_w as usize;
         let tw = target_w as usize;
         let row_stride = cur_w * ch;
-        let plan = pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        let plan = cached_pil_plan(src.height as usize, dst_h as usize, row_stride)?;
         for y in 0..target_h as usize {
             let sy = top as usize + y;
             if sy >= dst_h as usize {
@@ -1600,30 +1709,29 @@ fn resize_opencv_into_planes(
         }
         return Ok(());
     }
-    let xs = opencv_samples(src.width as usize, dst_w as usize, sch)?;
-    let ys = opencv_samples(src.height as usize, dst_h as usize, src.width as usize * sch)?;
-    for (j, yj) in ys.iter().enumerate() {
-        let row = dst_off + j * dst_row_stride;
-        for (i, s) in xs.iter().enumerate() {
-            let d = row + i;
-            let mut out = [0f32; 3];
-            for (c, o) in out.iter_mut().enumerate() {
-                let sc = map[c];
-                let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
-                let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
-                let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
-                let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
-                let top = p00 * s.omf + p10 * s.f;
-                let bot = p01 * s.omf + p11 * s.f;
-                let v = top * yj.omf + bot * yj.f;
-                *o = lut[clamp_u8(v) as usize];
+    with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, sch, |xs, ys| {
+        for (j, yj) in ys.iter().enumerate() {
+            let row = dst_off + j * dst_row_stride;
+            for (i, s) in xs.iter().enumerate() {
+                let d = row + i;
+                let mut out = [0f32; 3];
+                for (c, o) in out.iter_mut().enumerate() {
+                    let sc = map[c];
+                    let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
+                    let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
+                    let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
+                    let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
+                    let top = p00 * s.omf + p10 * s.f;
+                    let bot = p01 * s.omf + p11 * s.f;
+                    let v = top * yj.omf + bot * yj.f;
+                    *o = lut[clamp_u8(v) as usize];
+                }
+                r_plane[d] = out[0];
+                g_plane[d] = out[1];
+                b_plane[d] = out[2];
             }
-            r_plane[d] = out[0];
-            g_plane[d] = out[1];
-            b_plane[d] = out[2];
         }
-    }
-    Ok(())
+    })
 }
 
 /// Letterbox directly into the NCHW f32 planes: resized content centered, fill 114 on the
