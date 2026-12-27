@@ -1,0 +1,21 @@
+{
+  "id": "protocol-execution-wire-limit",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "Infer",
+    "backend": "ok",
+    "response_bytes": 135266305,
+    "internal_limit": 200000000
+  },
+  "expect": {
+    "result": {
+      "code": "RESPONSE_TOO_LARGE",
+      "grpc_status": "RESOURCE_EXHAUSTED",
+      "retryable": false,
+      "item_index": null
+    }
+  }
+}

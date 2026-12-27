@@ -1,0 +1,17 @@
+{
+  "id": "protocol-first-rpc-local",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "first_rpc",
+    "connection": "local"
+  },
+  "expect": {
+    "result": {
+      "calls": [
+        "LoadModel"
+      ]
+    }
+  }
+}

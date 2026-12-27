@@ -485,6 +485,8 @@ struct JsonModel<'a> {
 #[derive(Serialize)]
 struct JsonItem<'a> {
     source: String,
+    width: u32,
+    height: u32,
     detections: Vec<JsonDetection<'a>>,
     scores: Vec<JsonScore<'a>>,
 }
@@ -531,6 +533,8 @@ struct JsonTiming {
 fn json_item<'a>(file: &Path, item: &'a pb::ItemResult) -> JsonItem<'a> {
     JsonItem {
         source: file.to_string_lossy().into_owned(),
+        width: item.width,
+        height: item.height,
         detections: item
             .detections
             .iter()

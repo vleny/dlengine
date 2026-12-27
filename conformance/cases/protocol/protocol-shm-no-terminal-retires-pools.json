@@ -1,0 +1,160 @@
+{
+  "id": "protocol-shm-no-terminal-retires-pools",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "shm",
+    "events": [
+      {
+        "register": {
+          "session": "a",
+          "pool_name": "p",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "register": {
+          "session": "alias",
+          "pool_name": "p",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "register": {
+          "session": "b",
+          "pool_name": "q",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "register": {
+          "session": "other",
+          "pool_name": "r",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "can_allocate": "a"
+      },
+      {
+        "no_terminal": [
+          "a",
+          "b"
+        ]
+      },
+      {
+        "can_allocate": "a"
+      },
+      {
+        "can_allocate": "alias"
+      },
+      {
+        "can_allocate": "b"
+      },
+      {
+        "can_allocate": "other"
+      },
+      {
+        "expire_session": "a"
+      },
+      {
+        "register": {
+          "session": "again",
+          "pool_name": "p",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "can_allocate": "again"
+      },
+      {
+        "register": {
+          "session": "fresh",
+          "pool_name": "new",
+          "slot_count": 2,
+          "slot_size": 16
+        }
+      },
+      {
+        "can_allocate": "fresh"
+      }
+    ]
+  },
+  "expect": {
+    "result": {
+      "logs": [
+        {
+          "event": 0,
+          "type": "register_ok",
+          "session": "a"
+        },
+        {
+          "event": 1,
+          "type": "register_ok",
+          "session": "alias"
+        },
+        {
+          "event": 2,
+          "type": "register_ok",
+          "session": "b"
+        },
+        {
+          "event": 3,
+          "type": "register_ok",
+          "session": "other"
+        },
+        {
+          "event": 4,
+          "type": "can_allocate",
+          "allowed": true
+        },
+        {
+          "event": 6,
+          "type": "can_allocate",
+          "allowed": false
+        },
+        {
+          "event": 7,
+          "type": "can_allocate",
+          "allowed": false
+        },
+        {
+          "event": 8,
+          "type": "can_allocate",
+          "allowed": false
+        },
+        {
+          "event": 9,
+          "type": "can_allocate",
+          "allowed": true
+        },
+        {
+          "event": 11,
+          "type": "register_ok",
+          "session": "again"
+        },
+        {
+          "event": 12,
+          "type": "can_allocate",
+          "allowed": false
+        },
+        {
+          "event": 13,
+          "type": "register_ok",
+          "session": "fresh"
+        },
+        {
+          "event": 14,
+          "type": "can_allocate",
+          "allowed": true
+        }
+      ]
+    }
+  }
+}

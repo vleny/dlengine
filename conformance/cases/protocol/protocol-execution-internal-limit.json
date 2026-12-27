@@ -1,0 +1,21 @@
+{
+  "id": "protocol-execution-internal-limit",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "InferStream",
+    "backend": "ok",
+    "response_bytes": 65537,
+    "internal_limit": 65536
+  },
+  "expect": {
+    "result": {
+      "code": "RESPONSE_TOO_LARGE",
+      "grpc_status": "OK",
+      "retryable": false,
+      "item_index": null
+    }
+  }
+}

@@ -1,6 +1,6 @@
 //! Protocol conformance adapter (inference-protocol §2/§3/§5).
 
-use super::{as_str, invalid, ExecError};
+use super::{as_str, get_str, invalid, ExecError};
 use dlengine::endpoint::{ProtocolRange, ProtocolVersion};
 use dlengine::err::CErr;
 use dlengine::imaging;
@@ -61,6 +61,9 @@ pub fn run_protocol(input: &Value) -> Result<Value, ExecError> {
         "infer_stream" => run_infer_stream(obj),
         "collection" => run_collection(obj),
         "shm" => run_shm(obj),
+        "execution" => run_execution(obj),
+        "result_size" => run_result_size(obj),
+        "first_rpc" => run_first_rpc(obj),
         "get_system_info" => run_get_system_info(obj),
         other => Err(ExecError::Unsupported(format!("unknown protocol op `{other}`"))),
     }
@@ -185,6 +188,7 @@ struct ActiveModel {
     profile_version: String,
 }
 
+#[derive(Clone)]
 enum ModelInfo {
     Error,
     Active(ActiveModel),
@@ -249,11 +253,78 @@ fn parse_models(v: Option<&Value>) -> Result<BTreeMap<String, ModelInfo>, ExecEr
     Ok(models)
 }
 
+fn apply_model_event(models: &mut BTreeMap<String, ModelInfo>, key: &str, val: &Value) -> Result<(), ExecError> {
+    if key == "unload" {
+        let mid = match val.as_str() {
+            Some(s) if !s.is_empty() && s.len() <= 256 => s,
+            _ => return Err(invalid("unload requires a valid model_id")),
+        };
+        models.remove(mid);
+        return Ok(());
+    }
+    let obj = val.as_object().ok_or_else(|| invalid("load must be an object"))?;
+    let mid = match obj.get("model_id") {
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => s,
+        _ => return Err(invalid("load requires a valid model_id")),
+    };
+    if models.contains_key(mid) {
+        return Err(invalid("load requires an unregistered model_id"));
+    }
+    let phex = match obj.get("package_hex") {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        _ => return Err(invalid("load requires package_hex")),
+    };
+    let pkg = hex::decode(phex).map_err(|_| invalid("load package_hex is not valid hex"))?;
+    let loaded =
+        vlenym::load_package(pkg).map_err(|e| invalid(format!("load invalid package: {}", e.message)))?;
+    models.insert(mid.clone(), ModelInfo::Active(active_from_manifest(loaded)));
+    Ok(())
+}
+
+fn restart_models(models: &mut BTreeMap<String, ModelInfo>, sources: &Value) -> Result<(), ExecError> {
+    let src = sources
+        .as_object()
+        .ok_or_else(|| invalid("restart requires an object keyed by registered model_id"))?;
+    for k in src.keys() {
+        if !models.contains_key(k) {
+            return Err(invalid("restart requires registered model_ids"));
+        }
+    }
+    for (mid, pkg_v) in src {
+        let ex = match models.get(mid) {
+            Some(ModelInfo::Active(ex)) => ex.clone(),
+            _ => continue,
+        };
+        let keep = match pkg_v {
+            Value::Null => false,
+            Value::String(hexs) => {
+                let pkg = hex::decode(hexs).map_err(|_| invalid("restart package is not valid hex"))?;
+                match vlenym::load_package(pkg) {
+                    Ok(loaded) => {
+                        let new = active_from_manifest(loaded);
+                        new.sha256 == ex.sha256 && dlengine::engine::json_values_equal(&ex.sem, &new.sem)
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => return Err(invalid("restart package must be a hex string or null")),
+        };
+        if !keep {
+            models.insert(mid.clone(), ModelInfo::Error);
+        }
+    }
+    Ok(())
+}
+
 // ---------------- Request validation ----------------
 
 enum ReqCheck {
-    Ok { request_id: String, results: usize },
+    Ok { request_id: String, results: Vec<Value> },
     Fail(ProtoErr),
+}
+
+fn dim_json(w: u32, h: u32) -> Value {
+    json!({"width": w, "height": h})
 }
 
 fn check_params(params: Option<&Value>, task: Task) -> Result<Option<ProtoErr>, ExecError> {
@@ -515,6 +586,7 @@ fn validate_request(
         Some(_) => return Err(invalid("request_id must be a string")),
     };
     let target = model.target_color;
+    let mut results: Vec<Value> = Vec::with_capacity(items.len());
     let mut state = ValidationState {
         total: 0,
         inline: 0,
@@ -669,7 +741,9 @@ fn validate_request(
                 )));
             }
             state.total += n;
+            state.inline += n;
             state.decoded_sum += dec_bytes;
+            results.push(dim_json(decoded.width, decoded.height));
             continue;
         }
         let frame = match check_frame(i, frame_set, item_obj.get("frame"))? {
@@ -706,6 +780,7 @@ fn validate_request(
             }
             state.total += n;
             state.inline += n;
+            results.push(dim_json(frame.w as u32, frame.h as u32));
             continue;
         }
         let slot = match payload.get("shm") {
@@ -839,6 +914,7 @@ fn validate_request(
         };
         state.shm_refs.push(ShmRef { item_idx: i, session: sid, slot_index: sidx as usize, seq });
         state.total += ds;
+        results.push(dim_json(frame.w as u32, frame.h as u32));
     }
     if state.total > MAX_TOTAL || state.inline > MAX_INLINE || state.decoded_sum > MAX_TOTAL {
         return Ok(ReqCheck::Fail(ProtoErr::new("PAYLOAD_TOO_LARGE", "items", "request payload exceeds limits")));
@@ -865,7 +941,7 @@ fn validate_request(
             sess.committed[r.slot_index] = r.seq;
         }
     }
-    Ok(ReqCheck::Ok { request_id, results: items.len() })
+    Ok(ReqCheck::Ok { request_id, results })
 }
 
 // ---------------- infer ----------------
@@ -1132,7 +1208,7 @@ fn run_inspect_model(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 // ---------------- infer_stream ----------------
 
 fn run_infer_stream(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let models = parse_models(obj.get("models"))?;
+    let mut models = parse_models(obj.get("models"))?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
@@ -1148,6 +1224,7 @@ fn run_infer_stream(obj: &Map<String, Value>) -> Result<Value, ExecError> {
             return Err(invalid("event must have exactly one key"));
         };
         match key.as_str() {
+            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val)?,
             "send" => {
                 let req = match val.as_object() {
                     Some(o) => o,
@@ -1221,13 +1298,14 @@ fn run_infer_stream(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 // ---------------- collection ----------------
 
 enum CollOutcome {
-    Success(usize),
+    Success(Vec<Value>),
     Error { code: String, field_path: String },
 }
 
 struct CollEntry {
     request_id: String,
     request: Value,
+    models: BTreeMap<String, ModelInfo>,
     terminal: bool,
     outcome: Option<CollOutcome>,
 }
@@ -1299,7 +1377,7 @@ fn maybe_complete(coll: &mut Collection, logs: &mut Vec<Value>) {
 }
 
 fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let models = parse_models(obj.get("models"))?;
+    let mut models = parse_models(obj.get("models"))?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
@@ -1315,6 +1393,14 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
             return Err(invalid("event must have exactly one key"));
         };
         match key.as_str() {
+            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val)?,
+            "restart" => {
+                if colls.values().any(|c| c.active_collect.is_some()) {
+                    return Err(invalid("restart script does not model an in-flight Collect transport error"));
+                }
+                restart_models(&mut models, val)?;
+                colls.clear();
+            }
             "submit" => {
                 let obj = match val.as_object() {
                     Some(o) => o,
@@ -1385,6 +1471,7 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
                 coll.accepted.push(CollEntry {
                     request_id: rid.to_string(),
                     request: req_val.clone(),
+                    models: models.clone(),
                     terminal: false,
                     outcome: None,
                 });
@@ -1426,8 +1513,9 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
                     return Err(invalid("finish references an already terminal request_id"));
                 }
                 let request = coll.accepted[idx].request.clone();
+                let snapshot = coll.accepted[idx].models.clone();
                 let mut no_sessions = BTreeMap::new();
-                let check = validate_request(&request, &models, &mut no_sessions, true)?;
+                let check = validate_request(&request, &snapshot, &mut no_sessions, true)?;
                 let outcome = match check {
                     ReqCheck::Fail(e) => CollOutcome::Error { code: e.code.to_string(), field_path: e.field_path },
                     ReqCheck::Ok { results, .. } => CollOutcome::Success(results),
@@ -1562,12 +1650,13 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 // ---------------- shm ----------------
 
 fn run_shm(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let models = parse_models(obj.get("models"))?;
+    let mut models = parse_models(obj.get("models"))?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
     };
     let mut sessions: BTreeMap<String, ShmSession> = BTreeMap::new();
+    let mut retired_pools: BTreeSet<String> = BTreeSet::new();
     let mut logs: Vec<Value> = Vec::new();
     for (i, ev) in events.iter().enumerate() {
         let ev_obj = match ev.as_object() {
@@ -1578,6 +1667,43 @@ fn run_shm(obj: &Map<String, Value>) -> Result<Value, ExecError> {
             return Err(invalid("event must have exactly one key"));
         };
         match key.as_str() {
+            "restart" => {
+                restart_models(&mut models, val)?;
+                for sess in sessions.values_mut() {
+                    sess.expired = true;
+                }
+            }
+            "no_terminal" => {
+                let aliases = match val.as_array() {
+                    Some(a) if !a.is_empty() => a,
+                    _ => return Err(invalid("no_terminal must list registered sessions")),
+                };
+                for a in aliases {
+                    let Some(alias) = a.as_str() else {
+                        return Err(invalid("no_terminal must list registered sessions"));
+                    };
+                    let Some(sess) = sessions.get(alias) else {
+                        return Err(invalid("no_terminal must list registered sessions"));
+                    };
+                    retired_pools.insert(sess.pool_name.clone());
+                }
+            }
+            "can_allocate" => {
+                let Some(alias) = val.as_str() else {
+                    return Err(invalid("can_allocate requires an active session"));
+                };
+                let Some(sess) = sessions.get(alias) else {
+                    return Err(invalid("can_allocate requires an active session"));
+                };
+                if sess.expired {
+                    return Err(invalid("can_allocate requires an active session"));
+                }
+                logs.push(json!({
+                    "event": i,
+                    "type": "can_allocate",
+                    "allowed": !retired_pools.contains(&sess.pool_name),
+                }));
+            }
             "register" => {
                 let reg = match val.as_object() {
                     Some(o) => o,
@@ -1753,53 +1879,130 @@ const LIMITS: &[(&str, u64)] = &[
     ("max_message_bytes", 135_266_304),
 ];
 
-fn run_get_system_info(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+fn get_system_info_check(obj: &Map<String, Value>) -> Result<Result<Value, ExecError>, ExecError> {
     let Some(resp) = obj.get("response").and_then(Value::as_object) else {
         return Err(invalid("response must be an object"));
     };
     let limits = match resp.get("limits").and_then(Value::as_object) {
         Some(l) => l,
-        None => return Err(non_compliant("limits")),
+        None => return Ok(Err(non_compliant("limits"))),
     };
     for (name, want) in LIMITS {
         let ok = matches!(limits.get(*name).and_then(json_u64), Some(v) if v != 0 && v == *want);
         if !ok {
-            return Err(non_compliant(&format!("limits.{name}")));
+            return Ok(Err(non_compliant(&format!("limits.{name}"))));
         }
     }
     let formats = match resp.get("supported_image_formats") {
         Some(Value::Array(a)) => a,
-        _ => return Err(non_compliant("supported_image_formats")),
+        _ => return Ok(Err(non_compliant("supported_image_formats"))),
     };
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for f in formats {
         let Some(fmt) = enum_image(f) else {
-            return Err(non_compliant("supported_image_formats"));
+            return Ok(Err(non_compliant("supported_image_formats")));
         };
         if !seen.insert(fmt) {
-            return Err(non_compliant("supported_image_formats"));
+            return Ok(Err(non_compliant("supported_image_formats")));
         }
     }
     let expected = ["jpeg", "png", "webp", "bmp", "tiff", "jpeg2000"];
     if seen.len() != expected.len() || !expected.iter().all(|f| seen.contains(f)) {
-        return Err(non_compliant("supported_image_formats"));
+        return Ok(Err(non_compliant("supported_image_formats")));
     }
     let (Some(min), Some(max)) = (
         resp.get("min_protocol_version").and_then(Value::as_str),
         resp.get("max_protocol_version").and_then(Value::as_str),
     ) else {
-        return Err(protocol_version_unsupported());
+        return Ok(Err(protocol_version_unsupported()));
     };
     let Some(engine_range) = ProtocolRange::parse(min, max) else {
-        return Err(protocol_version_unsupported());
+        return Ok(Err(protocol_version_unsupported()));
     };
     match resp.get("protocol_version").and_then(Value::as_str) {
         Some(pv) if pv == max && ProtocolVersion::parse(pv).is_some() => {}
-        _ => return Err(protocol_version_unsupported()),
+        _ => return Ok(Err(protocol_version_unsupported())),
     }
     let caller_range = super::caller_protocol_range(obj)?;
     if !engine_range.intersects(&caller_range) {
-        return Err(protocol_version_unsupported());
+        return Ok(Err(protocol_version_unsupported()));
     }
-    Ok(json!({"compliant": true}))
+    Ok(Ok(json!({"compliant": true})))
+}
+
+fn run_get_system_info(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+    get_system_info_check(obj)?
+}
+
+fn run_execution(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+    let rpc = get_str(obj, "rpc")?;
+    if !matches!(rpc, "Infer" | "InferStream" | "Collect") {
+        return Err(invalid("execution requires an inference result channel"));
+    }
+    let backend = get_str(obj, "backend")?;
+    let (code, status) = match backend {
+        "unsupported_size" => ("UNSUPPORTED_INPUT_SIZE", "FAILED_PRECONDITION"),
+        "busy" => ("ENGINE_UNAVAILABLE", "UNAVAILABLE"),
+        "ok" => {
+            let size = obj
+                .get("response_bytes")
+                .and_then(json_u64)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| invalid("response_bytes must be a positive integer"))?;
+            let limit = obj
+                .get("internal_limit")
+                .and_then(json_u64)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| invalid("internal_limit must be a positive integer"))?;
+            let wire = LIMITS.iter().find(|(n, _)| *n == "max_message_bytes").map(|(_, v)| *v).unwrap_or(135_266_304);
+            if size <= limit.min(wire) {
+                return Ok(json!({"success": true}));
+            }
+            ("RESPONSE_TOO_LARGE", "RESOURCE_EXHAUSTED")
+        }
+        _ => return Err(invalid("unknown execution backend")),
+    };
+    Ok(json!({
+        "code": code,
+        "grpc_status": if rpc == "Infer" { status } else { "OK" },
+        "retryable": code == "ENGINE_UNAVAILABLE",
+        "item_index": Value::Null,
+    }))
+}
+
+fn run_result_size(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+    let item = match obj.get("item").and_then(Value::as_object) {
+        Some(i) => i,
+        None => return Err(invalid("item must be an object")),
+    };
+    let mut out = Map::new();
+    for axis in ["width", "height"] {
+        let value = item.get(axis).and_then(json_u64);
+        let valid = matches!(value, Some(v) if (1..=65536).contains(&v));
+        let original_ok = match obj.get("original") {
+            None => true,
+            Some(orig) => value.is_some() && orig.get(axis).and_then(json_u64) == value,
+        };
+        if !valid || !original_ok {
+            return Err(non_compliant(&format!("item.{axis}")));
+        }
+        out.insert(axis.to_string(), json!(value.unwrap_or(0)));
+    }
+    Ok(Value::Object(out))
+}
+
+fn run_first_rpc(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+    let conn = get_str(obj, "connection")?;
+    match conn {
+        "local" => Ok(json!({"calls": ["LoadModel"]})),
+        "remote" => {
+            let mut calls = vec![json!("GetSystemInfo")];
+            let has_response = !matches!(obj.get("response"), None | Some(Value::Null));
+            if has_response && get_system_info_check(obj)?.is_ok() {
+                calls.push(json!("LoadModel"));
+            }
+            Ok(json!({"calls": calls}))
+        }
+        _ => Err(invalid("unknown first_rpc connection type")),
+    }
 }

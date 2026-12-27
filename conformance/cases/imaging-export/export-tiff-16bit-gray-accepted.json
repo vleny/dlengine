@@ -1,6 +1,6 @@
 {
   "id": "export-tiff-16bit-gray-accepted",
-  "category": "imaging",
+  "category": "imaging-export",
   "spec_unit": "annotation",
   "spec_version": "1",
   "input": {

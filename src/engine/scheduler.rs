@@ -401,7 +401,7 @@ pub(crate) fn with_scratch<R>(
 ) -> CResult<R> {
     let bytes = len
         .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| CErr::new(Code::EngineUnavailable, "inference tensor size overflow"))?;
+        .ok_or_else(|| CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"))?;
     let _permit = crate::alloc::inference_budget().acquire_wait(bytes, || {
         check_wait_abort(engine, cancel, deadline)?;
         Ok(wait_budget(engine, deadline, Duration::from_millis(20)))
@@ -876,7 +876,7 @@ impl Engine {
             .and_then(|v| v.checked_mul(batch_size.width as usize))
             .unwrap_or(0);
         if per == 0 {
-            let e = CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+            let e = CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
             delivery.deliver_all_err(&e);
             return wait_entry_result(&delivery.leader_entry);
         }
@@ -912,7 +912,7 @@ impl Engine {
                     offset
                         .checked_mul(per)
                         .and_then(|len| len.checked_mul(std::mem::size_of::<f32>()))
-                        .ok_or_else(|| CErr::new(Code::EngineUnavailable, "inference tensor size overflow"))
+                        .ok_or_else(|| CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"))
                 },
                 || Ok(wait_budget(self, None, Duration::from_millis(20))),
             );
@@ -1187,8 +1187,8 @@ impl Engine {
                         postprocess_ns: post_ns,
                     }),
                 };
-                if prost::Message::encoded_len(&result) > MAX_RESPONSE_BYTES {
-                    return Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit"));
+                if super::execute::response_encoded_len(&m.entry.request_id, &result) > MAX_RESPONSE_BYTES {
+                    return Err(CErr::new(Code::ResponseTooLarge, "response exceeds internal size limit"));
                 }
                 Ok(result)
             });

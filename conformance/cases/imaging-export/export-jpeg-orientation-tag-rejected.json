@@ -1,6 +1,6 @@
 {
   "id": "export-jpeg-orientation-tag-rejected",
-  "category": "imaging",
+  "category": "imaging-export",
   "spec_unit": "annotation",
   "spec_version": "1",
   "input": {

@@ -512,6 +512,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let lines = yolo_lines(Task::Detection, dims(200, 400), &item);
         assert_eq!(lines, vec!["1 0.300000 0.300000 0.500000 0.500000".to_string()]);
@@ -528,6 +529,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let lines = yolo_lines(Task::Obb, dims(100, 100), &item);
         assert_eq!(
@@ -551,6 +553,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let lines = yolo_lines(Task::Pose, dims(100, 200), &item);
         assert_eq!(
@@ -560,6 +563,7 @@ mod tests {
         let cls = pb::ItemResult {
             detections: vec![],
             scores: vec![ClassScore { class_id: 2, label: "cat".into(), score: 0.5 }],
+            ..Default::default()
         };
         assert_eq!(yolo_lines(Task::Classification, dims(10, 10), &cls), vec!["2 0.500000".to_string()]);
     }
@@ -576,6 +580,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let doc = coco_document(&files, &[dims(200, 400)], &[item], &["cat".into(), "dog".into()]);
         assert_eq!(doc["images"][0]["id"], 1);
@@ -599,6 +604,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let line = jsonl_line(Path::new("a.jpg"), dims(10, 20), &item).unwrap();
         assert!(!line.contains('\n'));
@@ -635,6 +641,7 @@ mod tests {
                 ..Default::default()
             }],
             scores: vec![],
+            ..Default::default()
         };
         let out = render_png(&src, &item).unwrap();
         let dec = imaging::decode_encoded(&out, None).unwrap();

@@ -1,0 +1,36 @@
+{
+  "source_tags": {
+    "model": "model-v1.0-rc.3",
+    "annotation": "annotation-v1-rc.4",
+    "inference": "inference-v1-rc.7",
+    "profile": "profile-yolov8-detection-v1.0-rc.4"
+  },
+  "category_units": {
+    "manifest": "model",
+    "vlenym": "model",
+    "geometry": "annotation",
+    "quad-iou": "profile",
+    "rle": "inference",
+    "imaging": "inference",
+    "imaging-export": "annotation",
+    "preprocess": "profile",
+    "color-fallback": "inference",
+    "decode": "profile",
+    "endpoint": "inference",
+    "protocol": "inference"
+  },
+  "case_digests": {
+    "manifest": "bd97f9f131a02b3fb855e25868de1a01f838a48cee421ee65fc16fb69921e2c1",
+    "vlenym": "dc5a602d6b8f3403aff020c2b5ce59f4a8c0b40238df37940abc11f9725b80dd",
+    "geometry": "a9ec962cfaff4b646e2d9f851a5fbf75d214736ba2763f769c213589d7f5fda8",
+    "quad-iou": "d4205e4b988ccbfcdb632d3ae35a46c59c989b6fd9e8ecc2577121b8b0739777",
+    "rle": "3b0a0eb65fa5f1a47e4610c1148f66a16fe0e00a8bbe41590e64668d139a9f92",
+    "imaging": "355c97370e430d6e16d171bfa6f47f7c529f85a54feddaab2a6b5208b856e4b9",
+    "imaging-export": "9509d62f8fb6ced31b4375e67e3ca4c41d451bcd2c74135a7a8fad4d76da5c4f",
+    "preprocess": "e36eddf45248ca5053f49672ec7641253a68f331f99e5bfe320f7b9d539358ab",
+    "color-fallback": "23314fb27c4b64c8a7f364cc09850c96175cb161643a627b48fe5894544d0b3c",
+    "decode": "7f4e337bee72691a2ceaf4bcc0185259cc85fde9f074d3949f18c6eda3861d2b",
+    "endpoint": "ea16250d82dbd8d266c202fef5d81ece10e0a77422777ac3d8c8511c693eebd1",
+    "protocol": "87560ecd3472c764c768100fbf576787519cc9a058e3c3b4ae8711ee8e6242be"
+  }
+}

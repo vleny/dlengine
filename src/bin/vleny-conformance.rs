@@ -16,8 +16,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const KNOWN_CATEGORIES: &[&str] =
-    &["manifest", "vlenym", "geometry", "rle", "preprocess", "decode", "endpoint", "protocol"];
+const KNOWN_CATEGORIES: &[&str] = &[
+    "manifest",
+    "vlenym",
+    "geometry",
+    "quad-iou",
+    "rle",
+    "preprocess",
+    "color-fallback",
+    "decode",
+    "endpoint",
+    "imaging-export",
+    "protocol",
+];
 
 #[path = "vleny-conformance/protocol.rs"]
 mod protocol;
@@ -57,6 +68,8 @@ fn code_str(code: Code) -> &'static str {
         Code::ModelFailed => "MODEL_FAILED",
         Code::CollectionNotFound => "COLLECTION_NOT_FOUND",
         Code::CollectionConflict => "COLLECTION_CONFLICT",
+        Code::ResponseTooLarge => "RESPONSE_TOO_LARGE",
+        Code::UnsupportedInputSize => "UNSUPPORTED_INPUT_SIZE",
     }
 }
 
@@ -177,11 +190,12 @@ fn run_case(category: &str, input: &Value) -> Result<Value, ExecError> {
     match category {
         "manifest" => run_manifest(input),
         "vlenym" => run_vlenym(input),
-        "geometry" => run_geometry(input),
+        "geometry" | "quad-iou" => run_geometry(input),
         "rle" => run_rle(input),
-        "preprocess" => run_preprocess(input),
+        "preprocess" | "color-fallback" => run_preprocess(input),
         "decode" => run_decode(input),
         "endpoint" => run_endpoint(input),
+        "imaging-export" => run_imaging_export(input),
         "protocol" => protocol::run_protocol(input),
         other => Err(ExecError::Unsupported(format!("unknown category `{other}`"))),
     }
@@ -616,6 +630,21 @@ fn parse_input_size(obj: &Map<String, Value>, pd: &manifest::ProfileData) -> Res
     }
 }
 
+fn anchor_count(width: u64, height: u64) -> u64 {
+    (width / 8) * (height / 8) + (width / 16) * (height / 16) + (width / 32) * (height / 32)
+}
+
+fn output_shape(outputs: &Map<String, Value>, role: &str) -> Result<Vec<usize>, ExecError> {
+    let ov = outputs.get(role).ok_or_else(|| invalid(format!("missing output `{role}`")))?;
+    let role_obj = as_object(ov, "output")?;
+    let shape_arr = as_array(get(role_obj, "shape")?, "shape")?;
+    let mut shape = Vec::with_capacity(shape_arr.len());
+    for s in shape_arr {
+        shape.push(as_usize(s, "shape dimension")?);
+    }
+    Ok(shape)
+}
+
 fn run_decode(input: &Value) -> Result<Value, ExecError> {
     let obj = as_object(input, "input")?;
     let family = get_str(obj, "family")?;
@@ -670,6 +699,37 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
     let input_size = parse_input_size(obj, &pd)?;
 
     let outputs_obj = as_object(get(obj, "outputs")?, "outputs")?;
+    if task != Task::Classification {
+        let role = if task == Task::Pose { "pose_detections" } else { "detections" };
+        let shape = output_shape(outputs_obj, role)?;
+        let nc = pd.labels.len();
+        let extra = match task {
+            Task::Obb => 4,
+            Task::Segmentation => 32,
+            Task::Pose => 3 * pd.keypoint_names.len(),
+            _ => 0,
+        };
+        let anchors = anchor_count(input_size.width as u64, input_size.height as u64) as usize;
+        if shape.len() != 3
+            || shape[1] != 4 + nc + extra
+            || shape[2] == 0
+            || shape[2] > anchors
+        {
+            return Err(invalid(format!("`{role}` channels or anchor prefix length mismatch")));
+        }
+        if task == Task::Segmentation {
+            let pshape = output_shape(outputs_obj, "prototypes")?;
+            let want = [
+                shape[0],
+                32,
+                input_size.height as usize / 4,
+                input_size.width as usize / 4,
+            ];
+            if pshape != want {
+                return Err(invalid("prototypes shape mismatch"));
+            }
+        }
+    }
     let mut raw: decode::RawOutputs<'_> = BTreeMap::new();
     for (role, ov) in outputs_obj {
         let role_obj = as_object(ov, "output")?;
@@ -749,6 +809,64 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
         detections.push(Value::Object(m));
     }
     Ok(json!({"detections": detections}))
+}
+
+// ----- imaging-export -----
+
+fn img_info_json(info: &dlengine::imaging::ImageInfo) -> Value {
+    json!({
+        "format": info.format.as_str(),
+        "width": info.width,
+        "height": info.height,
+        "color_format": info.color_format.as_str(),
+        "bit_depth": info.bit_depth,
+    })
+}
+
+fn img_err(e: dlengine::imaging::ImgError) -> ExecError {
+    ExecError::Spec {
+        code: e.code().to_string(),
+        field_path: e.field_path().to_string(),
+        message: e.message().to_string(),
+    }
+}
+
+fn run_imaging_export(input: &Value) -> Result<Value, ExecError> {
+    let obj = as_object(input, "input")?;
+    let op = get_str(obj, "op")?;
+    match op {
+        "validate_export_image" => {
+            let data = hex::decode(get_str(obj, "data_hex")?)
+                .map_err(|e| invalid(format!("`data_hex` is not valid hex: {e}")))?;
+            let ext = get_str(obj, "ext")?;
+            let info = dlengine::imaging::validate_export_image(&data, ext).map_err(img_err)?;
+            Ok(img_info_json(&info))
+        }
+        "read_orientation" => {
+            let data = hex::decode(get_str(obj, "data_hex")?)
+                .map_err(|e| invalid(format!("`data_hex` is not valid hex: {e}")))?;
+            let o = dlengine::imaging::read_orientation(&data).map_err(img_err)?;
+            Ok(json!({"orientation": o}))
+        }
+        "apply_orientation" => {
+            let width = get_u32(obj, "width")?;
+            let height = get_u32(obj, "height")?;
+            let color = parse_color_format(get_str(obj, "color_format")?)?;
+            let pixels = hex::decode(get_str(obj, "pixels_hex")?)
+                .map_err(|e| invalid(format!("`pixels_hex` is not valid hex: {e}")))?;
+            let orientation = get_u32(obj, "orientation")?;
+            let orientation = u8::try_from(orientation).map_err(|_| invalid("orientation out of range"))?;
+            let d = dlengine::imaging::apply_orientation(width, height, color, &pixels, orientation)
+                .map_err(img_err)?;
+            Ok(json!({
+                "width": d.width,
+                "height": d.height,
+                "color_format": d.color.as_str(),
+                "pixels_hex": hex::encode(&d.pixels),
+            }))
+        }
+        other => Err(ExecError::Unsupported(format!("unknown imaging-export op `{other}`"))),
+    }
 }
 
 // ----- endpoint -----

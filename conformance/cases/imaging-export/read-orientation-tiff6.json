@@ -1,6 +1,6 @@
 {
   "id": "read-orientation-tiff6",
-  "category": "imaging",
+  "category": "imaging-export",
   "spec_unit": "annotation",
   "spec_version": "1",
   "input": {

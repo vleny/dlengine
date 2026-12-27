@@ -143,7 +143,7 @@ pub(crate) fn run_inference(
     let mut postprocess_ns: u64 = 0;
     let workers = preprocess_workers(n_items);
     let results: Vec<pb::ItemResult> = if n_items == 1 {
-        let too_large = || CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+        let too_large = || CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
         let per = per_item_elems.ok_or_else(too_large)?;
         per.checked_mul(std::mem::size_of::<f32>())
             .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
@@ -165,7 +165,11 @@ pub(crate) fn run_inference(
                 scratch,
             )
             .map_err(|mut e| {
-                e.item_index = Some(0);
+                if e.code == Code::UnsupportedInputSize {
+                    e.item_index = None;
+                } else {
+                    e.item_index = Some(0);
+                }
                 e
             });
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
@@ -191,7 +195,7 @@ pub(crate) fn run_inference(
         decoded
     } else if batchable {
         let Some(per) = per_item_elems else {
-            return Err(CErr::new(Code::EngineUnavailable, "inference tensor size overflow"));
+            return Err(CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"));
         };
         let Some(replica) = guard.replica() else {
             return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
@@ -229,7 +233,7 @@ pub(crate) fn run_inference(
         // every item in parallel up front, then run single-item inference sequentially and
         // decode each window of outputs in parallel.
         let Some(per) = per_item_elems else {
-            return Err(CErr::new(Code::EngineUnavailable, "inference tensor size overflow"));
+            return Err(CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"));
         };
         let Some(replica) = guard.replica() else {
             return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
@@ -308,7 +312,7 @@ pub(crate) fn run_inference(
             Ok::<Vec<pb::ItemResult>, CErr>(results)
         })?
     } else {
-        let too_large = || CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+        let too_large = || CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
         let per = per_item_elems.ok_or_else(too_large)?;
         let per_bytes = per
             .checked_mul(std::mem::size_of::<f32>())
@@ -381,7 +385,11 @@ pub(crate) fn run_inference(
                     scratch,
                 )
                 .map_err(|mut e| {
-                    e.item_index = Some(i as u32);
+                    if e.code == Code::UnsupportedInputSize {
+                        e.item_index = None;
+                    } else {
+                        e.item_index = Some(i as u32);
+                    }
                     e
                 });
                 preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
@@ -456,11 +464,24 @@ pub(crate) fn run_inference(
             postprocess_ns,
         }),
     };
-    let size = prost::Message::encoded_len(&result);
+    let size = response_encoded_len(request_id, &result);
     if size > MAX_RESPONSE_BYTES {
-        return Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit"));
+        return Err(CErr::new(Code::ResponseTooLarge, "response exceeds internal size limit"));
     }
     Ok(result)
+}
+
+/// Encoded size of a complete `InferResponse` carrying `result` in its success branch,
+/// matching protobuf wire encoding (an empty `request_id` is omitted).
+pub(crate) fn response_encoded_len(request_id: &str, result: &pb::InferResult) -> usize {
+    let rid_len = if request_id.is_empty() {
+        0
+    } else {
+        prost::encoding::key_len(3)
+            + prost::encoding::encoded_len_varint(request_id.len() as u64)
+            + request_id.len()
+    };
+    rid_len + prost::encoding::message::encoded_len(1, result)
 }
 
 /// Cached worker configuration resolved once per process: `VLENY_PREPROCESS_THREADS`
@@ -508,7 +529,13 @@ pub(super) fn preprocess_item<P: AsRef<[u8]>>(
     let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
     geom::preprocess_for_profile_into(img, size.width, size.height, dst_color, task, Some((request_id, index)), buf)
         .map(|_| ())
-        .map_err(|e| e.with_item(index as u32))
+        .map_err(|e| {
+            if e.code == Code::UnsupportedInputSize {
+                e
+            } else {
+                e.with_item(index as u32)
+            }
+        })
 }
 
 /// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
@@ -588,10 +615,10 @@ pub(crate) fn decode_item(
         item.orig_h,
         input_size,
     )?;
-    Ok(item_result_from(out))
+    Ok(item_result_from(out, item.orig_w, item.orig_h))
 }
 
-pub(crate) fn item_result_from(out: decode::ItemOutput) -> pb::ItemResult {
+pub(crate) fn item_result_from(out: decode::ItemOutput, width: u32, height: u32) -> pb::ItemResult {
     let mut detections = Vec::with_capacity(out.detections.len());
     for d in out.detections {
         detections.push(pb::Detection {
@@ -624,6 +651,8 @@ pub(crate) fn item_result_from(out: decode::ItemOutput) -> pb::ItemResult {
             .into_iter()
             .map(|s| pb::ClassScore { class_id: s.class_id, label: s.label, score: s.score })
             .collect(),
+        width,
+        height,
     }
 }
 

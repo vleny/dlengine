@@ -1,0 +1,18 @@
+{
+  "id": "protocol-first-rpc-remote-failed",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "first_rpc",
+    "connection": "remote",
+    "response": null
+  },
+  "expect": {
+    "result": {
+      "calls": [
+        "GetSystemInfo"
+      ]
+    }
+  }
+}

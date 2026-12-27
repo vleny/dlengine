@@ -1,0 +1,19 @@
+{
+  "id": "protocol-result-size-standalone",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "result_size",
+    "item": {
+      "width": 65536,
+      "height": 1
+    }
+  },
+  "expect": {
+    "result": {
+      "width": 65536,
+      "height": 1
+    }
+  }
+}
