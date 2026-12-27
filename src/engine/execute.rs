@@ -260,19 +260,66 @@ pub(crate) fn run_inference(
             Ok::<Vec<pb::ItemResult>, CErr>(results)
         })?
     } else {
-        // Reuse one tensor buffer across items instead of allocating per item. Apply the same
-        // 512 MiB canvas guard as preprocessing before allocating it.
-        let per = per_item_elems
-            .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
-            .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+        let too_large = || CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+        let per = per_item_elems.ok_or_else(too_large)?;
+        let per_bytes = per
+            .checked_mul(std::mem::size_of::<f32>())
+            .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
+            .ok_or_else(too_large)?;
         let Some(replica) = guard.replica() else {
             return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
         };
-        with_scratch(engine, replica, per, cancel, deadline, |scratch| {
+        // Only split oversized dynamic batches. Reserve at least one item so with_scratch
+        // still reports the original budget error when even a single tensor cannot fit.
+        let window = if slot.graph.batchable && !batch_fits {
+            let limit = match crate::alloc::inference_budget().max() {
+                0 => MAX_TOTAL_PAYLOAD_BYTES as usize,
+                max => max.min(MAX_TOTAL_PAYLOAD_BYTES as usize),
+            };
+            (limit / per_bytes).clamp(1, n_items)
+        } else {
+            1
+        };
+        with_scratch(engine, replica, per * window, cancel, deadline, |scratch| {
             let mut results = Vec::with_capacity(n_items);
+            let mut err = None;
+            let mut end = n_items;
+            if window > 1 {
+                for items in prepared.items.chunks(window) {
+                    let n = items.len();
+                    let buf = &mut scratch[..n * per];
+                    let t0 = Instant::now();
+                    let pre = stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                        preprocess_batch(items, buf, per, target_w, target_h, dst_color, task, request_id)
+                    });
+                    preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    if let Err(mut e) = pre {
+                        let Some(i) = e.item_index else { return Err(e) };
+                        // Check the preceding items in this window on the original serial path:
+                        // an earlier Run or decode failure takes precedence over this error.
+                        end = results.len() + i as usize;
+                        e.item_index = Some(end as u32);
+                        err = Some(e);
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    let outs = run_session(guard, slot, request_id, buf, &[n, 3, target_h as usize, target_w as usize])?;
+                    infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    let mapped = map_outputs(slot, &outs)?;
+                    let t0 = Instant::now();
+                    let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_items(slot, &prepared.params, &mapped, items, prepared.input_size, workers)
+                    })?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    results.extend(decoded);
+                }
+                if err.is_none() {
+                    return Ok(results);
+                }
+            }
+            let scratch = &mut scratch[..per];
             let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
-            let mut err: Option<CErr> = None;
-            for i in 0..n_items {
+            for i in results.len()..end {
                 let item = &prepared.items[i];
                 let t0 = Instant::now();
                 let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
