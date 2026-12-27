@@ -1,5 +1,5 @@
 use crate::err::{CErr, Code, CResult};
-use crate::manifest::{Manifest, Shell};
+use crate::manifest::{EngineCapabilities, Manifest, Shell, engine_capabilities};
 use crate::onnx_check::{self, GraphInfo};
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read, Seek, Write};
@@ -306,12 +306,29 @@ pub struct InspectedPackage {
 
 /// InspectModel: manifest only, profile resolution only (no profile_data / graph validation).
 pub fn inspect_package(data: Vec<u8>) -> CResult<InspectedPackage> {
-    inspect_package_reader(Cursor::new(data))
+    inspect_package_with_caps(data, Some(engine_capabilities()))
+}
+
+/// Like [`inspect_package`], checking the engine-declared `supported_profiles` when `caps` is
+/// provided (`UNSUPPORTED_PROFILE` after `UNKNOWN_PROFILE`).
+pub fn inspect_package_with_caps(
+    data: Vec<u8>,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<InspectedPackage> {
+    inspect_package_reader_with_caps(Cursor::new(data), caps)
 }
 
 /// InspectModel over any seekable source (e.g. a `File`): reads only the ZIP central directory
 /// and `manifest.json`, so memory use is independent of the package size.
 pub fn inspect_package_reader<R: Read + Seek>(reader: R) -> CResult<InspectedPackage> {
+    inspect_package_reader_with_caps(reader, Some(engine_capabilities()))
+}
+
+/// Like [`inspect_package_reader`], validating Profile support against `caps` when provided.
+pub fn inspect_package_reader_with_caps<R: Read + Seek>(
+    reader: R,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<InspectedPackage> {
     let mut c = Container::open_inspect_reader(reader)?;
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
@@ -325,7 +342,7 @@ pub fn inspect_package_reader<R: Read + Seek>(reader: R) -> CResult<InspectedPac
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
     let shell: Shell = crate::manifest::parse_shell(&v)?;
-    let task = crate::manifest::resolve_profile(&shell)?;
+    let task = crate::manifest::resolve_profile_with_caps(&shell, caps)?;
     Ok(InspectedPackage {
         family: shell.family,
         task_type: shell.task_type,
@@ -344,17 +361,32 @@ pub struct LoadedPackage {
 /// LoadModel synchronous validation: container, manifest, profile resolution, profile data,
 /// model.sha256, ONNX graph structure and cross-validation.
 pub fn load_package(data: Vec<u8>) -> CResult<LoadedPackage> {
-    load_package_impl(open_zip(Cursor::new(data))?, None)
+    load_package_with_caps(data, Some(engine_capabilities()))
+}
+
+/// Like [`load_package`], validating Profile support and the default-domain opset range
+/// against `caps` when provided (`UNSUPPORTED_PROFILE` / `UNSUPPORTED_OPSET`).
+pub fn load_package_with_caps(
+    data: Vec<u8>,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<LoadedPackage> {
+    load_package_impl(open_zip(Cursor::new(data))?, None, caps)
 }
 
 /// Run the same validation as [`load_package`] over borrowed archive bytes, trusting a
 /// caller-computed `model.onnx` SHA-256 (used by the packer, which hashed the source model and
 /// produced the archive itself), so the caller keeps ownership of its archive buffer.
 pub fn validate_package_with_sha(data: &[u8], onnx_sha256: &str) -> CResult<()> {
-    load_package_impl(open_zip(Cursor::new(data))?, Some(onnx_sha256)).map(|_| ())
+    load_package_impl(open_zip(Cursor::new(data))?, Some(onnx_sha256), Some(engine_capabilities()))
+        .map(|_| ())
 }
 
-fn read_validated_manifest<R: Read + Seek>(c: &mut Container<R>) -> CResult<Manifest> {
+/// Read `manifest.json`, validate the manifest shell and resolve the Profile (including the
+/// engine capability check). Profile-specific validation happens after the ONNX opset check.
+fn read_shell_and_profile<R: Read + Seek>(
+    c: &mut Container<R>,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<(Shell, crate::manifest::Task)> {
     let manifest_bytes = c
         .read_entry_limited("manifest.json", Some(MAX_MANIFEST_BYTES))
         .map_err(|e| {
@@ -367,21 +399,17 @@ fn read_validated_manifest<R: Read + Seek>(c: &mut Container<R>) -> CResult<Mani
     let v: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| CErr::package("manifest", format!("manifest.json is not valid JSON: {e}")))?;
     let shell = crate::manifest::parse_shell(&v)?;
-    let task = crate::manifest::resolve_profile(&shell)?;
-    let manifest = crate::manifest::validate_profile(&shell, task)?;
-    // model.sha256 entry must exist according to model.file and be "model.onnx"
-    if manifest.model_file != "model.onnx" {
-        return Err(CErr::package("model.file", "model.file must be \"model.onnx\""));
-    }
-    Ok(manifest)
+    let task = crate::manifest::resolve_profile_with_caps(&shell, caps)?;
+    Ok((shell, task))
 }
 
 fn load_package_impl<R: Read + Seek>(
     archive: zip::ZipArchive<R>,
     known_onnx_sha256: Option<&str>,
+    caps: Option<&EngineCapabilities>,
 ) -> CResult<LoadedPackage> {
     let mut c = Container::open_archive(archive)?;
-    let manifest = read_validated_manifest(&mut c)?;
+    let (shell, task) = read_shell_and_profile(&mut c, caps)?;
     let model_onnx = c
         .read_entry_limited("model.onnx", Some(MAX_ONNX_BYTES))
         .map_err(|e| {
@@ -406,14 +434,18 @@ fn load_package_impl<R: Read + Seek>(
             hex::encode(hasher.finalize())
         }
     };
-    if digest != manifest.model_sha256 {
+    if digest != shell.model_sha256 {
         return Err(CErr::package(
             "model.sha256",
-            format!("model.sha256 mismatch: manifest {}, actual {digest}", manifest.model_sha256),
+            format!("model.sha256 mismatch: manifest {}, actual {digest}", shell.model_sha256),
         ));
     }
 
-    let graph = onnx_check::parse_onnx(&model_onnx, &manifest)?;
+    // Order per inference-protocol §2.1: ONNX graph structure and engine opset range, then
+    // Profile-specific data contract and tensor validation.
+    let raw = onnx_check::parse_onnx_raw(&model_onnx, &shell.inputs, &shell.outputs, caps)?;
+    let manifest = crate::manifest::validate_profile(&shell, task)?;
+    let graph = onnx_check::finish_graph(raw, &manifest)?;
     Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
 }
 
@@ -436,8 +468,18 @@ fn onnx_decompress_zip_error(e: &zip::result::ZipError) -> CErr {
 /// fixed-size chunks into `dest` while the same bytes are hashed and decoded. Neither the
 /// package nor the full model is held in memory.
 pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<StreamedPackage> {
+    load_package_stream_with_caps(reader, dest, Some(engine_capabilities()))
+}
+
+/// Like [`load_package_stream`], validating Profile support and the default-domain opset range
+/// against `caps` when provided.
+pub fn load_package_stream_with_caps<R: Read + Seek>(
+    reader: R,
+    dest: &Path,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<StreamedPackage> {
     let mut c = Container::open_reader(reader)?;
-    let manifest = read_validated_manifest(&mut c)?;
+    let (shell, task) = read_shell_and_profile(&mut c, caps)?;
     let idx = lookup_entry(&c.entries, "model.onnx")
         .map(|m| m.index)
         .ok_or_else(|| CErr::package("package", "missing required entry `model.onnx`"))?;
@@ -445,7 +487,7 @@ pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<St
         CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}"))
     };
     let mut out = std::fs::File::create(dest).map_err(persist_err)?;
-    let onnx_check::ParsedOnnxFile { graph, sha256: digest } = {
+    let onnx_check::ParsedRawOnnxFile { graph: raw_graph, sha256: digest } = {
         let mut f = c.archive.by_index(idx).map_err(|e| onnx_decompress_zip_error(&e))?;
         let declared = f.size();
         if declared > MAX_ONNX_BYTES {
@@ -453,13 +495,21 @@ pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<St
         }
         let read_err = |e| onnx_decompress_zip_error(&zip::result::ZipError::Io(e));
         let mut total = 0u64;
-        let parsed = onnx_check::parse_onnx_stream(&mut f, declared, &manifest, read_err, |chunk| {
-            total += chunk.len() as u64;
-            if total > MAX_ONNX_BYTES {
-                return Err(CErr::package("package", "model.onnx is too large"));
-            }
-            out.write_all(chunk).map_err(persist_err)
-        })?;
+        let parsed = onnx_check::parse_onnx_raw_stream(
+            &mut f,
+            declared,
+            &shell.inputs,
+            &shell.outputs,
+            caps,
+            read_err,
+            |chunk| {
+                total += chunk.len() as u64;
+                if total > MAX_ONNX_BYTES {
+                    return Err(CErr::package("package", "model.onnx is too large"));
+                }
+                out.write_all(chunk).map_err(persist_err)
+            },
+        )?;
         // A bounded Buf can end before the ZIP reader sees EOF. Probe with a nonempty
         // buffer to trigger CRC verification and reject any undeclared output.
         if total != declared || f.read(&mut [0u8; 1]).map_err(read_err)? != 0 {
@@ -470,12 +520,14 @@ pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<St
     out.sync_all().map_err(persist_err)?;
     drop(out);
     drop(c);
-    if digest != manifest.model_sha256 {
+    if digest != shell.model_sha256 {
         return Err(CErr::package(
             "model.sha256",
-            format!("model.sha256 mismatch: manifest {}, actual {digest}", manifest.model_sha256),
+            format!("model.sha256 mismatch: manifest {}, actual {digest}", shell.model_sha256),
         ));
     }
-    Ok(StreamedPackage { manifest, graph: graph?, model_sha256: digest })
+    let manifest = crate::manifest::validate_profile(&shell, task)?;
+    let graph = raw_graph.and_then(|raw| onnx_check::finish_graph(raw, &manifest))?;
+    Ok(StreamedPackage { manifest, graph, model_sha256: digest })
 }
 

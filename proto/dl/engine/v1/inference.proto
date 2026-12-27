@@ -56,6 +56,8 @@ enum ErrorCode {
   COLLECTION_CONFLICT = 12;   // ALREADY_EXISTS
   RESPONSE_TOO_LARGE = 13;    // RESOURCE_EXHAUSTED
   UNSUPPORTED_INPUT_SIZE = 14; // FAILED_PRECONDITION
+  UNSUPPORTED_PROFILE = 15;   // FAILED_PRECONDITION
+  UNSUPPORTED_OPSET = 16;     // FAILED_PRECONDITION
 }
 
 enum ColorFormat {
@@ -355,6 +357,13 @@ message EngineLimits {
   uint32 max_message_bytes = 8;        // 引擎 gRPC 单条消息收发上限（序列化消息体字节数），语义见推理协议 §1.2、§2.7
 }
 
+// 引擎支持的 Profile 声明项，用于 GetSystemInfoResponse.supported_profiles，语义见推理协议 §2.7。
+message SupportedProfile {
+  string family = 1;          // 模型家族标识，与 manifest family 一致，语义见推理协议 §2.7
+  TaskType task_type = 2;     // 任务类型，与 manifest task_type 映射一致，语义见推理协议 §2.7
+  uint32 profile_major = 3;   // 引擎支持的 Profile 主版本，非零，语义见推理协议 §2.7
+}
+
 message GetSystemInfoResponse {
   string engine_version = 1;  // 引擎构建版本标识，语义见推理协议 §2.7
   string backend = 2;         // 当前使用的推理后端标识，语义见推理协议 §2.7
@@ -367,4 +376,7 @@ message GetSystemInfoResponse {
   EngineLimits limits = 9;     // 引擎上限，必带，语义见推理协议 §2.7
   string min_protocol_version = 10; // 引擎接受的对端协议最低版本，语义见推理协议 §2.7
   string max_protocol_version = 11; // 引擎实现的协议最高版本，语义见推理协议 §2.7
+  repeated SupportedProfile supported_profiles = 12; // 引擎支持的 Profile 声明，非空，语义见推理协议 §2.7
+  uint32 min_onnx_opset = 13; // 引擎支持的最低默认域 ONNX opset，非零，语义见推理协议 §2.7
+  uint32 max_onnx_opset = 14; // 引擎支持的最高默认域 ONNX opset，非零，语义见推理协议 §2.7
 }

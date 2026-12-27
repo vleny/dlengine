@@ -1,10 +1,10 @@
 //! Protocol conformance adapter (inference-protocol §2/§3/§5).
 
-use super::{as_str, get_str, invalid, ExecError};
+use super::{as_str, enum_task, get_str, invalid, parse_engine_capabilities, ExecError};
 use dlengine::endpoint::{ProtocolRange, ProtocolVersion};
 use dlengine::err::CErr;
 use dlengine::imaging;
-use dlengine::manifest::{self, ColorFormat, ParamValue, Task};
+use dlengine::manifest::{self, ColorFormat, EngineCapabilities, ParamValue, Task};
 use dlengine::vlenym;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,7 +211,10 @@ fn active_from_manifest(loaded: vlenym::LoadedPackage) -> ActiveModel {
 const MODEL_STATES: &[&str] =
     &["MODEL_STATE_READY", "MODEL_STATE_IDLE", "MODEL_STATE_LOADING", "MODEL_STATE_WARMING", "MODEL_STATE_ERROR"];
 
-fn parse_models(v: Option<&Value>) -> Result<BTreeMap<String, ModelInfo>, ExecError> {
+fn parse_models(
+    v: Option<&Value>,
+    caps: Option<&EngineCapabilities>,
+) -> Result<BTreeMap<String, ModelInfo>, ExecError> {
     let mut models = BTreeMap::new();
     let raw = match v {
         None | Some(Value::Null) => return Ok(models),
@@ -246,14 +249,19 @@ fn parse_models(v: Option<&Value>) -> Result<BTreeMap<String, ModelInfo>, ExecEr
             _ => return Err(invalid(format!("models[{idx}] non-ERROR state needs package_hex"))),
         };
         let pkg = hex::decode(phex).map_err(|_| invalid(format!("models[{idx}].package_hex is not valid hex")))?;
-        let loaded =
-            vlenym::load_package(pkg).map_err(|e| invalid(format!("models[{idx}] invalid package: {}", e.message)))?;
+        let loaded = vlenym::load_package_with_caps(pkg, caps)
+            .map_err(|e| invalid(format!("models[{idx}] invalid package: {}", e.message)))?;
         models.insert(mid, ModelInfo::Active(active_from_manifest(loaded)));
     }
     Ok(models)
 }
 
-fn apply_model_event(models: &mut BTreeMap<String, ModelInfo>, key: &str, val: &Value) -> Result<(), ExecError> {
+fn apply_model_event(
+    models: &mut BTreeMap<String, ModelInfo>,
+    key: &str,
+    val: &Value,
+    caps: Option<&EngineCapabilities>,
+) -> Result<(), ExecError> {
     if key == "unload" {
         let mid = match val.as_str() {
             Some(s) if !s.is_empty() && s.len() <= 256 => s,
@@ -275,13 +283,17 @@ fn apply_model_event(models: &mut BTreeMap<String, ModelInfo>, key: &str, val: &
         _ => return Err(invalid("load requires package_hex")),
     };
     let pkg = hex::decode(phex).map_err(|_| invalid("load package_hex is not valid hex"))?;
-    let loaded =
-        vlenym::load_package(pkg).map_err(|e| invalid(format!("load invalid package: {}", e.message)))?;
+    let loaded = vlenym::load_package_with_caps(pkg, caps)
+        .map_err(|e| invalid(format!("load invalid package: {}", e.message)))?;
     models.insert(mid.clone(), ModelInfo::Active(active_from_manifest(loaded)));
     Ok(())
 }
 
-fn restart_models(models: &mut BTreeMap<String, ModelInfo>, sources: &Value) -> Result<(), ExecError> {
+fn restart_models(
+    models: &mut BTreeMap<String, ModelInfo>,
+    sources: &Value,
+    caps: Option<&EngineCapabilities>,
+) -> Result<(), ExecError> {
     let src = sources
         .as_object()
         .ok_or_else(|| invalid("restart requires an object keyed by registered model_id"))?;
@@ -299,7 +311,7 @@ fn restart_models(models: &mut BTreeMap<String, ModelInfo>, sources: &Value) -> 
             Value::Null => false,
             Value::String(hexs) => {
                 let pkg = hex::decode(hexs).map_err(|_| invalid("restart package is not valid hex"))?;
-                match vlenym::load_package(pkg) {
+                match vlenym::load_package_with_caps(pkg, caps) {
                     Ok(loaded) => {
                         let new = active_from_manifest(loaded);
                         new.sha256 == ex.sha256 && dlengine::engine::json_values_equal(&ex.sem, &new.sem)
@@ -947,7 +959,8 @@ fn validate_request(
 // ---------------- infer ----------------
 
 fn run_infer(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let models = parse_models(obj.get("models"))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+    let models = parse_models(obj.get("models"), caps.as_ref())?;
     let req = match obj.get("request") {
         Some(v) if v.is_object() => v,
         _ => return Err(invalid("request must be an object")),
@@ -1000,6 +1013,7 @@ fn validate_stream(
     fs: &Value,
     models: &BTreeMap<String, ModelInfo>,
     op: &str,
+    caps: Option<&EngineCapabilities>,
 ) -> Result<Result<StreamOut, ProtoErr>, ExecError> {
     let msgs = match messages.as_array() {
         Some(a) => a,
@@ -1113,14 +1127,14 @@ fn validate_stream(
         }
     };
     match op {
-        "load_model" => match vlenym::load_package(pkg) {
+        "load_model" => match vlenym::load_package_with_caps(pkg, caps) {
             Err(e) => Ok(Err(proto_from_cerr(e))),
             Ok(p) => {
                 let active = active_from_manifest(p);
                 Ok(Ok(StreamOut::Load { model_id: mid.unwrap_or_default(), active }))
             }
         },
-        "inspect_model" => match vlenym::inspect_package(pkg) {
+        "inspect_model" => match vlenym::inspect_package_with_caps(pkg, caps) {
             Err(e) => Ok(Err(proto_from_cerr(e))),
             Ok(p) => Ok(Ok(StreamOut::Inspect {
                 family: p.family,
@@ -1142,12 +1156,13 @@ fn param_response_obj(v: &ParamValue) -> Value {
 }
 
 fn run_load_model(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let models = parse_models(obj.get("models"))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+    let models = parse_models(obj.get("models"), caps.as_ref())?;
     let Some(messages) = obj.get("messages") else {
         return Err(invalid("missing `messages`"));
     };
     let fs = obj.get("fs").unwrap_or(&Value::Null);
-    let out = match validate_stream(messages, fs, &models, "load_model")? {
+    let out = match validate_stream(messages, fs, &models, "load_model", caps.as_ref())? {
         Ok(v) => v,
         Err(e) => return Err(e.into_exec()),
     };
@@ -1186,12 +1201,13 @@ fn run_load_model(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 }
 
 fn run_inspect_model(obj: &Map<String, Value>) -> Result<Value, ExecError> {
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
     let Some(messages) = obj.get("messages") else {
         return Err(invalid("missing `messages`"));
     };
     let fs = obj.get("fs").unwrap_or(&Value::Null);
     let models = BTreeMap::new();
-    let out = match validate_stream(messages, fs, &models, "inspect_model")? {
+    let out = match validate_stream(messages, fs, &models, "inspect_model", caps.as_ref())? {
         Ok(v) => v,
         Err(e) => return Err(e.into_exec()),
     };
@@ -1208,7 +1224,8 @@ fn run_inspect_model(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 // ---------------- infer_stream ----------------
 
 fn run_infer_stream(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let mut models = parse_models(obj.get("models"))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+    let mut models = parse_models(obj.get("models"), caps.as_ref())?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
@@ -1224,7 +1241,7 @@ fn run_infer_stream(obj: &Map<String, Value>) -> Result<Value, ExecError> {
             return Err(invalid("event must have exactly one key"));
         };
         match key.as_str() {
-            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val)?,
+            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val, caps.as_ref())?,
             "send" => {
                 let req = match val.as_object() {
                     Some(o) => o,
@@ -1377,7 +1394,8 @@ fn maybe_complete(coll: &mut Collection, logs: &mut Vec<Value>) {
 }
 
 fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let mut models = parse_models(obj.get("models"))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+    let mut models = parse_models(obj.get("models"), caps.as_ref())?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
@@ -1393,12 +1411,12 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
             return Err(invalid("event must have exactly one key"));
         };
         match key.as_str() {
-            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val)?,
+            "unload" | "load" => apply_model_event(&mut models, key.as_str(), val, caps.as_ref())?,
             "restart" => {
                 if colls.values().any(|c| c.active_collect.is_some()) {
                     return Err(invalid("restart script does not model an in-flight Collect transport error"));
                 }
-                restart_models(&mut models, val)?;
+                restart_models(&mut models, val, caps.as_ref())?;
                 colls.clear();
             }
             "submit" => {
@@ -1650,7 +1668,8 @@ fn run_collection(obj: &Map<String, Value>) -> Result<Value, ExecError> {
 // ---------------- shm ----------------
 
 fn run_shm(obj: &Map<String, Value>) -> Result<Value, ExecError> {
-    let mut models = parse_models(obj.get("models"))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+    let mut models = parse_models(obj.get("models"), caps.as_ref())?;
     let events = match obj.get("events") {
         Some(Value::Array(a)) => a,
         _ => return Err(invalid("events must be an array")),
@@ -1668,7 +1687,7 @@ fn run_shm(obj: &Map<String, Value>) -> Result<Value, ExecError> {
         };
         match key.as_str() {
             "restart" => {
-                restart_models(&mut models, val)?;
+                restart_models(&mut models, val, caps.as_ref())?;
                 for sess in sessions.values_mut() {
                     sess.expired = true;
                 }
@@ -1909,6 +1928,41 @@ fn get_system_info_check(obj: &Map<String, Value>) -> Result<Result<Value, ExecE
     let expected = ["jpeg", "png", "webp", "bmp", "tiff", "jpeg2000"];
     if seen.len() != expected.len() || !expected.iter().all(|f| seen.contains(f)) {
         return Ok(Err(non_compliant("supported_image_formats")));
+    }
+    let profiles = match resp.get("supported_profiles") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => return Ok(Err(non_compliant("supported_profiles"))),
+    };
+    let mut seen_profiles: BTreeSet<(&str, &str, u64)> = BTreeSet::new();
+    for ent in profiles {
+        let Some(eobj) = ent.as_object() else {
+            return Ok(Err(non_compliant("supported_profiles")));
+        };
+        let family = match eobj.get("family") {
+            Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+            _ => return Ok(Err(non_compliant("supported_profiles"))),
+        };
+        let Some(task) = eobj.get("task_type").and_then(enum_task) else {
+            return Ok(Err(non_compliant("supported_profiles")));
+        };
+        let major = match eobj.get("profile_major").and_then(json_u64) {
+            Some(m) if m > 0 => m,
+            _ => return Ok(Err(non_compliant("supported_profiles"))),
+        };
+        if !seen_profiles.insert((family, task.as_str(), major)) {
+            return Ok(Err(non_compliant("supported_profiles")));
+        }
+    }
+    let op_lo = resp.get("min_onnx_opset").and_then(json_u64).filter(|&v| v > 0);
+    let Some(op_lo) = op_lo else {
+        return Ok(Err(non_compliant("min_onnx_opset")));
+    };
+    let op_hi = resp.get("max_onnx_opset").and_then(json_u64).filter(|&v| v > 0);
+    let Some(op_hi) = op_hi else {
+        return Ok(Err(non_compliant("max_onnx_opset")));
+    };
+    if op_lo > op_hi {
+        return Ok(Err(non_compliant("max_onnx_opset")));
     }
     let (Some(min), Some(max)) = (
         resp.get("min_protocol_version").and_then(Value::as_str),

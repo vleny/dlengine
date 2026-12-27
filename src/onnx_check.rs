@@ -1,5 +1,5 @@
-use crate::err::{CErr, CResult};
-use crate::manifest::{Manifest, Task};
+use crate::err::{CErr, CResult, Code};
+use crate::manifest::{Binding, EngineCapabilities, Manifest, Task, engine_capabilities};
 use crate::proto::onnx as onnx_pb;
 use bytes::Buf;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
@@ -799,7 +799,31 @@ fn decode_dimension(
     Ok(())
 }
 
-fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> {
+/// Graph metadata decoded from `model.onnx` before Profile-specific validation.
+pub(crate) struct RawGraph {
+    pub inputs: Vec<TensorInfo>,
+    pub outputs: Vec<TensorInfo>,
+    pub initializer_names: BTreeSet<String>,
+    pub opset: i64,
+}
+
+/// Decode graph metadata and run the generic graph checks (default opset positive, no external
+/// data, bindings names, engine-declared opset range) without Profile-specific validation.
+pub(crate) fn parse_onnx_raw(
+    data: &[u8],
+    input_bindings: &[Binding],
+    output_bindings: &[Binding],
+    caps: Option<&EngineCapabilities>,
+) -> CResult<RawGraph> {
+    parse_onnx_raw_buf(data, input_bindings, output_bindings, caps)
+}
+
+fn parse_onnx_raw_buf(
+    mut buf: impl Buf,
+    input_bindings: &[Binding],
+    output_bindings: &[Binding],
+    caps: Option<&EngineCapabilities>,
+) -> CResult<RawGraph> {
     let remaining = buf.remaining();
     let mut buf = BufView { inner: &mut buf, remaining };
     let mut model = onnx_pb::ModelProto::default();
@@ -823,8 +847,8 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
         }
     }
     let opset = default_opset.ok_or_else(|| CErr::package("model.onnx", "ONNX model has no default opset_import"))?;
-    if !(1..=21).contains(&opset) {
-        return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {opset}")));
+    if opset <= 0 {
+        return Err(CErr::package("model.onnx", format!("invalid ONNX opset {opset}")));
     }
 
     if model_external(&model) {
@@ -853,7 +877,7 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
     // Cross-validate bindings names against graph tensors
     let input_names: BTreeSet<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
     let output_names: BTreeSet<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
-    for (i, b) in manifest.inputs.iter().enumerate() {
+    for (i, b) in input_bindings.iter().enumerate() {
         if !input_names.contains(b.name.as_str()) {
             return Err(CErr::package(
                 format!("bindings.inputs[{i}].name"),
@@ -861,7 +885,7 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
             ));
         }
     }
-    for (i, b) in manifest.outputs.iter().enumerate() {
+    for (i, b) in output_bindings.iter().enumerate() {
         if !output_names.contains(b.name.as_str()) {
             return Err(CErr::package(
                 format!("bindings.outputs[{i}].name"),
@@ -870,11 +894,36 @@ fn parse_onnx_buf(mut buf: impl Buf, manifest: &Manifest) -> CResult<GraphInfo> 
         }
     }
 
-    // ------- Profile-specific tensor validation -------
-    validate_profile_tensors(manifest, &inputs, &outputs)?;
+    // Engine-declared default-domain opset range (model-package §6 / inference-protocol §2.1).
+    if let Some(caps) = caps {
+        if !caps.supports_opset(opset) {
+            return Err(CErr::path(Code::UnsupportedOpset, "model.onnx", format!("unsupported ONNX opset {opset}")));
+        }
+    }
 
-    let batchable = is_batchable(manifest, &inputs, &outputs);
-    Ok(GraphInfo { inputs, outputs, initializer_names: init, batchable, opset })
+    Ok(RawGraph { inputs, outputs, initializer_names: init, opset })
+}
+
+/// Complete Profile-specific validation on decoded graph metadata.
+pub(crate) fn finish_graph(raw: RawGraph, manifest: &Manifest) -> CResult<GraphInfo> {
+    validate_profile_tensors(manifest, &raw.inputs, &raw.outputs)?;
+    let batchable = is_batchable(manifest, &raw.inputs, &raw.outputs);
+    Ok(GraphInfo {
+        inputs: raw.inputs,
+        outputs: raw.outputs,
+        initializer_names: raw.initializer_names,
+        batchable,
+        opset: raw.opset,
+    })
+}
+
+fn parse_onnx_buf(
+    buf: impl Buf,
+    manifest: &Manifest,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<GraphInfo> {
+    let raw = parse_onnx_raw_buf(buf, &manifest.inputs, &manifest.outputs, caps)?;
+    finish_graph(raw, manifest)
 }
 
 /// batchability: all bound inputs and all required outputs have dynamic batch dim
@@ -898,8 +947,11 @@ fn is_batchable(manifest: &Manifest, inputs: &[TensorInfo], outputs: &[TensorInf
 /// Re-run the manifest/graph cross-validation on persisted graph metadata, so restoring a
 /// persisted model yields the same conclusions as decoding the ONNX model again.
 pub fn validate_graph_info(g: &GraphInfo, manifest: &Manifest) -> CResult<()> {
-    if !(1..=21).contains(&g.opset) {
-        return Err(CErr::package("model.onnx", format!("unsupported ONNX opset {}", g.opset)));
+    if g.opset <= 0 {
+        return Err(CErr::package("model.onnx", format!("invalid ONNX opset {}", g.opset)));
+    }
+    if !engine_capabilities().supports_opset(g.opset) {
+        return Err(CErr::path(Code::UnsupportedOpset, "model.onnx", format!("unsupported ONNX opset {}", g.opset)));
     }
     let input_names: BTreeSet<&str> = g.inputs.iter().map(|i| i.name.as_str()).collect();
     let output_names: BTreeSet<&str> = g.outputs.iter().map(|o| o.name.as_str()).collect();
@@ -929,7 +981,18 @@ pub fn validate_graph_info(g: &GraphInfo, manifest: &Manifest) -> CResult<()> {
 /// Decode and validate a model from an in-memory buffer. Initializer `raw_data` payloads are
 /// skipped instead of being copied into the decoded model object.
 pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
-    parse_onnx_buf(data, manifest)
+    parse_onnx_with_caps(data, manifest, Some(engine_capabilities()))
+}
+
+/// Like [`parse_onnx`], but validates the default-domain opset against `caps` when provided.
+/// `None` skips the engine-declared opset range (the conformance runner only enforces a range
+/// when the case supplies `engine_capabilities`).
+pub fn parse_onnx_with_caps(
+    data: &[u8],
+    manifest: &Manifest,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<GraphInfo> {
+    parse_onnx_buf(data, manifest, caps)
 }
 
 /// Decode and validate a model from a file without loading it into memory. Initializer
@@ -1169,18 +1232,34 @@ pub struct ParsedOnnxFile {
 pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Result<ParsedOnnxFile> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
-    parse_onnx_stream(file, len, manifest, std::convert::identity, |_| Ok(()))
+    let parsed = parse_onnx_raw_stream(
+        file,
+        len,
+        &manifest.inputs,
+        &manifest.outputs,
+        Some(engine_capabilities()),
+        std::convert::identity,
+        |_| Ok(()),
+    )?;
+    Ok(ParsedOnnxFile { graph: parsed.graph.and_then(|raw| finish_graph(raw, manifest)), sha256: parsed.sha256 })
+}
+
+pub(crate) struct ParsedRawOnnxFile {
+    pub graph: CResult<RawGraph>,
+    pub sha256: String,
 }
 
 /// Decode at most `len` bytes. Each new chunk is delivered once, even if decoding fails
 /// early. The caller can distinguish source errors from failures persisting the chunk.
-pub(crate) fn parse_onnx_stream<E>(
+pub(crate) fn parse_onnx_raw_stream<E>(
     mut source: impl Read,
     len: u64,
-    manifest: &Manifest,
+    input_bindings: &[Binding],
+    output_bindings: &[Binding],
+    caps: Option<&EngineCapabilities>,
     read_err: impl Fn(io::Error) -> E,
     mut on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
-) -> Result<ParsedOnnxFile, E> {
+) -> Result<ParsedRawOnnxFile, E> {
     let unread = usize::try_from(len)
         .map_err(|_| read_err(io::Error::new(io::ErrorKind::InvalidData, "model.onnx is too large")))?;
     let buf = crate::alloc::zeroed::<u8>(STREAM_CHUNK_BYTES)
@@ -1196,13 +1275,13 @@ pub(crate) fn parse_onnx_stream<E>(
     };
     let mut reader = StreamBuf { read, unread, buf, start: 0, end: 0, error: None };
     reader.refill();
-    let graph = parse_onnx_buf(&mut reader, manifest);
+    let graph = parse_onnx_raw_buf(&mut reader, input_bindings, output_bindings, caps);
     // A graph error must not hide an I/O failure or leave the digest incomplete.
     reader.advance(reader.remaining());
     if let Some(e) = reader.error {
         return Err(e);
     }
-    Ok(ParsedOnnxFile { graph, sha256: hex::encode(hasher.finalize()) })
+    Ok(ParsedRawOnnxFile { graph, sha256: hex::encode(hasher.finalize()) })
 }
 
 /// Stream a file through SHA-256 in fixed-size chunks (constant memory).

@@ -14,7 +14,7 @@ Vleny 推理引擎，Rust crate `dlengine` 0.1.0。以独立进程运行，通�
 
 | 版本 | 支持的协议版本 | 支持的 Profile 版本 |
 |---|---|---|
-| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，协议版本区间 `["1.0", "1.0"]`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容） |
+| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，协议版本区间 `["1.0", "1.0"]`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容）；默认域 ONNX opset 1–21 |
 
 ## 快速开始
 
@@ -45,12 +45,12 @@ just build
 
 ### 支持的 Profile
 
-- 支持 Profile 版本 `v1.0`：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`。
-- `profile_version` 主版本必须为 1（次版本兼容，不因 minor 差异拒载），否则返回 `UNKNOWN_PROFILE`。
+- 支持 Profile 版本 `v1.0`：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`，并在 `GetSystemInfo.supported_profiles` 中声明全部 10 个 `family × task_type × profile_major=1` 组合。
+- `profile_version` 主版本必须为 1（次版本兼容，不因 minor 差异拒载），否则返回 `UNKNOWN_PROFILE`；已发布 Profile 但未在 `supported_profiles` 中声明的组合返回 `UNSUPPORTED_PROFILE`（`UNKNOWN_PROFILE` 先于 `UNSUPPORTED_PROFILE`，`LoadModel` 与 `InspectModel` 均适用）。
 
 ### ONNX 图约束
 
-- 默认域 opset 1–21；禁止 external data。
+- 默认域 opset 必须存在且为正整数（缺失、为 0 或负数按 `PACKAGE_INVALID` 拒载）；引擎在 `GetSystemInfo` 声明支持区间 `min_onnx_opset=1`、`max_onnx_opset=21`，区间外按 `UNSUPPORTED_OPSET` 拒载（在 ONNX 图结构与 §9 交叉校验之后、Profile 专属校验之前判定）；禁止 external data。
 - 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3；静态包的静态 H/W 必须等于 `profile_data.input` 默认尺寸（动态轴须能接受默认尺寸），动态包（声明 `profile_data.input.dynamic`）的 H/W 两轴必须均为动态轴。
 - 输出：float32、静态 batch 只能为 1；静态包中 detection/segmentation/obb 的 `detections` 与 pose 的 `pose_detections` 静态锚点轴 `shape[2]` 必须等于默认输入尺寸的锚点数 `(W/8)*(H/8)+(W/16)*(H/16)+(W/32)*(H/32)`（640×640 为 8400），静态包的动态锚点轴允许；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
 - 绑定角色齐全且与任务匹配。
@@ -76,7 +76,7 @@ just build
 **`InspectModel`**（客户端流）
 
 - source 规则同 `LoadModel`，无 `model_id`。
-- 只校验 ZIP 条目名规则、manifest 壳与 Profile 解析，不解压校验 `model.onnx`；结果非权威。
+- 只校验 ZIP 条目名规则、manifest 壳与 Profile 解析（可返回 `UNKNOWN_PROFILE` / `UNSUPPORTED_PROFILE`），不解压校验 `model.onnx`（不产生 `UNSUPPORTED_OPSET`）；结果非权威。
 
 **`UnloadModel`**
 
@@ -341,8 +341,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ### `GetSystemInfo`
 
-- 同机运行时可选调用；跨机运行时必须在每个新建或显式重建的 gRPC channel 上先调用 `GetSystemInfo` 并按协议校验（协议版本区间、固定上限与 `supported_image_formats`），通过后才可发送首个业务 RPC（含 `InspectModel`、`LoadModel` 等控制面调用）；查询失败或响应不合规时向调用方报告错误，不得绕过校验。引擎侧无请求字段，只读返回诊断与能力信息。
+- 同机运行时可选调用；跨机运行时必须在每个新建或显式重建的 gRPC channel 上先调用 `GetSystemInfo` 并按协议校验（协议版本区间、固定上限、`supported_image_formats`、`supported_profiles` 与默认域 opset 区间），通过后才可发送首个业务 RPC（含 `InspectModel`、`LoadModel` 等控制面调用）；查询失败或响应不合规时向调用方报告错误，不得绕过校验。引擎侧无请求字段，只读返回诊断与能力信息。
 - 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`min_protocol_version="1.0"`、`max_protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
+- `supported_profiles`：列出引擎支持的全部 `SupportedProfile`（`family`、`task_type`、`profile_major`），非空且三元组无重复；`min_onnx_opset=1`、`max_onnx_opset=21` 声明默认域 opset 闭区间。调用方在协议版本区间校验之前核对：`supported_profiles` 不合规指向 `supported_profiles`，`min_onnx_opset` / `max_onnx_opset` 缺失、非正或 `min > max` 分别指向 `min_onnx_opset` / `max_onnx_opset`。
 - `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为最近一次加载的实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
 - `vram_used_bytes`：各 `READY` 模型每副本估算显存之和（`vram_bytes × 副本数`；CPU 模型计 0）；`models[].vram_bytes` 为该模型全部副本的估算值之和。
 - `limits`：见下表。
@@ -388,6 +389,8 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `MODEL_ID_CONFLICT` | `ALREADY_EXISTS` | 同 `model_id` 但 sha256 或 manifest 语义不同 |
 | `COLLECTION_CONFLICT` | `ALREADY_EXISTS` | 集合已 sealed/consumed 或并发 `Collect` |
 | `UNKNOWN_PROFILE` | `NOT_FOUND` | 不支持的 family/task 或 `profile_version` 主版本非 1 |
+| `UNSUPPORTED_PROFILE` | `FAILED_PRECONDITION` | Profile 已发布但引擎 `supported_profiles` 未声明支持该 `family × task_type × profile_major`（`LoadModel` 与 `InspectModel`） |
+| `UNSUPPORTED_OPSET` | `FAILED_PRECONDITION` | 默认域 opset 落在引擎声明区间 `[min_onnx_opset, max_onnx_opset]` 之外（`LoadModel`） |
 | `COLLECTION_NOT_FOUND` | `NOT_FOUND` | `Collect` 的集合不存在或已过期 |
 | `PACKAGE_INVALID` | `INVALID_ARGUMENT` | 包结构/manifest/图校验失败 |
 | `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
