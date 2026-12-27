@@ -435,6 +435,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)。
 - `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）并记录三个 DLL 的 SHA-256（`SHA256SUMS`）；之后每次构建都会校验缓存与 exe 同目录的 DLL，缺失或被改动时从缓存重新暂存，缓存本身校验失败才重新下载。`just clean` 与切换 worktree 直接复用缓存，不会重复下载。
+- 需要真实 ONNX Runtime 的测试（`e2e_grpc`、`dynamic_batch`）在找不到本地 ORT 库时跳过；`just _ort_cpu target/ort-cpu` 会按同一方式获取固定版本的 CPU 包到 `~/.cache/dlengine/ort/cpu-<版本>/` 并输出库路径，CI 在 Linux/Windows 用 GitHub Actions 缓存该 CPU 包后以 `VLENY_ORT_DYLIB_PATH` 运行全部测试。
 
 | 命令 | 作用 |
 |---|---|
