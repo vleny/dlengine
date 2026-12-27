@@ -1,0 +1,19 @@
+{
+  "id": "protocol-execution-unsupported",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "Infer",
+    "backend": "unsupported_size"
+  },
+  "expect": {
+    "result": {
+      "code": "UNSUPPORTED_INPUT_SIZE",
+      "grpc_status": "FAILED_PRECONDITION",
+      "retryable": false,
+      "item_index": null
+    }
+  }
+}

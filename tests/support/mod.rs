@@ -216,25 +216,26 @@ impl Drop for TestServer {
 // ---------------------------------------------------------------------------
 
 /// sha256 of the constant detection ONNX fixture (see `det_onnx`).
-pub const DET_SHA: &str = "87532838cbb092c7018fb27cbf464dcba4c4fec8e2278f76dfc2c6cfbb0de03d";
+pub const DET_SHA: &str = "0bebe0faccb7089ae9c8cb0d32884eebc9a4a9f306aae3c32bc36a7cfa67563c";
 
 /// A tiny valid ONNX detection model: a Constant node emitting output0 of
-/// shape [1, 6, 2] (one anchor, 4 box coords + 2 class scores). Input
-/// `images` is float32 [1, 3, 64, 64]. For a 64x64 input it decodes to
-/// "cat" (score 0.9, bbox around 12..20) and "dog" (score 0.8, bbox around 44..52).
+/// shape [1, 6, A] with a symbolic anchor axis (two populated anchors with 4 box coords and
+/// 2 class scores each). Input `images` is float32 [1, 3, 64, 64]. For a 64x64 input it decodes
+/// to "cat" (score 0.9, bbox around 12..20) and "dog" (score 0.8, bbox around 44..52).
 pub fn det_onnx() -> Vec<u8> {
     let hex_str = concat!(
-        "08073aa9010a6612076f7574707574302208436f6e7374616e742a510a0576616c75652a4508010806080210012230",
-        "00008041000040420000804100004042000000410000004100000041000000416666663fcdcccc3dcdcccc3dcdcc4c3f",
-        "4209636f6e73745f6f7574a001045a200a06696d6167657312160a14080112100a0208010a0208030a0208400a020840",
-        "621d0a076f75747075743012120a100801120c0a0208010a0208060a02080242040a00100c"
+        "08073aae010a6612076f7574707574302208436f6e7374616e742a510a0576616c75652a450801080608021001223000",
+        "008041000040420000804100004042000000410000004100000041000000416666663fcdcccc3dcdcccc3dcdcc4c3f42",
+        "09636f6e73745f6f7574a001045a200a06696d6167657312160a14080112100a0208010a0208030a0208400a02084062",
+        "220a076f75747075743012170a15080112110a0208010a0208061207616e63686f727342040a00100c"
     );
     (0..hex_str.len()).step_by(2).map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap()).collect()
 }
 
 /// A dynamic-batch ONNX detection fixture: input `images` float32 `[N,3,64,64]`, output
-/// `output0` float32 `[N,6,2]` (two anchors, 4 box coords + 2 class scores). The output varies
-/// with each sample's mean pixel value (ReduceMean -> Reshape -> Mul/Add), so batched and solo
+/// `output0` float32 `[N,6,A]` with a symbolic anchor axis (two populated anchors with 4 box
+/// coords and 2 class scores each). The output varies with each sample's mean pixel value
+/// (ReduceMean -> Reshape -> Mul/Add), so batched and solo
 /// results can be compared per sample. For a 64x64 input with mean pixel value `m` (0..1):
 /// `cx = 16 + m`, `cy = 16 + m`, `w = h = 8`, `cat = 0.5 + 0.1*m`, `dog = 0.5 + 0.2*m`.
 pub fn dyn_det_onnx() -> Vec<u8> {
@@ -405,7 +406,7 @@ pub fn dyn_det_onnx() -> Vec<u8> {
         sparse_initializer: Vec::new(),
         doc_string: None,
         input: vec![vi("images", &[None, Some(3), Some(64), Some(64)])],
-        output: vec![vi("output0", &[None, Some(6), Some(2)])],
+        output: vec![vi("output0", &[None, Some(6), None])],
         value_info: Vec::new(),
         quantization_annotation: Vec::new(),
         metadata_props: Vec::new(),

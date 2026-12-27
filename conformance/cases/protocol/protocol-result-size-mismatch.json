@@ -1,0 +1,23 @@
+{
+  "id": "protocol-result-size-mismatch",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "result_size",
+    "item": {
+      "width": 2,
+      "height": 3
+    },
+    "original": {
+      "width": 3,
+      "height": 2
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENGINE_NON_COMPLIANT",
+      "field_path": "item.width"
+    }
+  }
+}

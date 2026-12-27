@@ -1,6 +1,6 @@
 {
   "id": "color-fallback-gray-to-rgb",
-  "category": "preprocess",
+  "category": "color-fallback",
   "spec_unit": "inference",
   "spec_version": "1",
   "input": {

@@ -16,6 +16,8 @@ pub enum Code {
     ModelFailed,
     CollectionNotFound,
     CollectionConflict,
+    ResponseTooLarge,
+    UnsupportedInputSize,
 }
 
 impl Code {
@@ -33,16 +35,20 @@ impl Code {
             Code::ModelFailed => pb::ErrorCode::ModelFailed,
             Code::CollectionNotFound => pb::ErrorCode::CollectionNotFound,
             Code::CollectionConflict => pb::ErrorCode::CollectionConflict,
+            Code::ResponseTooLarge => pb::ErrorCode::ResponseTooLarge,
+            Code::UnsupportedInputSize => pb::ErrorCode::UnsupportedInputSize,
         }
     }
 
     pub fn grpc(self) -> tonic::Code {
         match self {
-            Code::ModelNotLoaded | Code::Sha256Mismatch | Code::ModelFailed => tonic::Code::FailedPrecondition,
+            Code::ModelNotLoaded | Code::Sha256Mismatch | Code::ModelFailed | Code::UnsupportedInputSize => {
+                tonic::Code::FailedPrecondition
+            }
             Code::ModelIdConflict | Code::CollectionConflict => tonic::Code::AlreadyExists,
             Code::UnknownProfile | Code::CollectionNotFound => tonic::Code::NotFound,
             Code::PackageInvalid | Code::InputMismatch | Code::BadInput => tonic::Code::InvalidArgument,
-            Code::PayloadTooLarge => tonic::Code::ResourceExhausted,
+            Code::PayloadTooLarge | Code::ResponseTooLarge => tonic::Code::ResourceExhausted,
             Code::EngineUnavailable => tonic::Code::Unavailable,
         }
     }

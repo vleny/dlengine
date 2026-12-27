@@ -1,0 +1,19 @@
+{
+  "id": "protocol-execution-stream-busy",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "InferStream",
+    "backend": "busy"
+  },
+  "expect": {
+    "result": {
+      "code": "ENGINE_UNAVAILABLE",
+      "grpc_status": "OK",
+      "retryable": true,
+      "item_index": null
+    }
+  }
+}

@@ -52,7 +52,7 @@ just build
 
 - 默认域 opset 1–21；禁止 external data。
 - 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3；静态包的静态 H/W 必须等于 `profile_data.input` 默认尺寸（动态轴须能接受默认尺寸），动态包（声明 `profile_data.input.dynamic`）的 H/W 两轴必须均为动态轴。
-- 输出：float32、静态 batch 只能为 1；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
+- 输出：float32、静态 batch 只能为 1；静态包中 detection/segmentation/obb 的 `detections` 与 pose 的 `pose_detections` 静态锚点轴 `shape[2]` 必须等于默认输入尺寸的锚点数 `(W/8)*(H/8)+(W/16)*(H/16)+(W/32)*(H/32)`（640×640 为 8400），静态包的动态锚点轴允许；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
 - 绑定角色齐全且与任务匹配。
 
 ### 动态输入尺寸
@@ -139,6 +139,8 @@ just build
 - `items` 1–64 项；可选 `sha256` 须为 64 位小写十六进制并与登记值一致，否则 `BAD_INPUT` / `SHA256_MISMATCH`。
 - 可选 `input_size`（整请求共享）：未设置时取模型包 `profile_data.input.width`/`height` 默认尺寸；设置后两子字段必须成对且非 0。静态包显式传入必须与默认尺寸逐轴相等，动态包须落在 `dynamic` 闭区间内且可整除 `multiple_of`；任一违规返回 `BAD_INPUT` 且不带 `item_index`，字段路径为 `input_size.width`/`input_size.height`（成对性两侧为 0 先报 width，之后宽轴先于高轴）。校验位置在 `params` 之后、`items` 逐项校验之前。请求级校验顺序：`model_id` → 模型登记与状态 → `sha256` → `items` 数量 → `params` → `input_size` → `request_id` 长度。
 - `EngineError` 含 `code`、`message`、`request_id`、`item_index`（仅项级错误有值）。
+- 每个 `ItemResult` 必须携带 `width`、`height`（对应输入项原图像素宽高，各为 1–65536；`pixels`/`shm` 取该项 `frame` 宽高，`encoded` 取解码后像素矩阵宽高），覆盖所有任务、空结果项、`InferStream` 成功帧与 `Collect` 成功条目。
+- 响应大小：单条 `InferResponse` 完整成功响应按 protobuf 序列化消息体字节数（不含 gRPC 5 字节长度前缀）计量，超过 135266304 字节与内部上限的较小者时整请求返回 `RESPONSE_TOO_LARGE`，不截断结果；等于上限不算超限。`InferStream` 返回帧级错误且不关闭流；异步请求在存入集合前判定，`Collect` 仅返回该请求的错误条目，仍计入 `expected_count`。
 - 每项载荷三选一：
 
 | 类型 | 规则 |
@@ -152,7 +154,7 @@ just build
 - **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换。服务端主路径（classification 与非 classification）及 `preprocess_canvas` 的 letterbox 路径都将通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致。
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox；目标尺寸均为本次请求的有效尺寸（`input_size` 或模型默认尺寸），整请求全部输入项共享，解码的画布、锚点尺度、`prototypes` 上采样与坐标还原同样以有效尺寸为准。
 - **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
-- **请求内合批**：仅当 ONNX 图所有绑定的 batch 维均动态且项数 >1 时启用。整批输入张量 ≤512 MiB 时执行一次，若超过非零的 `VLENY_INFERENCE_BUDGET_BYTES` 则报错，不拆批。整批 >512 MiB 时按输入顺序分窗，每窗在 512 MiB 和非零预算内取最多项，尾窗按实际项数执行。仅容纳一项或 batch 维静态时逐项推理。结果顺序与输入一致，任一项失败则整请求失败。
+- **请求内合批**：仅当 ONNX 图所有绑定的 batch 维均动态且项数 >1 时启用。整批输入张量 ≤512 MiB 时执行一次，若超过非零的 `VLENY_INFERENCE_BUDGET_BYTES` 则报错，不拆批。整批 >512 MiB 时按输入顺序分窗，每窗在 512 MiB 和非零预算内取最多项，尾窗按实际项数执行。仅容纳一项或 batch 维静态时逐项推理。结果顺序与输入一致，任一项失败则整请求失败。有效尺寸已通过校验但单图张量超过 512 MiB 或尺寸溢出（即使逐项执行也确定无法支持）返回 `UNSUPPORTED_INPUT_SIZE`；仅因可用资源暂时不足（如推理预算暂不可得）返回 `ENGINE_UNAVAILABLE`；两者均不带 `item_index`，且不改变模型登记或将模型置为终态。
 - **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。仅合并有效尺寸相同的请求；有效尺寸不同的等待请求不合并、不报错，留在队列等待同尺寸队首，分别执行。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 - **并行后处理**：多图请求的后处理（解码、NMS、掩码上采样与 RLE、关键点等）同样按项分片并行执行，并发度与预处理一致；结果顺序与错误语义不变。非合批路径每推理完 `并发度` 项即并行解码该批输出，以限制同时保留的输出张量。
@@ -219,7 +221,7 @@ dlengine predict -m /path/model.vlenym -s /path/images_dir -s /path/extra.jpg
 | `--iou IOU` | manifest 或 `0.5` | 有限数 ∈[0,1]；detection/segmentation/obb/pose 的 NMS IoU 阈值 |
 | `--max-det N` | manifest 或 `1000` | 正整数，每图最大结果数 |
 | `--agnostic-nms [BOOL]` | manifest 或 `false` | 类无关 NMS；裸写视为 `true`，也可写 `--agnostic-nms false` |
-| `--json` | 关 | 输出 JSON：`model`（family/task/sha256/profile_version）、`results`（每图 `source`、`detections`/`scores`，`mask_rle` 为十六进制字符串）、`timing`（纳秒） |
+| `--json` | 关 | 输出 JSON：`model`（family/task/sha256/profile_version）、`results`（每图 `source`、`width`、`height`、`detections`/`scores`，`mask_rle` 为十六进制字符串）、`timing`（纳秒） |
 | `--format jsonl\|coco\|yolo` | – | 将结果导出为标注到 stdout，与 `--json` 互斥：`jsonl` 每行一图（含 `source`/`width`/`height`/`detections`/`scores`）；`coco` 输出单个 COCO detection JSON（`images`/`annotations`/`categories`，`bbox` 为 `[x, y, w, h]`，`segmentation` 为十六进制 RLE，`quad`/`keypoints` 附加字段）；`yolo` 按任务逐图输出归一化标注行（classification `<cls> <score>`；detection/segmentation `<cls> cx cy w h`；obb `<cls> x1 y1 x2 y2 x3 y3 x4 y4`；pose `<cls> cx cy w h kx ky kv ...`），每图前以 `# 路径` 注释行标出 |
 | `--render` | 关 | 在源图上叠加掩码、bbox、旋转框与关键点（17 点姿态按 COCO 骨架连线）并编码为 PNG，写到源图同目录 `<stem>.render.png`；stdout 逐行输出生成的 PNG 路径。与 `--json` 互斥；同时指定 `--format` 时优先导出 |
 
@@ -339,6 +341,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ### `GetSystemInfo`
 
+- 同机运行时可选调用；跨机运行时必须在每个新建或显式重建的 gRPC channel 上先调用 `GetSystemInfo` 并按协议校验（协议版本区间、固定上限与 `supported_image_formats`），通过后才可发送首个业务 RPC（含 `InspectModel`、`LoadModel` 等控制面调用）；查询失败或响应不合规时向调用方报告错误，不得绕过校验。引擎侧无请求字段，只读返回诊断与能力信息。
 - 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`min_protocol_version="1.0"`、`max_protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
 - `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为最近一次加载的实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
 - `vram_used_bytes`：各 `READY` 模型每副本估算显存之和（`vram_bytes × 副本数`；CPU 模型计 0）；`models[].vram_bytes` 为该模型全部副本的估算值之和。
@@ -390,7 +393,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
 | `BAD_INPUT` | `INVALID_ARGUMENT` | 字段缺失或超限、参数非法、`input_size` 非法（单边为 0、静态包非默认尺寸、动态包越界或不对齐，无 `item_index`）、`items` 不在 1–64 |
 | `PAYLOAD_TOO_LARGE` | `RESOURCE_EXHAUSTED` | 单项/内联/总载荷/解码后字节超限 |
-| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败、`input_size` 合法但后端无法执行或张量资源不足（无 `item_index`）、分块上传空闲超时或请求截止时间到达 |
+| `RESPONSE_TOO_LARGE` | `RESOURCE_EXHAUSTED` | 完整推理成功响应超过单条响应上限（无 `item_index`，不可重试） |
+| `UNSUPPORTED_INPUT_SIZE` | `FAILED_PRECONDITION` | 有效尺寸合法但当前部署确定无法按该尺寸执行（如单图张量超过 512 MiB 或尺寸溢出；无 `item_index`，不可重试） |
+| `ENGINE_UNAVAILABLE` | `UNAVAILABLE` | 无可淘汰模型、shm 槽位占用、集合容量或结果容量超限、运行时推理失败、张量内存等资源暂时不足（无 `item_index`）、分块上传空闲超时或请求截止时间到达 |
 
 ### stderr 速查
 

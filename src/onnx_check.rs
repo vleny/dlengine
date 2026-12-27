@@ -1225,6 +1225,10 @@ fn input_indices(manifest: &Manifest) -> Vec<usize> {
     manifest.inputs.iter().enumerate().filter(|(_, b)| b.role == "image").map(|(i, _)| i).collect()
 }
 
+fn anchor_count(width: i64, height: i64) -> i64 {
+    (width / 8) * (height / 8) + (width / 16) * (height / 16) + (width / 32) * (height / 32)
+}
+
 fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs: &[TensorInfo]) -> CResult<()> {
     // exactly one graph input tensor equals the bound input
     if inputs.len() != 1 {
@@ -1333,6 +1337,14 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                 if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
                     return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
                 }
+                if let Some(v) = t.static_dim(2) {
+                    if !is_dynamic_pkg && v != anchor_count(w, h) {
+                        return Err(CErr::package(
+                            &path,
+                            format!("detections tensor anchors must be {} for the default input size", anchor_count(w, h)),
+                        ));
+                    }
+                }
             }
             (Task::Segmentation, "detections") => {
                 if t.rank() != 3 {
@@ -1349,6 +1361,14 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                 }
                 if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
                     return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
+                }
+                if let Some(v) = t.static_dim(2) {
+                    if !is_dynamic_pkg && v != anchor_count(w, h) {
+                        return Err(CErr::package(
+                            &path,
+                            format!("detections tensor anchors must be {} for the default input size", anchor_count(w, h)),
+                        ));
+                    }
                 }
             }
             (Task::Segmentation, "prototypes") => {
@@ -1402,6 +1422,14 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                 if is_dynamic_pkg && !matches!(t.dims.get(2), Some(Dim::Dynamic)) {
                     return Err(CErr::package(&path, "detections tensor anchors must be dynamic for a dynamic model"));
                 }
+                if let Some(v) = t.static_dim(2) {
+                    if !is_dynamic_pkg && v != anchor_count(w, h) {
+                        return Err(CErr::package(
+                            &path,
+                            format!("detections tensor anchors must be {} for the default input size", anchor_count(w, h)),
+                        ));
+                    }
+                }
             }
             (Task::Pose, "pose_detections") => {
                 if t.rank() != 3 {
@@ -1424,6 +1452,17 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
                         &path,
                         "pose_detections tensor anchors must be dynamic for a dynamic model",
                     ));
+                }
+                if let Some(v) = t.static_dim(2) {
+                    if !is_dynamic_pkg && v != anchor_count(w, h) {
+                        return Err(CErr::package(
+                            &path,
+                            format!(
+                                "pose_detections tensor anchors must be {} for the default input size",
+                                anchor_count(w, h)
+                            ),
+                        ));
+                    }
                 }
             }
             _ => {}

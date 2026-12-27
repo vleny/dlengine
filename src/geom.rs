@@ -2012,7 +2012,7 @@ pub fn preprocess_for_profile_into(
         .checked_mul(target_h as u64)
         .and_then(|v| v.checked_mul(12));
     if canvas_bytes.is_none_or(|b| b > 512 * 1024 * 1024) {
-        return Err(CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"));
+        return Err(CErr::new(crate::err::Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB"));
     }
     let hw = target_h as usize * target_w as usize;
     if tensor.len() != 3 * hw {
@@ -2125,7 +2125,7 @@ pub fn preprocess_for_profile(
     let elems = (target_w as usize)
         .checked_mul(target_h as usize)
         .and_then(|v| v.checked_mul(3))
-        .ok_or_else(|| CErr::new(crate::err::Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+        .ok_or_else(|| CErr::new(crate::err::Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB"))?;
     let mut tensor: Vec<f32> = crate::alloc::zeroed(elems)
         .map_err(|_| CErr::new(crate::err::Code::EngineUnavailable, "out of memory allocating input tensor"))?;
     let prepared = preprocess_for_profile_into(src, target_w, target_h, dst_color, task, log_path, &mut tensor)?;

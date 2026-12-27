@@ -54,6 +54,8 @@ enum ErrorCode {
   MODEL_FAILED = 10;          // FAILED_PRECONDITION
   COLLECTION_NOT_FOUND = 11;  // NOT_FOUND
   COLLECTION_CONFLICT = 12;   // ALREADY_EXISTS
+  RESPONSE_TOO_LARGE = 13;    // RESOURCE_EXHAUSTED
+  UNSUPPORTED_INPUT_SIZE = 14; // FAILED_PRECONDITION
 }
 
 enum ColorFormat {
@@ -258,6 +260,8 @@ message InferItem {
 message ItemResult {
   repeated Detection detections = 1;
   repeated ClassScore scores = 2;
+  uint32 width = 3;          // 原图宽度，见推理协议 §4.1
+  uint32 height = 4;         // 原图高度，见推理协议 §4.1
 }
 
 // 请求级推理耗时，语义见推理协议 §4.3。

@@ -43,6 +43,41 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  conformance-digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # 按上游 conformance/README.md §5 计算本地用例集摘要，与来源 tag 冻结的 spec-versions.json 副本比对。
+      - name: Verify conformance case digests
+        shell: python
+        run: |
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path("conformance")
+          spec = json.loads((root / "spec-versions.json").read_text(encoding="utf-8"))
+          cases = root / "cases"
+          ok = True
+          dirs = sorted(p.name for p in cases.iterdir() if p.is_dir())
+          for cat in dirs:
+              files = sorted((cases / cat).glob("*.json"), key=lambda p: p.name.encode("ascii"))
+              acc = "".join(
+                  f"{f.name}\n{hashlib.sha256(f.read_bytes()).hexdigest()}\n" for f in files
+              ).encode("utf-8")
+              digest = hashlib.sha256(acc).hexdigest()
+              want = spec["case_digests"].get(cat)
+              if digest != want:
+                  print(f"{cat}: digest {digest} != {want}", file=sys.stderr)
+                  ok = False
+              if cat not in spec["category_units"]:
+                  print(f"{cat}: missing category_units", file=sys.stderr)
+                  ok = False
+          for cat in spec["case_digests"]:
+              if cat not in dirs:
+                  print(f"{cat}: listed in spec-versions.json but missing in cases/", file=sys.stderr)
+                  ok = False
+          sys.exit(0 if ok else 1)
+
   msrv:
     runs-on: ubuntu-latest
     timeout-minutes: 30

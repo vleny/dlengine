@@ -1,0 +1,19 @@
+{
+  "id": "protocol-execution-busy",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "Infer",
+    "backend": "busy"
+  },
+  "expect": {
+    "result": {
+      "code": "ENGINE_UNAVAILABLE",
+      "grpc_status": "UNAVAILABLE",
+      "retryable": true,
+      "item_index": null
+    }
+  }
+}

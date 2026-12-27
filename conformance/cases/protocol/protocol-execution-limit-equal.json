@@ -1,0 +1,18 @@
+{
+  "id": "protocol-execution-limit-equal",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "execution",
+    "rpc": "Infer",
+    "backend": "ok",
+    "response_bytes": 135266304,
+    "internal_limit": 135266304
+  },
+  "expect": {
+    "result": {
+      "success": true
+    }
+  }
+}

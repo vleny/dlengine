@@ -1,0 +1,18 @@
+{
+  "id": "protocol-result-size-missing",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "result_size",
+    "item": {
+      "height": 2
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENGINE_NON_COMPLIANT",
+      "field_path": "item.width"
+    }
+  }
+}

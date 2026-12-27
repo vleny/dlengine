@@ -1,6 +1,6 @@
 {
   "id": "export-extension-mismatch",
-  "category": "imaging",
+  "category": "imaging-export",
   "spec_unit": "annotation",
   "spec_version": "1",
   "input": {

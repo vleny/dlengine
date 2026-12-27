@@ -1,0 +1,92 @@
+{
+  "id": "yolov11-pose-scale-clamp",
+  "category": "decode",
+  "spec_unit": "profile",
+  "spec_version": "1.0",
+  "input": {
+    "family": "yolov11",
+    "task_type": "pose",
+    "profile_data": {
+      "input": {
+        "height": 640,
+        "width": 640,
+        "color_format": "RGB"
+      },
+      "labels": [
+        "person"
+      ],
+      "keypoint_names": [
+        "nose",
+        "left_wrist",
+        "right_wrist"
+      ]
+    },
+    "width": 320,
+    "height": 240,
+    "params": {
+      "conf_threshold": 0.5
+    },
+    "outputs": {
+      "pose_detections": {
+        "shape": [
+          1,
+          14,
+          1
+        ],
+        "data": [
+          140,
+          140,
+          80,
+          40,
+          0.91,
+          150,
+          130,
+          0.98,
+          120,
+          65,
+          0.72,
+          165,
+          575,
+          0.15
+        ]
+      }
+    }
+  },
+  "expect": {
+    "result": {
+      "detections": [
+        {
+          "class_id": 0,
+          "label": "person",
+          "score": 0.91,
+          "bbox": {
+            "x1": 50,
+            "y1": 20,
+            "x2": 90,
+            "y2": 40
+          },
+          "keypoints": [
+            {
+              "name": "nose",
+              "x": 75,
+              "y": 25,
+              "visibility": 0.98
+            },
+            {
+              "name": "left_wrist",
+              "x": 60,
+              "y": 0,
+              "visibility": 0.72
+            },
+            {
+              "name": "right_wrist",
+              "x": 82.5,
+              "y": 240,
+              "visibility": 0.15
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
