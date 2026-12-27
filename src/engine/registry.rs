@@ -707,6 +707,36 @@ impl Engine {
     }
 
     pub fn register_model(self: &Arc<Self>, model_id: &str, source: SourceInput) -> CResult<ModelResponse> {
+        self.register_with(model_id, || match source {
+            SourceInput::Path(p) => {
+                if p.is_empty() {
+                    return Err(CErr::bad("path must be non-empty"));
+                }
+                let f = open_package_file(&p).map_err(|mut e| {
+                    e.field_path = Some("source.path".into());
+                    e
+                })?;
+                stream_package_for_register(&self.store_dir, model_id, f)
+            }
+            SourceInput::Bytes(b) => {
+                if b.len() as u64 > MAX_PACKAGE_BYTES {
+                    return Err(CErr::package("package", "package exceeds 4 GiB limit"));
+                }
+                stream_package_for_register(&self.store_dir, model_id, std::io::Cursor::new(b))
+            }
+        })
+    }
+
+    /// The upload has already enforced the package size limit and rewound this private file.
+    pub(crate) fn register_uploaded_file(self: &Arc<Self>, model_id: &str, file: std::fs::File) -> CResult<ModelResponse> {
+        self.register_with(model_id, || stream_package_for_register(&self.store_dir, model_id, file))
+    }
+
+    fn register_with(
+        self: &Arc<Self>,
+        model_id: &str,
+        unpack: impl FnOnce() -> CResult<(vlenym::StreamedPackage, StreamedPersist)>,
+    ) -> CResult<ModelResponse> {
         if model_id.is_empty() || model_id.len() > MAX_MODEL_ID_BYTES {
             return Err(CErr::bad_path("model_id", "model_id must be non-empty and at most 256 bytes"));
         }
@@ -722,26 +752,7 @@ impl Engine {
                 }
             }
         }
-        // Both sources stream `model.onnx` into the private store's temp dir while validating and
-        // computing its SHA-256; the ONNX graph is decoded once from that written file.
-        let (loaded, streamed) = match source {
-            SourceInput::Path(p) => {
-                if p.is_empty() {
-                    return Err(CErr::bad("path must be non-empty"));
-                }
-                let f = open_package_file(&p).map_err(|mut e| {
-                    e.field_path = Some("source.path".into());
-                    e
-                })?;
-                stream_package_for_register(&self.store_dir, model_id, f)?
-            }
-            SourceInput::Bytes(b) => {
-                if b.len() as u64 > MAX_PACKAGE_BYTES {
-                    return Err(CErr::package("package", "package exceeds 4 GiB limit"));
-                }
-                stream_package_for_register(&self.store_dir, model_id, std::io::Cursor::new(b))?
-            }
-        };
+        let (loaded, streamed) = unpack()?;
         let vlenym::StreamedPackage { manifest, graph, model_sha256: sha } = loaded;
         let key_sem = crate::manifest::key_semantics(&manifest);
         let StreamedPersist { models_root, dir_name, tmp_dir } = streamed;
