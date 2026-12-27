@@ -5,12 +5,10 @@ use crate::geom;
 use crate::manifest::{ColorFormat, InputSize, Task};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
-use crate::shm::ReadError;
 use bytes::Bytes;
 use ort::value::DynValue;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use super::{
@@ -21,7 +19,7 @@ use super::{
     STAGE_PREPROCESS, ShmLease, SlotLease,
     bind_model, check_shm_static, check_wait_abort,
     lock, log_panic, log_request_panic,
-    panic_payload_message, prepare_bound, release_occupancy,
+    panic_payload_message, prepare_bound,
     reset_panic_log_marker, shm_read_error, stage_guard,
     stage_name, validate_bound_request, with_scratch,
 };
@@ -260,19 +258,66 @@ pub(crate) fn run_inference(
             Ok::<Vec<pb::ItemResult>, CErr>(results)
         })?
     } else {
-        // Reuse one tensor buffer across items instead of allocating per item. Apply the same
-        // 512 MiB canvas guard as preprocessing before allocating it.
-        let per = per_item_elems
-            .filter(|&p| (p as u64) * 4 <= 512 * 1024 * 1024)
-            .ok_or_else(|| CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB"))?;
+        let too_large = || CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+        let per = per_item_elems.ok_or_else(too_large)?;
+        let per_bytes = per
+            .checked_mul(std::mem::size_of::<f32>())
+            .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
+            .ok_or_else(too_large)?;
         let Some(replica) = guard.replica() else {
             return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
         };
-        with_scratch(engine, replica, per, cancel, deadline, |scratch| {
+        // Only split oversized dynamic batches. Reserve at least one item so with_scratch
+        // still reports the original budget error when even a single tensor cannot fit.
+        let window = if slot.graph.batchable && !batch_fits {
+            let limit = match crate::alloc::inference_budget().max() {
+                0 => MAX_TOTAL_PAYLOAD_BYTES as usize,
+                max => max.min(MAX_TOTAL_PAYLOAD_BYTES as usize),
+            };
+            (limit / per_bytes).clamp(1, n_items)
+        } else {
+            1
+        };
+        with_scratch(engine, replica, per * window, cancel, deadline, |scratch| {
             let mut results = Vec::with_capacity(n_items);
+            let mut err = None;
+            let mut end = n_items;
+            if window > 1 {
+                for items in prepared.items.chunks(window) {
+                    let n = items.len();
+                    let buf = &mut scratch[..n * per];
+                    let t0 = Instant::now();
+                    let pre = stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                        preprocess_batch(items, buf, per, target_w, target_h, dst_color, task, request_id)
+                    });
+                    preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    if let Err(mut e) = pre {
+                        let Some(i) = e.item_index else { return Err(e) };
+                        // Check the preceding items in this window on the original serial path:
+                        // an earlier Run or decode failure takes precedence over this error.
+                        end = results.len() + i as usize;
+                        e.item_index = Some(end as u32);
+                        err = Some(e);
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    let outs = run_session(guard, slot, request_id, buf, &[n, 3, target_h as usize, target_w as usize])?;
+                    infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    let mapped = map_outputs(slot, &outs)?;
+                    let t0 = Instant::now();
+                    let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                        decode_items(slot, &prepared.params, &mapped, items, prepared.input_size, workers)
+                    })?;
+                    postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    results.extend(decoded);
+                }
+                if err.is_none() {
+                    return Ok(results);
+                }
+            }
+            let scratch = &mut scratch[..per];
             let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
-            let mut err: Option<CErr> = None;
-            for i in 0..n_items {
+            for i in results.len()..end {
                 let item = &prepared.items[i];
                 let t0 = Instant::now();
                 let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
@@ -400,12 +445,28 @@ pub(crate) fn preprocess_worker_count(n_items: usize, configured: Option<usize>,
     wanted.min(n_items.max(1))
 }
 
+/// Write one tensor slot, keeping diagnostics relative to the originating request.
+pub(super) fn preprocess_item<P: AsRef<[u8]>>(
+    item: &PreparedItem<P>,
+    buf: &mut [f32],
+    size: InputSize,
+    dst_color: ColorFormat,
+    task: Task,
+    request_id: &str,
+    index: usize,
+) -> CResult<()> {
+    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
+    geom::preprocess_for_profile_into(img, size.width, size.height, dst_color, task, Some((request_id, index)), buf)
+        .map(|_| ())
+        .map_err(|e| e.with_item(index as u32))
+}
+
 /// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
 /// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
 /// failing item index is returned, matching serial item order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn preprocess_batch(
-    items: &[PreparedItem],
+pub(crate) fn preprocess_batch<P: AsRef<[u8]> + Sync>(
+    items: &[PreparedItem<P>],
     buf: &mut [f32],
     per: usize,
     target_w: u32,
@@ -415,23 +476,11 @@ pub(crate) fn preprocess_batch(
     request_id: &str,
 ) -> CResult<()> {
     let n = items.len();
+    let size = InputSize { width: target_w, height: target_h };
     let workers = preprocess_workers(n);
     if workers <= 1 {
         for (i, item) in items.iter().enumerate() {
-            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-            geom::preprocess_for_profile_into(
-                img,
-                target_w,
-                target_h,
-                dst_color,
-                task,
-                Some((request_id, i)),
-                &mut buf[i * per..(i + 1) * per],
-            )
-            .map_err(|mut e| {
-                e.item_index = Some(i as u32);
-                e
-            })?;
+            preprocess_item(item, &mut buf[i * per..(i + 1) * per], size, dst_color, task, request_id, i)?;
         }
         return Ok(());
     }
@@ -449,20 +498,8 @@ pub(crate) fn preprocess_batch(
             handles.push(scope.spawn(move || -> Result<(), (usize, CErr)> {
                 for (k, item) in items.iter().enumerate() {
                     let i = start + k;
-                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
-                    geom::preprocess_for_profile_into(
-                        img,
-                        target_w,
-                        target_h,
-                        dst_color,
-                        task,
-                        Some((request_id, i)),
-                        &mut region[k * per..(k + 1) * per],
-                    )
-                    .map_err(|mut e| {
-                        e.item_index = Some(i as u32);
-                        (i, e)
-                    })?;
+                    let dst = &mut region[k * per..(k + 1) * per];
+                    preprocess_item(item, dst, size, dst_color, task, request_id, i).map_err(|e| (i, e))?;
                 }
                 Ok(())
             }));
@@ -824,21 +861,22 @@ pub fn snapshot_payloads(
         }
     }
     if !shm_pending.is_empty() {
+        // Declare the lease first: even on panic the registry guard must drop before it.
+        let mut lease = ShmLease::empty(engine.clone());
+        let mut reads = Vec::new();
+        let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
         let mut reg = lock(&engine.shm);
         reg.expire();
-        let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
         if !has_reject {
-            // Static checks per item in item order; a bad item still lets later valid shm items be
-            // read and released before SubmitResponse so no slot occupancy leaks.
-            let mut valid: Vec<(usize, pb::ShmSlot)> = Vec::new();
-            for (idx, s) in &shm_pending {
-                match check_shm_static(&reg, s, *idx as u32) {
-                    Ok(()) => valid.push((*idx, s.clone())),
-                    Err(e) => {
-                        item_err.insert(*idx, e);
-                    }
+            // A static rejection does not prevent snapshotting the other valid slots.
+            let mut valid = shm_pending;
+            valid.retain(|(idx, s)| match check_shm_static(&reg, s, *idx as u32) {
+                Ok(()) => true,
+                Err(e) => {
+                    item_err.insert(*idx, e);
+                    false
                 }
-            }
+            });
             // seq then occupancy across all valid slots before any mutation.
             let mut seq_ok = true;
             for (idx, s) in &valid {
@@ -895,64 +933,25 @@ pub fn snapshot_payloads(
                     }
                 }
             }
-            if occ_ok {
-                // Commit seq for all referenced slots (persists even if a read fails) and take
-                // occupancy for the read; occupancy is released before SubmitResponse.
-                for (_, s) in &valid {
-                    let Some(sess) = reg.sessions.get_mut(&s.session_id) else { continue };
-                    let Some(pool) = sess.pools.get_mut(&s.pool_name) else { continue };
-                    let si = s.slot_index as usize;
-                    pool.committed[si] = s.seq;
-                    pool.occupied[si] = true;
-                }
-                let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
-                for (_, s) in &valid {
-                    per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
-                }
-                for sess_id in per_session.keys() {
-                    if let Some(sess) = reg.sessions.get_mut(sess_id) {
-                        sess.in_use.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                let mut reads: Vec<(usize, Result<Vec<u8>, ReadError>)> = Vec::new();
-                for (idx, s) in &valid {
-                    let Some(sess) = reg.sessions.get(&s.session_id) else {
-                        item_err.insert(
-                            *idx,
-                            CErr::input_item(*idx as u32, "unknown or expired shm session"),
-                        );
-                        continue;
-                    };
-                    let Some(pool) = sess.pools.get(&s.pool_name) else {
-                        item_err.insert(
-                            *idx,
-                            CErr::input_item(*idx as u32, "pool is not registered in session"),
-                        );
-                        continue;
-                    };
-                    let mut data = Vec::new();
-                    let r = usize::try_from(s.slot_index as u64 * pool.slot_size)
-                        .map_err(|_| ReadError::OutOfRange)
-                        .and_then(|start| {
-                            pool.mapped
-                                .read_into_detailed(start, s.data_size as usize, &mut data)
-                                .map(|()| data)
-                        });
-                    reads.push((*idx, r));
-                }
-                let released: Vec<(String, Vec<(String, u32)>)> = per_session.into_iter().collect();
-                release_occupancy(&mut reg, &released);
-                reg.expire();
-                for (idx, r) in reads {
-                    match r {
-                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data.into()),
-                        Err(e) => {
-                            item_err.insert(idx, shm_read_error(idx as u32, e));
-                        }
+            if occ_ok && !valid.is_empty() {
+                let first_idx = valid[0].0;
+                match lease.commit_validated(&mut reg, valid) {
+                    Ok(plan) => reads = plan,
+                    Err(e) => {
+                        item_err.insert(first_idx, shm_read_error(first_idx as u32, e));
                     }
                 }
             }
         }
+        drop(reg);
+        for read in reads {
+            let idx = read.idx;
+            items[idx].storage = match read.read() {
+                Ok(data) => SnapshotStorage::Pixels(data.into()),
+                Err(e) => SnapshotStorage::Reject(shm_read_error(idx as u32, e)),
+            };
+        }
+        drop(lease);
         for (idx, e) in item_err {
             items[idx].storage = SnapshotStorage::Reject(e);
         }
