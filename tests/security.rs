@@ -24,6 +24,8 @@ fn error_codes_map_to_expected_grpc_codes() {
         (Code::ModelIdConflict, G::AlreadyExists),
         (Code::CollectionConflict, G::AlreadyExists),
         (Code::UnknownProfile, G::NotFound),
+        (Code::UnsupportedProfile, G::FailedPrecondition),
+        (Code::UnsupportedOpset, G::FailedPrecondition),
         (Code::CollectionNotFound, G::NotFound),
         (Code::PackageInvalid, G::InvalidArgument),
         (Code::InputMismatch, G::InvalidArgument),
@@ -189,11 +191,18 @@ fn default_opset_accepts_1_through_21_and_rejects_outside() {
         let g = parse_onnx(&encode(&m), &manifest).expect("opset in range must be accepted");
         assert_eq!(g.opset, v);
     }
-    for v in [0i64, 22, 23, 99, -1] {
+    for v in [0i64, -1] {
         let mut m = base_model();
         m.opset_import[0].version = Some(v);
         let err = parse_err(&m, &manifest);
         assert_eq!(err.code, Code::PackageInvalid, "opset {v}");
+        assert_eq!(err.field_path.as_deref(), Some("model.onnx"), "opset {v}");
+    }
+    for v in [22i64, 23, 99] {
+        let mut m = base_model();
+        m.opset_import[0].version = Some(v);
+        let err = parse_err(&m, &manifest);
+        assert_eq!(err.code, Code::UnsupportedOpset, "opset {v}");
         assert_eq!(err.field_path.as_deref(), Some("model.onnx"), "opset {v}");
     }
 }

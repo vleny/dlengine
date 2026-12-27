@@ -1,6 +1,7 @@
 use crate::err::{CErr, CResult, Code};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Task {
@@ -451,8 +452,73 @@ pub fn parse_shell(root: &Value) -> CResult<Shell> {
 
 pub const SUPPORTED_FAMILIES: &[&str] = &["yolov8", "yolov11"];
 pub const SUPPORTED_PROFILE_MAJOR: &str = "1";
+/// Lowest default-domain ONNX opset accepted by this engine (`GetSystemInfo.min_onnx_opset`).
+pub const MIN_ONNX_OPSET: i64 = 1;
+/// Highest default-domain ONNX opset accepted by this engine (`GetSystemInfo.max_onnx_opset`).
+pub const MAX_ONNX_OPSET: i64 = 21;
+
+/// One engine-declared Profile capability (`GetSystemInfo.supported_profiles` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportedProfile {
+    pub family: String,
+    pub task: Task,
+    pub profile_major: u32,
+}
+
+/// Engine capability declaration (`GetSystemInfo.supported_profiles` / opset interval).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    pub supported_profiles: Vec<SupportedProfile>,
+    pub min_onnx_opset: i64,
+    pub max_onnx_opset: i64,
+}
+
+impl EngineCapabilities {
+    pub fn supports_profile(&self, family: &str, task: Task, major: &str) -> bool {
+        let Ok(major) = major.parse::<u32>() else { return false };
+        self.supported_profiles
+            .iter()
+            .any(|p| p.family == family && p.task == task && p.profile_major == major)
+    }
+
+    pub fn supports_opset(&self, opset: i64) -> bool {
+        self.min_onnx_opset <= opset && opset <= self.max_onnx_opset
+    }
+}
+
+/// Capabilities declared by this engine build. All published v1.0 Profiles are supported.
+pub fn engine_capabilities() -> &'static EngineCapabilities {
+    static CAPS: LazyLock<EngineCapabilities> = LazyLock::new(|| {
+        let major: u32 = SUPPORTED_PROFILE_MAJOR
+            .parse()
+            .expect("SUPPORTED_PROFILE_MAJOR must be a numeric major");
+        let tasks = [Task::Classification, Task::Detection, Task::Segmentation, Task::Obb, Task::Pose];
+        let mut supported_profiles = Vec::with_capacity(SUPPORTED_FAMILIES.len() * tasks.len());
+        for family in SUPPORTED_FAMILIES {
+            for task in tasks {
+                supported_profiles.push(SupportedProfile {
+                    family: (*family).to_string(),
+                    task,
+                    profile_major: major,
+                });
+            }
+        }
+        EngineCapabilities {
+            supported_profiles,
+            min_onnx_opset: MIN_ONNX_OPSET,
+            max_onnx_opset: MAX_ONNX_OPSET,
+        }
+    });
+    &CAPS
+}
 
 pub fn resolve_profile(shell: &Shell) -> CResult<Task> {
+    resolve_profile_with_caps(shell, Some(engine_capabilities()))
+}
+
+/// Resolve the manifest Profile reference. `UNKNOWN_PROFILE` is decided before the engine
+/// capability check (`UNSUPPORTED_PROFILE`), matching model-package §5.
+pub fn resolve_profile_with_caps(shell: &Shell, caps: Option<&EngineCapabilities>) -> CResult<Task> {
     let task = Task::parse(&shell.task_type);
     let known = SUPPORTED_FAMILIES.contains(&shell.family.as_str()) && task.is_some();
     if !known || version_major(&shell.profile_version) != SUPPORTED_PROFILE_MAJOR {
@@ -465,17 +531,20 @@ pub fn resolve_profile(shell: &Shell) -> CResult<Task> {
             ),
         ));
     }
-    match task {
-        Some(task) => Ok(task),
-        None => Err(CErr::path(
-            Code::UnknownProfile,
-            "profile_version",
-            format!(
-                "unknown profile {}-{} profile_version={}",
-                shell.family, shell.task_type, shell.profile_version
-            ),
-        )),
+    let task = task.expect("known profile has a parsed task");
+    if let Some(caps) = caps {
+        if !caps.supports_profile(&shell.family, task, version_major(&shell.profile_version)) {
+            return Err(CErr::path(
+                Code::UnsupportedProfile,
+                "profile_version",
+                format!(
+                    "unsupported profile {}-{} profile_version={}",
+                    shell.family, shell.task_type, shell.profile_version
+                ),
+            ));
+        }
     }
+    Ok(task)
 }
 
 /// Declared inference parameter kinds for a task.
@@ -922,6 +991,16 @@ pub fn validate_profile(shell: &Shell, task: Task) -> CResult<Manifest> {
 pub fn validate_manifest_value(root: &Value) -> CResult<Manifest> {
     let shell = parse_shell(root)?;
     let task = resolve_profile(&shell)?;
+    validate_profile(&shell, task)
+}
+
+/// Like [`validate_manifest_value`], resolving the Profile against `caps` when provided.
+pub fn validate_manifest_value_with_caps(
+    root: &Value,
+    caps: Option<&EngineCapabilities>,
+) -> CResult<Manifest> {
+    let shell = parse_shell(root)?;
+    let task = resolve_profile_with_caps(&shell, caps)?;
     validate_profile(&shell, task)
 }
 

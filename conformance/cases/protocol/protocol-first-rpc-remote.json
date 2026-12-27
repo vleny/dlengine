@@ -27,7 +27,61 @@
       ],
       "protocol_version": "1.0",
       "min_protocol_version": "1.0",
-      "max_protocol_version": "1.0"
+      "max_protocol_version": "1.0",
+      "supported_profiles": [
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_DETECTION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_CLASSIFICATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_SEGMENTATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_OBB",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_POSE",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_DETECTION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_CLASSIFICATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_SEGMENTATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_OBB",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_POSE",
+          "profile_major": 1
+        }
+      ],
+      "min_onnx_opset": 1,
+      "max_onnx_opset": 21
     }
   },
   "expect": {

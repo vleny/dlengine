@@ -11,9 +11,9 @@
 
 | 目录 | 来源 tag | 版本单元 |
 |---|---|---|
-| `cases/manifest/`、`cases/vlenym/` | `model-v1.0-rc.3` | model |
+| `cases/manifest/`、`cases/vlenym/` | `model-v1.0-rc.4` | model |
 | `cases/geometry/`、`cases/imaging-export/` | `annotation-v1-rc.4` | annotation |
-| `cases/rle/`、`cases/imaging/`、`cases/endpoint/`、`cases/protocol/`、`cases/color-fallback/` | `inference-v1-rc.7` | inference |
+| `cases/rle/`、`cases/imaging/`、`cases/endpoint/`、`cases/protocol/`、`cases/color-fallback/` | `inference-v1-rc.8` | inference |
 | `cases/decode/`、`cases/quad-iou/`、`cases/preprocess/` | `profile-yolov8-detection-v1.0-rc.4`、`profile-yolov8-classification-v1.0-rc.4`（`profile-yolov8-{obb,pose,segmentation}-v1.0-rc.3` 与 `profile-yolov11-*-v1.0-rc.3` 的同类快照内容相同） | profile |
 
 `profile` 单元的用例按适用 `family` 与 `task_type` 随对应 Profile tag 冻结，各 Profile tag 指向同一份 `decode`、`quad-iou`、`preprocess` 快照。
@@ -25,7 +25,7 @@
 | 目录 | 用例数 | 对应规范 |
 |---|---|---|
 | `cases/manifest/` | 24 | `specs/model-package.md` §4–§9 |
-| `cases/vlenym/` | 31 | `specs/model-package.md` §2–§9、`specs/inference-protocol.md` §2.1、§2.8 |
+| `cases/vlenym/` | 33 | `specs/model-package.md` §2–§9、`specs/inference-protocol.md` §2.1、§2.8 |
 | `cases/geometry/` | 16 | `specs/annotation-export.md` §4.4、`profiles/yolov8/common.md` §4 |
 | `cases/imaging-export/` | 5 | `specs/annotation-export.md` §3.2、§4.5 |
 | `cases/quad-iou/` | 2 | `profiles/yolov8/common.md` §4 |
@@ -35,7 +35,7 @@
 | `cases/decode/` | 27 | `profiles/README.md` 与各 Profile |
 | `cases/endpoint/` | 39 | `specs/inference-protocol.md` §1.2 |
 | `cases/imaging/` | 12 | `specs/inference-protocol.md` §3.2、`specs/annotation-export.md`（由 `tests/imaging_conformance.rs` 独立运行） |
-| `cases/protocol/` | 81 | `specs/inference-protocol.md` §2–§5、§7 |
+| `cases/protocol/` | 90 | `specs/inference-protocol.md` §2–§5、§7 |
 
 `imaging` 用例已纳入快照，由 `tests/imaging_conformance.rs` 独立运行；`vleny-conformance` 运行器覆盖其余十一类（含 `protocol`、`imaging-export`、`quad-iou`、`color-fallback`），不运行 imaging。
 
@@ -51,9 +51,9 @@
 
 ```bash
 # 按上表来源 tag 分别整目录拷贝到 conformance/cases/；只取该 tag 所属版本单元名下的 category
-git -C ../dl-specifications archive model-v1.0-rc.3 conformance/cases/manifest conformance/cases/vlenym | tar -x -C /tmp/spec-sync
+git -C ../dl-specifications archive model-v1.0-rc.4 conformance/cases/manifest conformance/cases/vlenym | tar -x -C /tmp/spec-sync
 git -C ../dl-specifications archive annotation-v1-rc.4 conformance/cases/geometry conformance/cases/imaging-export | tar -x -C /tmp/spec-sync
-git -C ../dl-specifications archive inference-v1-rc.7 conformance/cases/rle conformance/cases/imaging conformance/cases/endpoint conformance/cases/protocol conformance/cases/color-fallback | tar -x -C /tmp/spec-sync
+git -C ../dl-specifications archive inference-v1-rc.8 conformance/cases/rle conformance/cases/imaging conformance/cases/endpoint conformance/cases/protocol conformance/cases/color-fallback | tar -x -C /tmp/spec-sync
 git -C ../dl-specifications archive profile-yolov8-detection-v1.0-rc.4 conformance/cases/decode conformance/cases/quad-iou conformance/cases/preprocess | tar -x -C /tmp/spec-sync
 cp -r /tmp/spec-sync/conformance/cases/* conformance/cases/
 ```

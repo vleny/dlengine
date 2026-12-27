@@ -1166,6 +1166,17 @@ impl Engine {
             protocol_version: MAX_PROTOCOL_VERSION.to_string(),
             min_protocol_version: MIN_PROTOCOL_VERSION.to_string(),
             max_protocol_version: MAX_PROTOCOL_VERSION.to_string(),
+            supported_profiles: crate::manifest::engine_capabilities()
+                .supported_profiles
+                .iter()
+                .map(|p| pb::SupportedProfile {
+                    family: p.family.clone(),
+                    task_type: p.task.proto() as i32,
+                    profile_major: p.profile_major,
+                })
+                .collect(),
+            min_onnx_opset: crate::manifest::engine_capabilities().min_onnx_opset as u32,
+            max_onnx_opset: crate::manifest::engine_capabilities().max_onnx_opset as u32,
             limits: Some(pb::EngineLimits {
                 max_items: MAX_ITEMS as u32,
                 max_model_id_bytes: MAX_MODEL_ID_BYTES as u32,

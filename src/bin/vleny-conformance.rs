@@ -70,6 +70,8 @@ fn code_str(code: Code) -> &'static str {
         Code::CollectionConflict => "COLLECTION_CONFLICT",
         Code::ResponseTooLarge => "RESPONSE_TOO_LARGE",
         Code::UnsupportedInputSize => "UNSUPPORTED_INPUT_SIZE",
+        Code::UnsupportedProfile => "UNSUPPORTED_PROFILE",
+        Code::UnsupportedOpset => "UNSUPPORTED_OPSET",
     }
 }
 
@@ -184,6 +186,73 @@ fn opt_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, ExecErr
     }
 }
 
+fn enum_task(v: &Value) -> Option<Task> {
+    match v {
+        Value::Number(n) => match n.as_u64() {
+            Some(1) => Some(Task::Classification),
+            Some(2) => Some(Task::Detection),
+            Some(3) => Some(Task::Segmentation),
+            Some(4) => Some(Task::Obb),
+            Some(5) => Some(Task::Pose),
+            _ => None,
+        },
+        Value::String(s) => match s.as_str() {
+            "TASK_TYPE_CLASSIFICATION" => Some(Task::Classification),
+            "TASK_TYPE_DETECTION" => Some(Task::Detection),
+            "TASK_TYPE_SEGMENTATION" => Some(Task::Segmentation),
+            "TASK_TYPE_OBB" => Some(Task::Obb),
+            "TASK_TYPE_POSE" => Some(Task::Pose),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parse the optional `engine_capabilities` input used by protocol/vlenym conformance cases.
+fn parse_engine_capabilities(
+    v: Option<&Value>,
+) -> Result<Option<manifest::EngineCapabilities>, ExecError> {
+    let Some(v) = v else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = as_object(v, "engine_capabilities")?;
+    let profiles_val = obj
+        .get("supported_profiles")
+        .ok_or_else(|| invalid("engine_capabilities.supported_profiles is required"))?;
+    let profiles = as_array(profiles_val, "engine_capabilities.supported_profiles")?;
+    let mut supported_profiles = Vec::with_capacity(profiles.len());
+    for (i, ent_v) in profiles.iter().enumerate() {
+        let ent = as_object(ent_v, &format!("engine_capabilities.supported_profiles[{i}]"))?;
+        let family = match ent.get("family") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            _ => return Err(invalid(format!("engine_capabilities.supported_profiles[{i}].family is invalid"))),
+        };
+        let task = ent
+            .get("task_type")
+            .and_then(enum_task)
+            .ok_or_else(|| invalid(format!("engine_capabilities.supported_profiles[{i}].task_type is invalid")))?;
+        let profile_major = ent
+            .get("profile_major")
+            .map(|v| as_u32(v, "engine_capabilities.supported_profiles[].profile_major"))
+            .transpose()?
+            .filter(|&m| m > 0)
+            .ok_or_else(|| invalid(format!("engine_capabilities.supported_profiles[{i}].profile_major is invalid")))?;
+        supported_profiles.push(manifest::SupportedProfile { family, task, profile_major });
+    }
+    let min_onnx_opset = obj
+        .get("min_onnx_opset")
+        .ok_or_else(|| invalid("engine_capabilities.min_onnx_opset is required"))
+        .and_then(|v| as_u64(v, "engine_capabilities.min_onnx_opset"))
+        .and_then(|n| i64::try_from(n).map_err(|_| invalid("engine_capabilities.min_onnx_opset is out of range")))?;
+    let max_onnx_opset = obj
+        .get("max_onnx_opset")
+        .ok_or_else(|| invalid("engine_capabilities.max_onnx_opset is required"))
+        .and_then(|v| as_u64(v, "engine_capabilities.max_onnx_opset"))
+        .and_then(|n| i64::try_from(n).map_err(|_| invalid("engine_capabilities.max_onnx_opset is out of range")))?;
+    Ok(Some(manifest::EngineCapabilities { supported_profiles, min_onnx_opset, max_onnx_opset }))
+}
+
 // ---------------- Category adapters ----------------
 
 fn run_case(category: &str, input: &Value) -> Result<Value, ExecError> {
@@ -221,7 +290,9 @@ fn run_manifest(input: &Value) -> Result<Value, ExecError> {
         }
         "validate_manifest" => {
             let manifest_val = get(obj, "manifest")?;
-            let m = manifest::validate_manifest_value(manifest_val).map_err(cerr_to_err)?;
+            let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
+            let m = manifest::validate_manifest_value_with_caps(manifest_val, caps.as_ref())
+                .map_err(cerr_to_err)?;
             let mut effective = Map::new();
             for (k, v) in &m.inference_params {
                 effective.insert(k.clone(), manifest::param_value_to_json(v));
@@ -252,9 +323,10 @@ fn run_vlenym(input: &Value) -> Result<Value, ExecError> {
     let package_hex = get_str(obj, "package_hex")?;
     let bytes = hex::decode(package_hex)
         .map_err(|e| invalid(format!("`package_hex` is not valid hex: {e}")))?;
+    let caps = parse_engine_capabilities(obj.get("engine_capabilities"))?;
     match op {
         "inspect_model" => {
-            let p = vlenym::inspect_package(bytes).map_err(cerr_to_err)?;
+            let p = vlenym::inspect_package_with_caps(bytes, caps.as_ref()).map_err(cerr_to_err)?;
             Ok(json!({
                 "family": p.family,
                 "task_type": p.task_type,
@@ -262,7 +334,7 @@ fn run_vlenym(input: &Value) -> Result<Value, ExecError> {
             }))
         }
         "load_model" => {
-            let p = vlenym::load_package(bytes).map_err(cerr_to_err)?;
+            let p = vlenym::load_package_with_caps(bytes, caps.as_ref()).map_err(cerr_to_err)?;
             let m = &p.manifest;
             let mut effective = Map::new();
             for (k, v) in &m.inference_params {

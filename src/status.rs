@@ -430,6 +430,9 @@ mod tests {
                 },
             ],
             supported_image_formats: vec![],
+            supported_profiles: vec![],
+            min_onnx_opset: 1,
+            max_onnx_opset: 21,
             limits: None,
         };
         let out = status_output(&info);
