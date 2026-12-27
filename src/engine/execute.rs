@@ -445,6 +445,22 @@ pub(crate) fn preprocess_worker_count(n_items: usize, configured: Option<usize>,
     wanted.min(n_items.max(1))
 }
 
+/// Write one tensor slot, keeping diagnostics relative to the originating request.
+pub(super) fn preprocess_item<P: AsRef<[u8]>>(
+    item: &PreparedItem<P>,
+    buf: &mut [f32],
+    size: InputSize,
+    dst_color: ColorFormat,
+    task: Task,
+    request_id: &str,
+    index: usize,
+) -> CResult<()> {
+    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
+    geom::preprocess_for_profile_into(img, size.width, size.height, dst_color, task, Some((request_id, index)), buf)
+        .map(|_| ())
+        .map_err(|e| e.with_item(index as u32))
+}
+
 /// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
 /// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
 /// failing item index is returned, matching serial item order.
@@ -460,23 +476,11 @@ pub(crate) fn preprocess_batch<P: AsRef<[u8]> + Sync>(
     request_id: &str,
 ) -> CResult<()> {
     let n = items.len();
+    let size = InputSize { width: target_w, height: target_h };
     let workers = preprocess_workers(n);
     if workers <= 1 {
         for (i, item) in items.iter().enumerate() {
-            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
-            geom::preprocess_for_profile_into(
-                img,
-                target_w,
-                target_h,
-                dst_color,
-                task,
-                Some((request_id, i)),
-                &mut buf[i * per..(i + 1) * per],
-            )
-            .map_err(|mut e| {
-                e.item_index = Some(i as u32);
-                e
-            })?;
+            preprocess_item(item, &mut buf[i * per..(i + 1) * per], size, dst_color, task, request_id, i)?;
         }
         return Ok(());
     }
@@ -494,20 +498,8 @@ pub(crate) fn preprocess_batch<P: AsRef<[u8]> + Sync>(
             handles.push(scope.spawn(move || -> Result<(), (usize, CErr)> {
                 for (k, item) in items.iter().enumerate() {
                     let i = start + k;
-                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
-                    geom::preprocess_for_profile_into(
-                        img,
-                        target_w,
-                        target_h,
-                        dst_color,
-                        task,
-                        Some((request_id, i)),
-                        &mut region[k * per..(k + 1) * per],
-                    )
-                    .map_err(|mut e| {
-                        e.item_index = Some(i as u32);
-                        (i, e)
-                    })?;
+                    let dst = &mut region[k * per..(k + 1) * per];
+                    preprocess_item(item, dst, size, dst_color, task, request_id, i).map_err(|e| (i, e))?;
                 }
                 Ok(())
             }));
