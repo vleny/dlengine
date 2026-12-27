@@ -433,8 +433,8 @@ fn onnx_decompress_zip_error(e: &zip::result::ZipError) -> CErr {
 
 /// LoadModel path over an already-opened seekable source (e.g. a `File`): same container,
 /// manifest and `model.sha256` checks as [`load_package`], but `model.onnx` is decompressed in
-/// fixed-size chunks into `dest` while its SHA-256 is computed, then the ONNX graph is decoded
-/// from the written file. Neither the package nor the full model is held in memory.
+/// fixed-size chunks into `dest` while the same bytes are hashed and decoded. Neither the
+/// package nor the full model is held in memory.
 pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<StreamedPackage> {
     let mut c = Container::open_reader(reader)?;
     let manifest = read_validated_manifest(&mut c)?;
@@ -445,45 +445,37 @@ pub fn load_package_stream<R: Read + Seek>(reader: R, dest: &Path) -> CResult<St
         CErr::new(Code::EngineUnavailable, format!("cannot persist model package: {e}"))
     };
     let mut out = std::fs::File::create(dest).map_err(persist_err)?;
-    let mut hasher = Sha256::new();
-    {
+    let onnx_check::ParsedOnnxFile { graph, sha256: digest } = {
         let mut f = c.archive.by_index(idx).map_err(|e| onnx_decompress_zip_error(&e))?;
-        if f.size() > MAX_ONNX_BYTES {
+        let declared = f.size();
+        if declared > MAX_ONNX_BYTES {
             return Err(CErr::package("package", "model.onnx is too large"));
         }
-        let mut buf = [0u8; 64 * 1024];
-        let mut total: u64 = 0;
-        loop {
-            let n = f.read(&mut buf).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::OutOfMemory {
-                    CErr::new(Code::EngineUnavailable, "out of memory decompressing model.onnx")
-                } else {
-                    CErr::package("package", format!("cannot decompress model.onnx: i/o error: {e}"))
-                }
-            })?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
+        let read_err = |e| onnx_decompress_zip_error(&zip::result::ZipError::Io(e));
+        let mut total = 0u64;
+        let parsed = onnx_check::parse_onnx_stream(&mut f, declared, &manifest, read_err, |chunk| {
+            total += chunk.len() as u64;
             if total > MAX_ONNX_BYTES {
                 return Err(CErr::package("package", "model.onnx is too large"));
             }
-            out.write_all(&buf[..n]).map_err(persist_err)?;
-            hasher.update(&buf[..n]);
+            out.write_all(chunk).map_err(persist_err)
+        })?;
+        // A bounded Buf can end before the ZIP reader sees EOF. Probe with a nonempty
+        // buffer to trigger CRC verification and reject any undeclared output.
+        if total != declared || f.read(&mut [0u8; 1]).map_err(read_err)? != 0 {
+            return Err(CErr::package("package", "model.onnx size differs from its declared uncompressed size"));
         }
-    }
+        parsed
+    };
     out.sync_all().map_err(persist_err)?;
     drop(out);
     drop(c);
-    let digest = hex::encode(hasher.finalize());
     if digest != manifest.model_sha256 {
         return Err(CErr::package(
             "model.sha256",
             format!("model.sha256 mismatch: manifest {}, actual {digest}", manifest.model_sha256),
         ));
     }
-    let graph = onnx_check::parse_onnx_file(dest, &manifest)
-        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("cannot read written model.onnx: {e}")))??;
-    Ok(StreamedPackage { manifest, graph, model_sha256: digest })
+    Ok(StreamedPackage { manifest, graph: graph?, model_sha256: digest })
 }
 
