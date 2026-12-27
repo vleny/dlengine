@@ -446,11 +446,12 @@ impl Engine {
             self.ensure_ready_inner(slot, cancel, deadline)?;
             // Cancellation may have arrived during the load; do not hand out a replica.
             check_wait_abort(self, cancel, deadline)?;
-            // Only the highest-priority waiter may claim an idle replica or expand the pool.
-            let (is_head, claimed, taken_by_batch) = {
-                let inner = lock(&slot.inner);
+            // Only the highest-priority waiter may claim an idle replica or reserve an
+            // expansion. Reservation and head selection happen under the same slot lock.
+            let (is_head, claimed, taken_by_batch, expansion) = {
+                let mut inner = lock(&slot.inner);
                 if entry.is_some_and(|e| e.claimed.load(Ordering::SeqCst)) {
-                    (false, None, true)
+                    (false, None, true, None)
                 } else {
                     let head = is_queue_head(&inner.waiters, me, Instant::now());
                     let claimed = if head && inner.state.is_ready() {
@@ -465,7 +466,12 @@ impl Engine {
                     } else {
                         None
                     };
-                    (head, claimed, false)
+                    let expansion = if head && claimed.is_none() {
+                        self.reserve_replica_locked(slot, &mut inner)
+                    } else {
+                        None
+                    };
+                    (head, claimed, false, expansion)
                 }
             };
             if taken_by_batch {
@@ -479,20 +485,10 @@ impl Engine {
                     engine: Arc::clone(self),
                 }));
             }
-            // Every replica is busy: expand on demand if allowed. Idle non-primary replicas are
-            // reclaimed by the background reclaimer (server loop), not on this request path.
-            if is_head && self.can_add_replica(slot) {
-                match self.add_replica(slot, cancel, deadline) {
-                    Ok(Some(replica)) => {
-                        return Ok(AcquireOutcome::Replica(ReplicaGuard {
-                            slot: slot.clone(),
-                            replica: Some(replica),
-                            engine: Arc::clone(self),
-                        }));
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
-                }
+            // Every replica is busy: dispatch the reserved expansion to the background worker.
+            // The head stays in its queue position and continues to re-check idle replicas.
+            if let Some(expansion) = expansion {
+                self.dispatch_replica_expansion(expansion);
             }
             // Every replica is busy: wait for a release or queue change. Only the queue head
             // is woken on a release, and a failed expansion waits until its retry backoff ends.

@@ -231,6 +231,7 @@ impl Engine {
             active_device: Mutex::new(initial_device),
             registry_lock: Mutex::new(()),
             residency_lock: Mutex::new(()),
+            replica_worker: Mutex::new(None),
             device_committed: Mutex::new(BTreeMap::new()),
             collection_bytes: AtomicUsize::new(0),
             collection_pending_bytes: AtomicUsize::new(0),
@@ -822,6 +823,7 @@ impl Engine {
             if !inner.unloaded
                 || inner.cleaned
                 || slot.in_flight.load(Ordering::SeqCst) != 0
+                || inner.replicas_loading > 0
                 || matches!(inner.state, ModelState::Loading | ModelState::Warming)
             {
                 return;

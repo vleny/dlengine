@@ -17,8 +17,8 @@ use super::{
     MAX_EVENT_WAIT, MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
     ModelSlot, ModelState,
-    Replica, SlotInner, SlotLease, VerifiedOnnx,
-    check_wait_abort, lock, process_start, read_lock,
+    Replica, SlotInner, SlotLease, VerifiedOnnx, WorkGuard,
+    check_wait_abort, lock, process_start, read_lock, scheduler::queue_head_seq,
     replica_backoff_delay, replica_idle_expired, wait_budget,
 };
 
@@ -26,6 +26,231 @@ use super::{
 const COLLECTION_IDLE_TTL: Duration = Duration::from_secs(600);
 /// Minimum interval between full collection expiry scans.
 const COLLECTION_EXPIRE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One reserved background replica expansion. The reservation owns `replicas_loading`, a slot
+/// lease and a work guard until it is published or released by RAII.
+pub(crate) struct ReplicaExpansion {
+    engine: Arc<Engine>,
+    slot: Arc<ModelSlot>,
+    device: crate::runtime::BackendDevice,
+    vram_bytes: u64,
+    generation: u64,
+    lease: Option<SlotLease>,
+    work: Option<WorkGuard>,
+    released: bool,
+}
+
+fn notify_queue_head(slot: &ModelSlot) {
+    let head = {
+        let inner = lock(&slot.inner);
+        queue_head_seq(&inner.waiters, Instant::now())
+    };
+    if let Some(seq) = head {
+        slot.notify_waiter(seq);
+    }
+}
+
+impl ReplicaExpansion {
+    fn still_current(&self, inner: &SlotInner) -> bool {
+        inner.state.is_ready()
+            && !inner.unloaded
+            && !inner.cleaned
+            && inner.generation == self.generation
+            && inner.device.as_ref().is_some_and(|d| {
+                d.is_cuda == self.device.is_cuda
+                    && d.ordinal == self.device.ordinal
+                    && d.name == self.device.name
+            })
+    }
+
+    /// Release the reservation without recording a failure: unload, eviction, shutdown,
+    /// budget changes or a stale generation must not start a retry backoff.
+    fn release_reservation(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut inner = lock(&self.slot.inner);
+            inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+        }
+        drop(self.lease.take());
+        drop(self.work.take());
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+        notify_queue_head(&self.slot);
+    }
+
+    fn finish_terminal_failure(&mut self, reason: pb::ModelFailureReason, message: String) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let (valid, idle) = {
+            let mut inner = lock(&self.slot.inner);
+            let valid = inner.replicas_loading > 0
+                && self.still_current(&inner)
+                && !self.engine.is_shutting_down();
+            inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+            let idle = if valid {
+                inner.state = ModelState::Error { reason, message: message.clone() };
+                inner
+                    .replicas
+                    .iter()
+                    .filter(|r| !r.busy.load(Ordering::SeqCst))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (valid, idle)
+        };
+        if valid {
+            self.slot.notify_waiters();
+            Engine::persist_error_state(&self.engine, &self.slot, reason, &message);
+            for replica in idle {
+                self.engine.discard_replica(&self.slot, replica);
+            }
+        }
+        drop(self.lease.take());
+        drop(self.work.take());
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+        notify_queue_head(&self.slot);
+    }
+
+    fn finish_failure(&mut self, message: String) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut inner = lock(&self.slot.inner);
+            let valid = inner.replicas_loading > 0
+                && self.still_current(&inner)
+                && !self.engine.is_shutting_down();
+            inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+            if valid {
+                let failures = inner.replica_failures.saturating_add(1);
+                let delay = replica_backoff_delay(failures);
+                inner.replica_failures = failures;
+                inner.replica_retry_at = Some(Instant::now() + delay);
+                eprintln!(
+                    "dlengine: cannot add replica for model `{}`: {} (retry in {} ms)",
+                    self.slot.model_id,
+                    message,
+                    delay.as_millis()
+                );
+            }
+        }
+        drop(self.lease.take());
+        drop(self.work.take());
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+        notify_queue_head(&self.slot);
+    }
+
+    fn run(&mut self) {
+        let engine = Arc::clone(&self.engine);
+        let residency = loop {
+            if engine.is_shutting_down() {
+                self.release_reservation();
+                return;
+            }
+            match engine.residency_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    eprintln!("dlengine: recovered poisoned residency lock");
+                    break p.into_inner();
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let target = {
+            let inner = lock(&self.slot.inner);
+            if inner.replicas_loading == 0
+                || !self.still_current(&inner)
+                || self.engine.is_shutting_down()
+                || inner.replicas.len() >= self.engine.policy.max_replicas
+            {
+                drop(inner);
+                drop(residency);
+                self.release_reservation();
+                return;
+            }
+            let need_vram = inner.vram_bytes.max(self.vram_bytes);
+            if let Some(ord) = self.device.ordinal {
+                let committed = *lock(&self.engine.device_committed).get(&ord).unwrap_or(&0);
+                let info = crate::runtime::cuda_device_info(ord);
+                let budget = info.map(|i| self.engine.policy.device_budget(i.total_bytes)).unwrap_or(0);
+                let remaining = budget.saturating_sub(committed);
+                if remaining < need_vram {
+                    drop(inner);
+                    drop(residency);
+                    self.release_reservation();
+                    return;
+                }
+                LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining) }
+            } else {
+                LoadTarget::Cpu
+            }
+        };
+        let backend = match self.engine.load_backend(&self.slot, &target) {
+            Ok(b) => b,
+            Err(LoadFail::Terminal(reason, message)) => {
+                drop(residency);
+                self.finish_terminal_failure(reason, message);
+                return;
+            }
+            Err(LoadFail::Transient(message) | LoadFail::CudaInit(message)) => {
+                drop(residency);
+                self.finish_failure(message);
+                return;
+            }
+        };
+        let vram = backend_vram_estimate(&self.slot, backend.device_info());
+        let replica = Replica::new(backend);
+        *lock(&replica.idle_since) = Some(Instant::now());
+        let mut inner = lock(&self.slot.inner);
+        let publishable = inner.replicas_loading > 0
+            && self.still_current(&inner)
+            && !self.engine.is_shutting_down()
+            && inner.replicas.len() < self.engine.policy.max_replicas
+            && inner.replicas.try_reserve(1).is_ok();
+        if !publishable {
+            drop(inner);
+            drop(residency);
+            drop(replica);
+            self.release_reservation();
+            return;
+        }
+        if let Some(ord) = self.device.ordinal {
+            let mut committed = lock(&self.engine.device_committed);
+            *committed.entry(ord).or_insert(0) += vram;
+        }
+        inner.vram_bytes = vram;
+        inner.replica_failures = 0;
+        inner.replica_retry_at = None;
+        inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+        inner.replicas.push(replica);
+        self.released = true;
+        let lease = self.lease.take();
+        let work = self.work.take();
+        drop(inner);
+        drop(residency);
+        drop(lease);
+        drop(work);
+        self.engine.cleanup_unloaded_if_idle(&self.slot);
+        notify_queue_head(&self.slot);
+    }
+}
+
+impl Drop for ReplicaExpansion {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release_reservation();
+        }
+    }
+}
 
 impl Engine {
     /// Lease the registered slot for `model_id`: the registration snapshot a request executes
@@ -49,6 +274,13 @@ impl Engine {
                     format!("model `{model_id}` failed: {message}"),
                 ));
             }
+            if inner.unloaded {
+                return Err(CErr::path(
+                    Code::ModelNotLoaded,
+                    "model_id",
+                    format!("model `{model_id}` is not loaded"),
+                ));
+            }
             slot.in_flight.fetch_add(1, Ordering::SeqCst);
         }
         drop(models);
@@ -58,7 +290,9 @@ impl Engine {
     /// LRU rule (§6): a model with any in-flight request (including requests waiting for
     /// automatic readiness and accepted `Submit` requests) must never be evicted.
     pub(crate) fn slot_evictable(slot: &ModelSlot, inner: &SlotInner) -> bool {
-        !inner.unloaded && slot.in_flight.load(Ordering::SeqCst) == 0
+        !inner.unloaded
+            && inner.replicas_loading == 0
+            && slot.in_flight.load(Ordering::SeqCst) == 0
     }
 
     /// Ensure a model slot is loaded and warmed (primary replica only). The attempt that fails
@@ -271,122 +505,97 @@ impl Engine {
         slot.notify_waiters();
     }
 
-    /// Whether another replica may be added for `slot` (count limit and VRAM budget).
-    pub(crate) fn can_add_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> bool {
-        let inner = lock(&slot.inner);
-        if !inner.state.is_ready() || inner.replicas_loading > 0 {
-            return false;
-        }
-        if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
-            return false;
-        }
-        if inner.replicas.len() >= self.policy.max_replicas {
-            return false;
-        }
-        let Some(device) = &inner.device else { return false };
-        let Some(ordinal) = device.ordinal else {
-            // CPU model: no VRAM budget to check.
-            return true;
-        };
-        let committed = *lock(&self.device_committed).get(&ordinal).unwrap_or(&0);
-        let info = crate::runtime::cuda_device_info(ordinal);
-        let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
-        budget.saturating_sub(committed) >= inner.vram_bytes
-    }
-
-    /// Add one replica to `slot` (synchronously, under `residency_lock`). Returns `None` when
-    /// the slot was unloaded, evicted, or the budget no longer allows another replica.
-    pub(crate) fn add_replica(
+    /// Reserve one on-demand replica expansion while `slot.inner` is held. Only the queue head
+    /// calls this; the reservation owns the loading count, a slot lease and a work guard until
+    /// the background worker publishes or releases it.
+    pub(crate) fn reserve_replica_locked(
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
-        cancel: Option<&CancelToken>,
-        deadline: Option<Instant>,
-    ) -> CResult<Option<Arc<Replica>>> {
-        let _residency = self.acquire_residency(cancel, deadline)?;
-        let (ordinal, target) = {
-            let mut inner = lock(&slot.inner);
-            if !inner.state.is_ready() || inner.unloaded {
-                return Ok(None);
-            }
-            if inner.replicas.len() >= self.policy.max_replicas || inner.replicas_loading > 0 {
-                return Ok(None);
-            }
-            if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
-                return Ok(None);
-            }
-            let Some(device) = inner.device.as_ref() else { return Ok(None) };
-            let ordinal = device.ordinal;
-            let target = if let Some(ord) = ordinal {
-                let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
-                let info = crate::runtime::cuda_device_info(ord);
-                let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
-                let remaining = budget.saturating_sub(committed);
-                if remaining < inner.vram_bytes {
-                    return Ok(None);
-                }
-                LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining) }
-            } else {
-                LoadTarget::Cpu
-            };
-            inner.replicas_loading += 1;
-            (ordinal, target)
-        };
-        let result = self.load_backend(slot, &target);
-        let mut inner = lock(&slot.inner);
-        inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
-        // A session loaded on the old file must never be published after its model was
-        // unloaded, evicted, or replaced while loading.
-        if !inner.state.is_ready() || inner.unloaded || inner.device.as_ref().and_then(|d| d.ordinal) != ordinal {
-            drop(inner);
-            slot.notify_waiters();
-            return Ok(None);
+        inner: &mut SlotInner,
+    ) -> Option<ReplicaExpansion> {
+        if !inner.state.is_ready()
+            || inner.unloaded
+            || inner.cleaned
+            || inner.replicas_loading > 0
+            || self.is_shutting_down()
+        {
+            return None;
         }
-        match result {
-            Ok(backend) => {
-                if let Some(ord) = ordinal {
-                    *lock(&self.device_committed).entry(ord).or_insert(0) += inner.vram_bytes;
+        if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        if inner.replicas.len() >= self.policy.max_replicas {
+            return None;
+        }
+        let device = inner.device.clone()?;
+        if let Some(ord) = device.ordinal {
+            let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
+            let info = crate::runtime::cuda_device_info(ord);
+            let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
+            if budget.saturating_sub(committed) < inner.vram_bytes {
+                return None;
+            }
+        }
+        let generation = inner.generation;
+        let vram_bytes = inner.vram_bytes;
+        inner.replicas_loading += 1;
+        inner.replica_retry_at = None;
+        // Increment while `slot.inner` is held so unload either observes the lease or is seen
+        // as unloaded by the check above.
+        slot.in_flight.fetch_add(1, Ordering::SeqCst);
+        let lease = SlotLease { engine: Arc::clone(self), slot: Arc::clone(slot) };
+        let work = self.begin_work();
+        Some(ReplicaExpansion {
+            engine: Arc::clone(self),
+            slot: Arc::clone(slot),
+            device,
+            vram_bytes,
+            generation,
+            lease: Some(lease),
+            work: Some(work),
+            released: false,
+        })
+    }
+
+    /// Dispatch a reserved expansion to the engine's lazy background worker. The worker does not
+    /// depend on the triggering request's runtime, cancellation or deadline.
+    pub(crate) fn dispatch_replica_expansion(self: &Arc<Self>, mut expansion: ReplicaExpansion) {
+        let tx = {
+            let mut guard = lock(&self.replica_worker);
+            if let Some(tx) = guard.as_ref() {
+                tx.clone()
+            } else {
+                let (tx, rx) = std::sync::mpsc::channel::<ReplicaExpansion>();
+                let spawned = std::thread::Builder::new()
+                    .name("dlengine-replica".to_string())
+                    .spawn(move || {
+                        while let Ok(mut expansion) = rx.recv() {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                expansion.run();
+                            }));
+                            if result.is_err() {
+                                expansion.finish_failure("replica expansion panicked".to_string());
+                            }
+                        }
+                    });
+                match spawned {
+                    Ok(_) => {
+                        *guard = Some(tx.clone());
+                        tx
+                    }
+                    Err(e) => {
+                        eprintln!("dlengine: cannot start replica expansion worker: {e}");
+                        drop(guard);
+                        expansion.finish_failure(format!("cannot start replica expansion worker: {e}"));
+                        return;
+                    }
                 }
-                inner.replica_failures = 0;
-                inner.replica_retry_at = None;
-                let replica = Replica::new(backend);
-                // Publish the expanding caller's session as already claimed.
-                replica.busy.store(true, Ordering::SeqCst);
-                inner.replicas.push(replica.clone());
-                drop(inner);
-                slot.notify_waiters();
-                Ok(Some(replica))
             }
-            Err(LoadFail::Terminal(reason, msg)) => {
-                inner.state = ModelState::Error { reason, message: msg.clone() };
-                // Busy sessions retain their VRAM charge until their guard is released.
-                // Guard release and this snapshot serialize on slot.inner.
-                let idle: Vec<_> = inner.replicas.iter().filter(|r| !r.busy.load(Ordering::SeqCst)).cloned().collect();
-                drop(inner);
-                slot.notify_waiters();
-                Self::persist_error_state(self, slot, reason, &msg);
-                for replica in idle {
-                    self.discard_replica(slot, replica);
-                }
-                Err(CErr::new(Code::ModelFailed, msg))
-            }
-            Err(LoadFail::Transient(e) | LoadFail::CudaInit(e)) => {
-                // Expansion failed (e.g. out of memory): keep the existing replicas serving and
-                // let this request wait for one of them instead of failing. Retry after an
-                // exponential backoff (capped) rather than giving up permanently.
-                let failures = inner.replica_failures.saturating_add(1);
-                let delay = replica_backoff_delay(failures);
-                inner.replica_failures = failures;
-                inner.replica_retry_at = Some(Instant::now() + delay);
-                eprintln!(
-                    "dlengine: cannot add replica for model `{}`: {} (retry in {} ms)",
-                    slot.model_id,
-                    e,
-                    delay.as_millis()
-                );
-                drop(inner);
-                slot.notify_waiters();
-                Ok(None)
-            }
+        };
+        if let Err(e) = tx.send(expansion) {
+            let mut expansion = e.0;
+            *lock(&self.replica_worker) = None;
+            expansion.finish_failure("replica expansion worker stopped".to_string());
         }
     }
 
