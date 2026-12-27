@@ -17,7 +17,7 @@ use super::{
     MAX_EVENT_WAIT, MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
     ModelSlot, ModelState,
-    Replica, SlotInner, SlotLease,
+    Replica, SlotInner, SlotLease, VerifiedOnnx,
     check_wait_abort, lock, process_start, read_lock,
     replica_backoff_delay, replica_idle_expired, wait_budget,
 };
@@ -230,10 +230,8 @@ impl Engine {
         }
     }
 
-    /// Remove a replica whose backend panicked from the pool and release its VRAM accounting.
-    /// When it was the last replica the slot returns to `IDLE`, so the next request loads a
-    /// fresh primary replica instead of waiting for a session that can never serve again.
-    pub(crate) fn discard_unhealthy_replica(&self, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
+    /// Retire a failed or invalidated session without clearing a terminal model error.
+    pub(crate) fn discard_replica(&self, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
         let (vram, ordinal, remaining) = {
             let mut inner = lock(&slot.inner);
             let Some(pos) = inner.replicas.iter().position(|r| Arc::ptr_eq(r, &replica)) else {
@@ -243,7 +241,9 @@ impl Engine {
             let ordinal = inner.device.as_ref().and_then(|d| d.ordinal);
             inner.replicas.remove(pos);
             if inner.replicas.is_empty() {
-                inner.state = ModelState::Idle;
+                if inner.state.is_ready() {
+                    inner.state = ModelState::Idle;
+                }
                 inner.vram_bytes = 0;
                 inner.device = None;
                 inner.replica_failures = 0;
@@ -251,7 +251,7 @@ impl Engine {
             }
             (vram, ordinal, inner.replicas.len())
         };
-        // Dropping the last reference destroys the poisoned backend session; release VRAM
+        // Dropping the last reference destroys the backend session; release VRAM
         // accounting and synchronize the device only after that.
         drop(replica);
         if let Some(ord) = ordinal {
@@ -303,7 +303,7 @@ impl Engine {
         deadline: Option<Instant>,
     ) -> CResult<Option<Arc<Replica>>> {
         let _residency = self.acquire_residency(cancel, deadline)?;
-        let (ordinal, device, need_vram) = {
+        let (ordinal, target) = {
             let mut inner = lock(&slot.inner);
             if !inner.state.is_ready() || inner.unloaded {
                 return Ok(None);
@@ -314,55 +314,62 @@ impl Engine {
             if inner.replica_retry_at.is_some_and(|at| Instant::now() < at) {
                 return Ok(None);
             }
-            let Some(device) = inner.device.clone() else { return Ok(None) };
+            let Some(device) = inner.device.as_ref() else { return Ok(None) };
             let ordinal = device.ordinal;
-            if let Some(ord) = ordinal {
+            let target = if let Some(ord) = ordinal {
                 let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
                 let info = crate::runtime::cuda_device_info(ord);
                 let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
-                if budget.saturating_sub(committed) < inner.vram_bytes {
+                let remaining = budget.saturating_sub(committed);
+                if remaining < inner.vram_bytes {
                     return Ok(None);
                 }
-            }
+                LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining) }
+            } else {
+                LoadTarget::Cpu
+            };
             inner.replicas_loading += 1;
-            (ordinal, device, inner.vram_bytes)
+            (ordinal, target)
         };
-        let result = if let Some(ord) = ordinal {
-            let committed = *lock(&self.device_committed).get(&ord).unwrap_or(&0);
-            let info = crate::runtime::cuda_device_info(ord);
-            let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
-            let remaining = budget.saturating_sub(committed);
-            let target = LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining.max(need_vram)) };
-            self.load_backend(slot, &target).map_err(|msg| CErr::new(Code::EngineUnavailable, msg))
-        } else {
-            self.load_backend(slot, &LoadTarget::Cpu).map_err(|msg| CErr::new(Code::EngineUnavailable, msg))
-        };
+        let result = self.load_backend(slot, &target);
         let mut inner = lock(&slot.inner);
         inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
+        // A session loaded on the old file must never be published after its model was
+        // unloaded, evicted, or replaced while loading.
+        if !inner.state.is_ready() || inner.unloaded || inner.device.as_ref().and_then(|d| d.ordinal) != ordinal {
+            drop(inner);
+            slot.notify_waiters();
+            return Ok(None);
+        }
         match result {
             Ok(backend) => {
-                if !inner.state.is_ready()
-                    || inner.unloaded
-                    || inner.device.as_ref().and_then(|d| d.ordinal) != device.ordinal
-                {
-                    // Slot was evicted or unloaded while we loaded; drop the backend.
-                    slot.notify_waiters();
-                    return Ok(None);
-                }
-                let vram = backend_vram_estimate(slot, backend.device_info());
                 if let Some(ord) = ordinal {
-                    let mut committed = lock(&self.device_committed);
-                    *committed.entry(ord).or_insert(0) += vram;
+                    *lock(&self.device_committed).entry(ord).or_insert(0) += inner.vram_bytes;
                 }
-                inner.vram_bytes = vram;
                 inner.replica_failures = 0;
                 inner.replica_retry_at = None;
                 let replica = Replica::new(backend);
+                // Publish the expanding caller's session as already claimed.
+                replica.busy.store(true, Ordering::SeqCst);
                 inner.replicas.push(replica.clone());
+                drop(inner);
                 slot.notify_waiters();
                 Ok(Some(replica))
             }
-            Err(e) => {
+            Err(LoadFail::Terminal(reason, msg)) => {
+                inner.state = ModelState::Error { reason, message: msg.clone() };
+                // Busy sessions retain their VRAM charge until their guard is released.
+                // Guard release and this snapshot serialize on slot.inner.
+                let idle: Vec<_> = inner.replicas.iter().filter(|r| !r.busy.load(Ordering::SeqCst)).cloned().collect();
+                drop(inner);
+                slot.notify_waiters();
+                Self::persist_error_state(self, slot, reason, &msg);
+                for replica in idle {
+                    self.discard_replica(slot, replica);
+                }
+                Err(CErr::new(Code::ModelFailed, msg))
+            }
+            Err(LoadFail::Transient(e) | LoadFail::CudaInit(e)) => {
                 // Expansion failed (e.g. out of memory): keep the existing replicas serving and
                 // let this request wait for one of them instead of failing. Retry after an
                 // exponential backoff (capped) rather than giving up permanently.
@@ -373,9 +380,10 @@ impl Engine {
                 eprintln!(
                     "dlengine: cannot add replica for model `{}`: {} (retry in {} ms)",
                     slot.model_id,
-                    e.message,
+                    e,
                     delay.as_millis()
                 );
+                drop(inner);
                 slot.notify_waiters();
                 Ok(None)
             }
@@ -543,29 +551,10 @@ impl Engine {
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
     ) -> Result<(Vec<Backend>, crate::runtime::BackendDevice, u64), LoadFail> {
-        // Re-verify stored private copy identity (load review, §2.1). Startup restore already
-        // streamed the file through SHA-256; skip the second full read while the file on disk
-        // still matches the verified size/mtime identity. Otherwise stream the file through
+        // Re-verify stored private copy identity (load review, §2.1). An unchanged file reuses
+        // the recorded verified identity without reading it; otherwise stream the file through
         // SHA-256 and decode only the graph metadata (weight payloads are not copied).
-        let stamp = ModelSlot::onnx_stamp(&slot.onnx_path);
-        if !stamp.as_ref().is_some_and(|s| slot.is_onnx_verified(s)) {
-            let parsed = crate::onnx_check::parse_onnx_file_with_sha256(&slot.onnx_path, &slot.manifest)
-                .map_err(|e| {
-                    LoadFail::Terminal(
-                        pb::ModelFailureReason::Package,
-                        format!("cannot read stored model.onnx: {e}"),
-                    )
-                })?;
-            if parsed.sha256 != slot.sha256 {
-                return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
-            }
-            if let Err(e) = parsed.graph {
-                return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
-            }
-            if let Some(stamp) = stamp {
-                slot.mark_onnx_verified(stamp);
-            }
-        }
+        Self::verify_stored_onnx(slot)?;
 
         let candidates = self.device_request.cuda_candidates();
         if candidates.is_empty() {
@@ -581,42 +570,44 @@ impl Engine {
         let mut errors: Vec<String> = Vec::new();
         let mut last_cuda_error: Option<(usize, String)> = None;
         loop {
-            let chosen = loop {
-                let mut best: Option<(usize, u64)> = None;
-                errors.clear();
-                for ordinal in &remaining_candidates {
-                    let Some(info) = crate::runtime::cuda_device_info(*ordinal) else {
-                        errors.push(format!("cuda:{ordinal}: device not found"));
-                        continue;
-                    };
-                    let budget = self.policy.device_budget(info.total_bytes);
-                    let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
-                    let remaining = budget.saturating_sub(committed);
-                    let free_ok = info
-                        .free_bytes
-                        .is_none_or(|free| free >= estimate.saturating_add(CUDA_VRAM_RESERVE_BYTES));
-                    if remaining >= estimate && free_ok {
-                        if best.is_none_or(|(_, best_rem)| remaining > best_rem) {
-                            best = Some((*ordinal, remaining));
-                        }
-                    } else {
-                        errors.push(format!(
-                            "cuda:{ordinal}: insufficient VRAM (need {estimate}, \
-                             remaining budget {remaining}, free {:?})",
-                            info.free_bytes
-                        ));
+            // One placement round: a candidate must satisfy both the booked budget and the
+            // device's known free memory. Pick the allowed CUDA device with the most remaining
+            // budget; if session creation later fails on it, retry the remaining allowed
+            // devices before falling back to CPU.
+            let mut best: Option<(usize, u64)> = None;
+            errors.clear();
+            for ordinal in &remaining_candidates {
+                let Some(info) = crate::runtime::cuda_device_info(*ordinal) else {
+                    errors.push(format!("cuda:{ordinal}: device not found"));
+                    continue;
+                };
+                let budget = self.policy.device_budget(info.total_bytes);
+                let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
+                let remaining = budget.saturating_sub(committed);
+                let free_ok = info
+                    .free_bytes
+                    .is_none_or(|free| free >= estimate.saturating_add(CUDA_VRAM_RESERVE_BYTES));
+                if remaining >= estimate && free_ok {
+                    if best.is_none_or(|(_, best_rem)| remaining > best_rem) {
+                        best = Some((*ordinal, remaining));
                     }
+                } else {
+                    errors.push(format!(
+                        "cuda:{ordinal}: insufficient VRAM (need {estimate}, \
+                         remaining budget {remaining}, free {:?})",
+                        info.free_bytes
+                    ));
                 }
-                if let Some((ordinal, remaining)) = best {
-                    break Some((ordinal, remaining));
-                }
-                // Try evicting LRU models on the allowed devices to make room.
-                if self.evict_for_vram(&remaining_candidates, estimate) {
+            }
+            let Some((ordinal, remaining)) = best else {
+                // No device satisfies placement: try evicting one LRU idle model on the allowed
+                // devices. Continue only when eviction actually released resources; the booked
+                // budget alone is not progress (it cannot change free_bytes or the candidate set).
+                if self.evict_for_vram(&remaining_candidates) {
                     continue;
                 }
-                break None;
+                break;
             };
-            let Some((ordinal, remaining)) = chosen else { break };
             self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
             let target = LoadTarget::Cuda { ordinal, vram_limit: Some(remaining.max(estimate)) };
             match self.build_primary(slot, &target) {
@@ -697,19 +688,55 @@ impl Engine {
         Ok((backends, device, vram))
     }
 
+    /// Reuse the verified identity unless the file changed. Never cache a stamp observed
+    /// across a concurrent replacement, or treat a temporary read failure as corruption.
+    fn verify_stored_onnx(slot: &ModelSlot) -> Result<Option<VerifiedOnnx>, LoadFail> {
+        let stamp = ModelSlot::onnx_stamp(&slot.onnx_path);
+        if stamp.as_ref().is_some_and(|s| s.mtime.is_some() && slot.is_onnx_verified(s)) {
+            return Ok(stamp);
+        }
+        let parsed = crate::onnx_check::parse_onnx_file_with_sha256(&slot.onnx_path, &slot.manifest)
+            .map_err(|e| {
+                let msg = format!("cannot read stored model.onnx: {e}");
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    LoadFail::Terminal(pb::ModelFailureReason::Package, msg)
+                } else {
+                    LoadFail::Transient(msg)
+                }
+            })?;
+        if ModelSlot::onnx_stamp(&slot.onnx_path) != stamp {
+            return Err(LoadFail::Transient("stored model.onnx changed during verification".into()));
+        }
+        if parsed.sha256 != slot.sha256 {
+            return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, "model.sha256 mismatch on load".into()));
+        }
+        if let Err(e) = parsed.graph {
+            return Err(LoadFail::Terminal(pb::ModelFailureReason::Package, e.message));
+        }
+        if let Some(stamp) = stamp {
+            slot.mark_onnx_verified(stamp.clone());
+            return Ok(Some(stamp));
+        }
+        Ok(None)
+    }
+
     /// Load + warm a backend session on `target` (replica expansion).
     pub(crate) fn load_backend(
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
         target: &LoadTarget,
-    ) -> Result<Backend, String> {
-        let mut backend =
-            Backend::load_unwarmed(&slot.onnx_path, target, slot.graph.all_static()).map_err(|(_, msg)| msg)?;
+    ) -> Result<Backend, LoadFail> {
+        let verified = Self::verify_stored_onnx(slot)?;
+        let mut backend = Backend::load_unwarmed(&slot.onnx_path, target, slot.graph.all_static())
+            .map_err(|(_, msg)| LoadFail::Transient(msg))?;
         let (h, w) = (
             slot.manifest.profile_data.input.height as usize,
             slot.manifest.profile_data.input.width as usize,
         );
-        backend.warmup(h, w, 1)?;
+        backend.warmup(h, w, 1).map_err(LoadFail::Transient)?;
+        if verified.is_none() || ModelSlot::onnx_stamp(&slot.onnx_path) != verified {
+            return Err(LoadFail::Transient("stored model.onnx changed during replica load".into()));
+        }
         Ok(backend)
     }
 
@@ -746,44 +773,33 @@ impl Engine {
         }
     }
 
-    /// Evict LRU idle models on `devices` until `need` bytes of budget are free. Returns true
-    /// once the budget is sufficient (or eviction made progress).
-    pub(crate) fn evict_for_vram(&self, devices: &[usize], need: u64) -> bool {
-        let mut freed_any = false;
-        loop {
-            let mut best: Option<(usize, u64, Arc<ModelSlot>)> = None;
-            for ordinal in devices {
-                let committed = *lock(&self.device_committed).get(ordinal).unwrap_or(&0);
-                let info = crate::runtime::cuda_device_info(*ordinal);
-                let budget = info.map(|i| self.policy.device_budget(i.total_bytes)).unwrap_or(0);
-                if budget.saturating_sub(committed) >= need {
-                    return true;
+    /// Evict one LRU idle model on `devices` to make room for a load. Returns true only when a
+    /// resident model was actually evicted (its replicas and accounting released); false when
+    /// no evictable model remains or the victim could not be evicted. Callers re-evaluate
+    /// placement after each successful eviction; booked budget alone is not progress.
+    fn evict_for_vram(&self, devices: &[usize]) -> bool {
+        let mut best: Option<(usize, u64, Arc<ModelSlot>)> = None;
+        for ordinal in devices {
+            let models = read_lock(&self.models);
+            for s in models.values() {
+                let inner = lock(&s.inner);
+                if !inner.state.is_ready() || inner.unloaded {
+                    continue;
                 }
-                let models = read_lock(&self.models);
-                for s in models.values() {
-                    let inner = lock(&s.inner);
-                    if !inner.state.is_ready() || inner.unloaded {
-                        continue;
-                    }
-                    if inner.device.as_ref().and_then(|d| d.ordinal) != Some(*ordinal) {
-                        continue;
-                    }
-                    if !Self::slot_evictable(s, &inner) {
-                        continue;
-                    }
-                    let last_used = s.last_used.load(Ordering::Relaxed);
-                    if best.as_ref().is_none_or(|(_, t, _)| last_used < *t) {
-                        best = Some((*ordinal, last_used, s.clone()));
-                    }
+                if inner.device.as_ref().and_then(|d| d.ordinal) != Some(*ordinal) {
+                    continue;
                 }
-            }
-            let Some((ordinal, _, victim)) = best else { return freed_any };
-            if self.evict_slot(&victim, ordinal) {
-                freed_any = true;
-            } else {
-                return freed_any;
+                if !Self::slot_evictable(s, &inner) {
+                    continue;
+                }
+                let last_used = s.last_used.load(Ordering::Relaxed);
+                if best.as_ref().is_none_or(|(_, t, _)| last_used < *t) {
+                    best = Some((*ordinal, last_used, s.clone()));
+                }
             }
         }
+        let Some((ordinal, _, victim)) = best else { return false };
+        self.evict_slot(&victim, ordinal)
     }
 
     /// Evict the LRU idle model other than `current`.

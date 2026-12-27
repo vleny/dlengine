@@ -1,5 +1,6 @@
 //! Engine request preparation: validation, payload decoding and shm handling.
 
+use crate::alloc::BudgetPermit;
 use crate::decode::{self, Params as DecodeParams};
 use crate::imaging::{self, ImgFormat};
 use crate::manifest::{validate_input_size, ColorFormat, InputSize, InputSpec};
@@ -39,6 +40,9 @@ pub struct PreparedRequest {
     pub params: DecodeParams,
     pub items: Vec<PreparedItem>,
     pub input_size: InputSize,
+    /// Decode-budget reservations backing decoded pixel buffers in `items`. Declared after
+    /// `items` so pixels are freed before their reservations are released on drop.
+    _decode_permits: Vec<BudgetPermit>,
 }
 
 /// Effective input size for a request: explicit `input_size` validated against the model
@@ -503,6 +507,7 @@ pub fn prepare_bound(
     }
 
     let mut lease = ShmLease::empty(engine.clone());
+    let mut decode_permits = Vec::with_capacity(decoded_ok.len());
     let mut out_items: Vec<PreparedItem> = Vec::with_capacity(checked.len());
     if !shm_refs.is_empty() {
         let mut reg = lock(&engine.shm);
@@ -553,6 +558,7 @@ pub fn prepare_bound(
                     let Some(d) = decoded_ok.remove(&idx) else {
                         return Err(CErr::input_item(idx as u32, "decoded item missing"));
                     };
+                    decode_permits.push(d.permit);
                     out_items.push(PreparedItem {
                         orig_w: c.orig_w,
                         orig_h: c.orig_h,
@@ -592,6 +598,7 @@ pub fn prepare_bound(
                     let Some(d) = decoded_ok.remove(&idx) else {
                         return Err(CErr::input_item(idx as u32, "decoded item missing"));
                     };
+                    decode_permits.push(d.permit);
                     out_items.push(PreparedItem {
                         orig_w: c.orig_w,
                         orig_h: c.orig_h,
@@ -604,7 +611,13 @@ pub fn prepare_bound(
         }
     }
     Ok((
-        PreparedRequest { model: slot.clone(), params, items: out_items, input_size },
+        PreparedRequest {
+            model: slot.clone(),
+            params,
+            items: out_items,
+            input_size,
+            _decode_permits: decode_permits,
+        },
         lease,
     ))
 }
