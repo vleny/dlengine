@@ -5,6 +5,7 @@ use crate::pb;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use super::execute::{decode_item, parallel_map_slots, preprocess_item};
 use super::{
     Backend, CancelToken, Engine, MAX_EVENT_WAIT, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot,
     PreparedRequest, WaiterEvent,
@@ -133,6 +134,49 @@ struct BatchMember {
     preprocess_ns: u64,
     /// True once a result (or error) was delivered or the member was removed from the batch.
     delivered: bool,
+}
+
+/// The tensor index stays fixed even when preprocessing leaves a hole in the batch.
+struct BatchItem {
+    member: usize,
+    local: usize,
+    batch: usize,
+}
+
+struct Timed<T> {
+    start: Instant,
+    end: Instant,
+    result: CResult<T>,
+}
+
+/// Catch inside the worker so a panic cannot skip the next request in its chunk.
+fn batch_stage<T>(model_id: &str, request_id: &str, stage: u8, f: impl FnOnce() -> CResult<T>) -> Timed<T> {
+    let start = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage_guard(model_id, request_id, stage, f)))
+        .unwrap_or_else(|_| {
+            let message = if stage == STAGE_PREPROCESS { "preprocessing panicked" } else { "postprocessing panicked" };
+            Err(CErr::new(Code::EngineUnavailable, message))
+        });
+    Timed { start, end: Instant::now(), result }
+}
+
+/// Consume one member's slots in local order. Parallel durations overlap, so use their span.
+fn collect_stage<T>(slots: &mut [Option<Timed<T>>]) -> CResult<(Vec<T>, u64)> {
+    let missing = || CErr::new(Code::EngineUnavailable, "missing batch item result");
+    let mut start = None;
+    let mut end: Option<Instant> = None;
+    let mut values = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let item = slot.take().ok_or_else(missing)?;
+        start = Some(start.map_or(item.start, |s: Instant| s.min(item.start)));
+        end = Some(end.map_or(item.end, |e| e.max(item.end)));
+        values.push(item.result?);
+    }
+    let ns = match (start, end) {
+        (Some(s), Some(e)) => e.saturating_duration_since(s).as_nanos() as u64,
+        _ => 0,
+    };
+    Ok((values, ns))
 }
 
 /// Owns the claimed members of a batch. If the leader thread unwinds (panic) before delivering
@@ -846,58 +890,71 @@ impl Engine {
             .map(|m| m.offset + m.request.items.len())
             .max()
             .unwrap_or(0);
-
-        // Preprocess each member's items into its slice of the merged tensor. A preprocessing
-        // error or panic fails only that member.
-        for idx in 0..delivery.members.len() {
-            if delivery.members[idx].delivered {
-                continue;
-            }
-            let m = &mut delivery.members[idx];
-            let n = m.request.items.len();
-            let off = m.offset;
-            let rid = m.entry.request_id.clone();
-            let t0 = Instant::now();
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                stage_guard(&slot.model_id, &rid, STAGE_PREPROCESS, || {
-                    preprocess_batch(
-                        &m.request.items,
-                        &mut buf[off * per..(off + n) * per],
-                        per,
-                        target_w,
-                        target_h,
-                        dst_color,
-                        task,
-                        &rid,
-                    )
-                })
-            }));
-            m.preprocess_ns = t0.elapsed().as_nanos() as u64;
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    buf[off * per..(off + n) * per].fill(0.0);
-                    m.delivered = true;
-                    deliver_entry(&m.entry, Err(e));
-                }
-                Err(_) => {
-                    buf[off * per..(off + n) * per].fill(0.0);
-                    m.delivered = true;
-                    deliver_entry(
-                        &m.entry,
-                        Err(CErr::new(Code::EngineUnavailable, "preprocessing panicked")),
-                    );
-                }
-            }
-        }
-
-        let active: Vec<usize> = delivery
+        let workers = preprocess_workers(total_items);
+        let mut active: Vec<usize> = delivery
             .members
             .iter()
             .enumerate()
             .filter(|(_, m)| !m.delivered)
             .map(|(i, _)| i)
             .collect();
+        let mut work = Vec::new();
+        let mut pre = Vec::new();
+        if workers > 1 && active.len() > 1 && total_items > 0 {
+            work.reserve_exact(total_items);
+            for &member in &active {
+                let m = &delivery.members[member];
+                work.extend(
+                    (0..m.request.items.len()).map(|local| BatchItem { member, local, batch: m.offset + local }),
+                );
+            }
+            pre.resize_with(total_items, || None);
+            let chunk = total_items.div_ceil(workers);
+            let members = &delivery.members;
+            std::thread::scope(|scope| {
+                for ((jobs, region), slots) in work
+                    .chunks(chunk)
+                    .zip(buf.chunks_mut(chunk * per))
+                    .zip(pre.chunks_mut(chunk))
+                {
+                    scope.spawn(move || {
+                        for ((job, dst), out) in jobs.iter().zip(region.chunks_exact_mut(per)).zip(slots) {
+                            let m = &members[job.member];
+                            let rid = &m.entry.request_id;
+                            *out = Some(batch_stage(&slot.model_id, rid, STAGE_PREPROCESS, || {
+                                let item = &m.request.items[job.local];
+                                preprocess_item(item, dst, batch_size, dst_color, task, rid, job.local)
+                            }));
+                        }
+                    });
+                }
+            });
+        }
+
+        // No worker can still write to a failed member's region when we clear it.
+        for &idx in &active {
+            let m = &delivery.members[idx];
+            let off = m.offset;
+            let end = off + m.request.items.len();
+            let region = &mut buf[off * per..end * per];
+            let result = if work.is_empty() {
+                let rid = &m.entry.request_id;
+                let timed = batch_stage(&slot.model_id, rid, STAGE_PREPROCESS, || {
+                    preprocess_batch(&m.request.items, region, per, target_w, target_h, dst_color, task, rid)
+                });
+                timed.result.map(|()| timed.end.saturating_duration_since(timed.start).as_nanos() as u64)
+            } else {
+                collect_stage(&mut pre[off..end]).map(|(_, ns)| ns)
+            };
+            match result {
+                Ok(ns) => delivery.members[idx].preprocess_ns = ns,
+                Err(e) => {
+                    region.fill(0.0);
+                    delivery.deliver(idx, Err(e));
+                }
+            }
+        }
+        active.retain(|&idx| !delivery.members[idx].delivered);
         if active.is_empty() {
             return wait_entry_result(&delivery.leader_entry);
         }
@@ -935,72 +992,57 @@ impl Engine {
             }
         };
 
-        // Decode each member's slice of the shared outputs with its own DecodeParams. A
-        // postprocessing error, panic or oversized response fails only that member.
+        // Only the work queue shrinks. Each job still reads its original ORT output row.
+        work.retain(|job| !delivery.members[job.member].delivered);
+        let mut post = parallel_map_slots(work.len(), workers, |i| {
+            let job = &work[i];
+            let m = &delivery.members[job.member];
+            batch_stage(&slot.model_id, &m.entry.request_id, STAGE_POSTPROCESS, || {
+                decode_item(slot, &m.request.params, &mapped, job.batch, &m.request.items[job.local], batch_size)
+            })
+        });
+        let mut remaining = post.as_mut_slice();
         for idx in active {
-            let m = &mut delivery.members[idx];
-            if m.delivered {
-                continue;
-            }
-            let rid = m.entry.request_id.clone();
-            let n = m.request.items.len();
-            let off = m.offset;
-            let t0 = Instant::now();
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                stage_guard(&slot.model_id, &rid, STAGE_POSTPROCESS, || {
+            let m = &delivery.members[idx];
+            let decoded = if work.is_empty() {
+                let timed = batch_stage(&slot.model_id, &m.entry.request_id, STAGE_POSTPROCESS, || {
                     decode_items_offset(
                         slot,
                         &m.request.params,
                         &mapped,
                         &m.request.items,
-                        off,
+                        m.offset,
                         batch_size,
-                        preprocess_workers(n),
+                        workers,
                     )
-                })
-            }));
-            let post_ns = t0.elapsed().as_nanos() as u64;
-            match res {
-                Ok(Ok(items)) => {
-                    let pre_ns = m.preprocess_ns;
-                    let wait_ns = batch_start
-                        .saturating_duration_since(m.entry.start)
-                        .as_nanos() as u64;
-                    let total_ns = (batch_start.elapsed().as_nanos() as u64)
-                        .max(pre_ns.saturating_add(infer_ns).saturating_add(post_ns));
-                    let result = pb::InferResult {
-                        results: items,
-                        timing: Some(pb::InferTiming {
-                            total_ns,
-                            wait_ns,
-                            preprocess_ns: pre_ns,
-                            infer_ns,
-                            postprocess_ns: post_ns,
-                        }),
-                    };
-                    if prost::Message::encoded_len(&result) > MAX_RESPONSE_BYTES {
-                        m.delivered = true;
-                        deliver_entry(
-                            &m.entry,
-                            Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit")),
-                        );
-                    } else {
-                        m.delivered = true;
-                        deliver_entry(&m.entry, Ok(result));
-                    }
+                });
+                timed.result.map(|items| (items, timed.end.saturating_duration_since(timed.start).as_nanos() as u64))
+            } else {
+                let (slots, rest) = remaining.split_at_mut(m.request.items.len());
+                remaining = rest;
+                collect_stage(slots)
+            };
+            let result = decoded.and_then(|(results, post_ns)| {
+                let pre_ns = m.preprocess_ns;
+                let wait_ns = batch_start.saturating_duration_since(m.entry.start).as_nanos() as u64;
+                let total_ns = (batch_start.elapsed().as_nanos() as u64)
+                    .max(pre_ns.saturating_add(infer_ns).saturating_add(post_ns));
+                let result = pb::InferResult {
+                    results,
+                    timing: Some(pb::InferTiming {
+                        total_ns,
+                        wait_ns,
+                        preprocess_ns: pre_ns,
+                        infer_ns,
+                        postprocess_ns: post_ns,
+                    }),
+                };
+                if prost::Message::encoded_len(&result) > MAX_RESPONSE_BYTES {
+                    return Err(CErr::new(Code::EngineUnavailable, "response exceeds internal size limit"));
                 }
-                Ok(Err(e)) => {
-                    m.delivered = true;
-                    deliver_entry(&m.entry, Err(e));
-                }
-                Err(_) => {
-                    m.delivered = true;
-                    deliver_entry(
-                        &m.entry,
-                        Err(CErr::new(Code::EngineUnavailable, "postprocessing panicked")),
-                    );
-                }
-            }
+                Ok(result)
+            });
+            delivery.deliver(idx, result);
         }
         wait_entry_result(&delivery.leader_entry)
     }
