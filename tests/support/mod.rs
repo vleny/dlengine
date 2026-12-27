@@ -216,7 +216,7 @@ impl Drop for TestServer {
 // ---------------------------------------------------------------------------
 
 /// sha256 of the constant detection ONNX fixture (see `det_onnx`).
-pub const DET_SHA: &str = "0bebe0faccb7089ae9c8cb0d32884eebc9a4a9f306aae3c32bc36a7cfa67563c";
+pub const DET_SHA: &str = "30f2c168c1ed8a25d214c797f74f9d8d7f9f8bbbc1d18b64f41adef90c031172";
 
 /// A tiny valid ONNX detection model: a Constant node emitting output0 of
 /// shape [1, 6, A] with a symbolic anchor axis (two populated anchors with 4 box coords and
@@ -224,10 +224,10 @@ pub const DET_SHA: &str = "0bebe0faccb7089ae9c8cb0d32884eebc9a4a9f306aae3c32bc36
 /// to "cat" (score 0.9, bbox around 12..20) and "dog" (score 0.8, bbox around 44..52).
 pub fn det_onnx() -> Vec<u8> {
     let hex_str = concat!(
-        "08073aae010a6612076f7574707574302208436f6e7374616e742a510a0576616c75652a450801080608021001223000",
+        "08073ab0010a6612076f7574707574302208436f6e7374616e742a510a0576616c75652a450801080608021001223000",
         "008041000040420000804100004042000000410000004100000041000000416666663fcdcccc3dcdcccc3dcdcc4c3f42",
         "09636f6e73745f6f7574a001045a200a06696d6167657312160a14080112100a0208010a0208030a0208400a02084062",
-        "220a076f75747075743012170a15080112110a0208010a0208061207616e63686f727342040a00100c"
+        "240a076f75747075743012190a17080112130a0208010a0208060a091207616e63686f727342040a00100c"
     );
     (0..hex_str.len()).step_by(2).map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16).unwrap()).collect()
 }
