@@ -5,7 +5,7 @@ use crate::geom::{self, quad_iou_metrics, quad_metrics, LetterboxGeom, Quad, Qua
 use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
 use crate::manifest::InputSize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, TryReserveError};
 
 #[derive(Debug, Clone, Default)]
 pub struct Params {
@@ -139,32 +139,162 @@ fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_ob
     try_nms(cands, iou_threshold, max_det, agnostic, is_obb).expect("nms allocation failed")
 }
 
-fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
-    let n = cands.len();
-    let mut suppressed = crate::alloc::zeroed::<bool>(n).map_err(|_| oom())?;
-    let mut keep = Vec::new();
-    for i in 0..n {
-        if suppressed[i] {
-            continue;
+// Delay hashing for small or heavily suppressed inputs. Bound the auxiliary index independently
+// of max_det: each indexed box contributes at most NMS_MAX_CELLS entries, or one overflow entry.
+const NMS_BUCKET_AT: usize = 32;
+const NMS_GRID_AT: usize = 64;
+const NMS_INDEX_LIMIT: usize = 8192;
+const NMS_MAX_CELLS: u64 = 16;
+
+fn nms_bounds(c: &Cand) -> [f64; 4] {
+    match &c.quad_metrics {
+        Some(m) => [m.min_x, m.min_y, m.max_x, m.max_y],
+        None => c.bbox.map(f64::from),
+    }
+}
+
+#[derive(Default)]
+struct NmsGrid {
+    scale: [f64; 2],
+    cells: HashMap<(u16, u16), Vec<usize>>,
+    overflow: Vec<usize>,
+}
+
+impl NmsGrid {
+    // Estimate the two image extents independently from the retained prefix. Later boxes can
+    // extend beyond this initial 16 x 16 region; never scan the tail just to size the grid.
+    fn new(cands: &[Cand], kept: &[(usize, usize)]) -> Self {
+        let (mut width, mut height) = (1.0_f64, 1.0_f64);
+        for &(i, _) in kept {
+            let [_, _, x, y] = nms_bounds(&cands[i]);
+            width = width.max(x);
+            height = height.max(y);
         }
-        keep.push(i);
-        if keep.len() >= max_det {
-            break;
+        Self { scale: [16.0 / width, 16.0 / height], ..Self::default() }
+    }
+
+    fn coverage(&self, cand: &Cand) -> Option<impl Iterator<Item = (u16, u16)>> {
+        let [x1, y1, x2, y2] = nms_bounds(cand);
+        let [sx, sy] = self.scale;
+        let coords = [x1 * sx, y1 * sy, x2 * sx, y2 * sy];
+        if x1 > x2 || y1 > y2 || !coords.iter().all(|v| (0.0..=f64::from(u16::MAX)).contains(v)) {
+            return None;
         }
-        for j in (i + 1)..n {
-            if suppressed[j] || (!agnostic && cands[j].class_id != cands[i].class_id) {
-                continue;
+        // The same monotone projection on both closed endpoints includes even boundary contacts.
+        let [left, top, right, bottom] = coords.map(|v| v as u16);
+        if (u64::from(right - left) + 1) * (u64::from(bottom - top) + 1) > NMS_MAX_CELLS {
+            return None;
+        }
+        Some((top..=bottom).flat_map(move |y| (left..=right).map(move |x| (x, y))))
+    }
+
+    fn insert(&mut self, cand: &Cand, slot: usize) -> Result<(), TryReserveError> {
+        let Some(cells) = self.coverage(cand) else {
+            self.overflow.try_reserve(1)?;
+            self.overflow.push(slot);
+            return Ok(());
+        };
+        for cell in cells {
+            self.cells.try_reserve(1)?;
+            let slots = self.cells.entry(cell).or_default();
+            slots.try_reserve(1)?;
+            slots.push(slot);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct NmsBucket {
+    // Candidate index and last query index, for deduplication across cells.
+    kept: Vec<(usize, usize)>,
+    grid: Option<NmsGrid>,
+}
+
+impl NmsBucket {
+    fn insert(&mut self, cands: &[Cand], i: usize) -> Result<(), TryReserveError> {
+        self.kept.try_reserve(1)?;
+        self.kept.push((i, 0));
+        if let Some(grid) = &mut self.grid {
+            grid.insert(&cands[i], self.kept.len() - 1)?;
+        } else if self.kept.len() == NMS_GRID_AT && cands.len() - i > NMS_BUCKET_AT {
+            let mut grid = NmsGrid::new(cands, &self.kept);
+            for (slot, &(j, _)) in self.kept.iter().enumerate() {
+                grid.insert(&cands[j], slot)?;
             }
+            self.grid = Some(grid);
+        }
+        Ok(())
+    }
+
+    fn suppressed(&mut self, cand: &Cand, query: usize, suppresses: impl Fn(usize) -> bool) -> bool {
+        let covered = self.grid.as_ref().and_then(|grid| grid.coverage(cand).map(|cells| (grid, cells)));
+        let Some((grid, cells)) = covered else {
+            return self.kept.iter().any(|&(j, _)| suppresses(j));
+        };
+        let hits = cells.filter_map(|cell| grid.cells.get(&cell)).flatten();
+        for &slot in grid.overflow.iter().chain(hits) {
+            let (j, seen) = &mut self.kept[slot];
+            if *seen != query {
+                *seen = query;
+                if suppresses(*j) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
+    let mut keep = Vec::<usize>::new();
+    let mut buckets = HashMap::<usize, NmsBucket>::new();
+    let class = |c: &Cand| if agnostic { 0 } else { c.class_id };
+    // Only earlier survivors can suppress this candidate. Preserve the argument order of
+    // polygon clipping, which is not necessarily symmetric in floating-point arithmetic.
+    for (i, cand) in cands.iter().enumerate() {
+        let suppresses = |j: usize| {
+            let prev = &cands[j];
             let iou = if is_obb {
-                match (&cands[i].quad, &cands[i].quad_metrics, &cands[j].quad, &cands[j].quad_metrics) {
+                match (&prev.quad, &prev.quad_metrics, &cand.quad, &cand.quad_metrics) {
                     (Some(a), Some(ma), Some(b), Some(mb)) => quad_iou_metrics(a, ma, b, mb) as f32,
                     _ => 0.0,
                 }
             } else {
-                iou_xyxy(&cands[i].bbox, &cands[j].bbox)
+                iou_xyxy(&prev.bbox, &cand.bbox)
             };
-            if iou > iou_threshold {
-                suppressed[j] = true;
+            iou > iou_threshold
+        };
+        let suppressed = if buckets.is_empty() {
+            keep.iter().any(|&j| class(&cands[j]) == class(cand) && suppresses(j))
+        } else {
+            buckets.get_mut(&class(cand)).is_some_and(|bucket| bucket.suppressed(cand, i, suppresses))
+        };
+        if suppressed {
+            continue;
+        }
+        keep.try_reserve(1).map_err(|_| oom())?;
+        keep.push(i);
+        if keep.len() >= max_det || i + 1 == cands.len() {
+            break;
+        }
+
+        // A negative threshold can suppress even disjoint boxes. On allocation failure discard
+        // the whole optional index, including any partial insertion; keep is always complete.
+        let added = if !buckets.is_empty() {
+            std::slice::from_ref(&i)
+        } else if keep.len() == NMS_BUCKET_AT && iou_threshold >= 0.0 && cands.len() - i > NMS_BUCKET_AT {
+            keep.as_slice()
+        } else {
+            continue;
+        };
+        for &j in added {
+            if keep.len() > NMS_INDEX_LIMIT
+                || buckets.try_reserve(1).is_err()
+                || buckets.entry(class(&cands[j])).or_default().insert(cands, j).is_err()
+            {
+                buckets = HashMap::new();
+                break;
             }
         }
     }
@@ -563,14 +693,13 @@ impl BilinearTable {
         Ok(Self { key: (sw, sh, dw, dh, crop), xs, ys })
     }
 
-    /// Write output row `j` into `dst` (length >= xs.len()). Same arithmetic as the original
-    /// loop, so outputs are bit-identical.
+    /// Sample row `j` at global columns starting at `left`, writing a local interval.
     #[inline]
-    fn row(&self, src: &[f32], sw: usize, j: usize, dst: &mut [f32]) {
+    fn row(&self, src: &[f32], sw: usize, j: usize, left: usize, dst: &mut [f32]) {
         let (y0, y1, fy, omy) = self.ys[j];
         let row0 = y0 * sw;
         let row1 = y1 * sw;
-        for (i, &(x0, x1, fx, omx)) in self.xs.iter().enumerate() {
+        for (i, &(x0, x1, fx, omx)) in self.xs[left..left + dst.len()].iter().enumerate() {
             let p00 = src[row0 + x0];
             let p10 = src[row0 + x1];
             let p01 = src[row1 + x0];
@@ -707,52 +836,40 @@ fn with_bilinear_tables<R>(
 #[derive(Default)]
 struct SegScratch {
     logits: Vec<f32>,
-    canvas_rows: Vec<f32>,
-    /// Row generation marks; a row is valid for the current detection when its mark equals `gen`.
-    row_gen: Vec<u32>,
-    gen: u32,
+    canvas_rows: [Vec<f32>; 2],
+    stripe: Vec<u8>,
 }
 
 const SEG_SCRATCH_MAX_BYTES: usize = 16 << 20;
+const SEG_STRIPE_MAX_COLS: usize = 64;
+const SEG_STRIPE_MAX_BYTES: usize = 256 << 10;
 
 thread_local! {
     static SEG_SCRATCH: std::cell::RefCell<SegScratch> = std::cell::RefCell::new(SegScratch::default());
 }
 
-/// Resize a scratch buffer to `len` while keeping its existing capacity (input sizes may vary
-/// between requests). Newly added elements are zeroed; existing elements are left as-is.
-fn resize_scratch<T: Clone + Default>(buf: &mut Vec<T>, len: usize) -> Result<(), std::collections::TryReserveError> {
+/// Keep the high-water length: each used interval is overwritten before it is read.
+fn grow_scratch<T: Clone + Default>(buf: &mut Vec<T>, len: usize) -> CResult<()> {
     if buf.len() < len {
-        buf.try_reserve(len - buf.len())?;
+        buf.try_reserve_exact(len - buf.len()).map_err(|_| oom())?;
+        buf.resize(len, T::default());
     }
-    buf.resize(len, T::default());
     Ok(())
 }
 
 impl SegScratch {
-    /// Resize the buffers to the requested shapes. Existing buffers of the same length are
-    /// kept as-is: stale `logits` values are cleared per detection sub-rectangle and stale
-    /// `canvas_rows` are guarded by `row_gen`.
-    fn prepare(&mut self, proto_cells: usize, canvas_cells: usize, canvas_h: usize) -> CResult<()> {
-        resize_scratch(&mut self.logits, proto_cells).map_err(|_| oom())?;
-        resize_scratch(&mut self.canvas_rows, canvas_cells).map_err(|_| oom())?;
-        resize_scratch(&mut self.row_gen, canvas_h).map_err(|_| oom())?;
+    fn prepare(&mut self, span: usize, cols: usize, rows: usize) -> CResult<()> {
+        let pixels = cols.checked_mul(rows).filter(|&n| n <= SEG_STRIPE_MAX_BYTES).ok_or_else(oom)?;
+        grow_scratch(&mut self.stripe, pixels)?;
+        for row in &mut self.canvas_rows {
+            grow_scratch(row, span)?;
+        }
         Ok(())
     }
 
-}
-
-fn next_row_gen(gen: &mut u32, row_gen: &mut [u32]) -> u32 {
-    match gen.checked_add(1) {
-        Some(g) => {
-            *gen = g;
-            g
-        }
-        None => {
-            row_gen.fill(0);
-            *gen = 1;
-            1
-        }
+    fn retained_bytes(&self) -> usize {
+        let floats = self.logits.capacity() + self.canvas_rows[0].capacity() + self.canvas_rows[1].capacity();
+        floats * std::mem::size_of::<f32>() + self.stripe.capacity()
     }
 }
 
@@ -765,7 +882,6 @@ struct SegDecode<'a, 'b> {
     nm: usize,
     hm: usize,
     wm: usize,
-    canvas_w: usize,
     ow: usize,
     oh: usize,
     base: usize,
@@ -777,6 +893,64 @@ struct SegDecode<'a, 'b> {
 }
 
 impl SegDecode<'_, '_> {
+    fn encode_window(
+        &self,
+        scratch: &mut SegScratch,
+        b: [f32; 4],
+        xs: std::ops::Range<usize>,
+        ys: std::ops::Range<usize>,
+    ) -> CResult<Vec<u8>> {
+        let mut rle = geom::WindowRle::new(self.ow, self.oh);
+        // A stripe contains complete columns. If even one column exceeds the cap, emit
+        // consecutive fragments of that column before moving on to the next one.
+        let rows = ys.len().min(SEG_STRIPE_MAX_BYTES);
+        let cols = (SEG_STRIPE_MAX_BYTES / rows).min(SEG_STRIPE_MAX_COLS);
+        for start in (xs.start..xs.end).step_by(cols) {
+            let width = cols.min(xs.end - start);
+            let samples = &self.to_orig.xs[start..start + width];
+            // Both sample indices are monotone, including the clamped endpoints.
+            let left = samples[0].0;
+            let span = samples[width - 1].1 - left + 1;
+            scratch.prepare(span, width, rows)?;
+            let SegScratch { logits, canvas_rows, stripe } = scratch;
+            let mut cached = [None; 2];
+            for top in (ys.start..ys.end).step_by(rows) {
+                let height = rows.min(ys.end - top);
+                for y in top..top + height {
+                    let (y0, y1, fy, omy) = self.to_orig.ys[y];
+                    // Neighbours are equal or adjacent, so distinct rows never share a slot.
+                    for r in [y0, y1] {
+                        let slot = r % 2;
+                        if cached[slot] != Some(r) {
+                            self.to_canvas.row(logits, self.wm, r, left, &mut canvas_rows[slot][..span]);
+                            cached[slot] = Some(r);
+                        }
+                    }
+                    let row0 = &canvas_rows[y0 % 2];
+                    let row1 = &canvas_rows[y1 % 2];
+                    let cy = y as f32 + 0.5;
+                    for (col, &(x0, x1, fx, omx)) in samples.iter().enumerate() {
+                        let p00 = row0[x0 - left];
+                        let p10 = row0[x1 - left];
+                        let p01 = row1[x0 - left];
+                        let p11 = row1[x1 - left];
+                        let t = p00 * omx + p10 * fx;
+                        let bb = p01 * omx + p11 * fx;
+                        let v = t * omy + bb * fy;
+                        let cx = (start + col) as f32 + 0.5;
+                        let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                        stripe[col * height + (y - top)] =
+                            u8::from(fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]);
+                    }
+                }
+                for (col, pixels) in stripe[..width * height].chunks_exact(height).enumerate() {
+                    rle.push_column(start + col, top, pixels.iter().copied()).map_err(|_| oom())?;
+                }
+            }
+        }
+        rle.finish().map_err(|_| oom())
+    }
+
     fn run(&self, scratch: &mut SegScratch) -> CResult<ItemOutput> {
         let SegDecode {
             ctx,
@@ -786,7 +960,6 @@ impl SegDecode<'_, '_> {
             nm,
             hm,
             wm,
-            canvas_w,
             ow,
             oh,
             base,
@@ -797,9 +970,7 @@ impl SegDecode<'_, '_> {
             to_orig,
         } = *self;
         let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
-        let SegScratch { logits, canvas_rows, row_gen, gen: row_gen_counter } = scratch;
-        let mut window: Vec<u8> = Vec::new();
-        let mut detections = Vec::with_capacity(keep.len());
+        let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
         for &i in keep {
             let cd = &cands[i];
             // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
@@ -813,7 +984,7 @@ impl SegDecode<'_, '_> {
             let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
             let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
             if x_lo >= x_hi || y_lo >= y_hi {
-                let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &[]);
+                let rle = geom::WindowRle::new(ow, oh).finish().map_err(|_| oom())?;
                 detections.push(Detection {
                     class_id: cd.class_id as i32,
                     label: ctx.pd.labels[cd.class_id].clone(),
@@ -842,6 +1013,7 @@ impl SegDecode<'_, '_> {
                     py_hi = py_hi.max(p0).max(p1);
                 }
             }
+            let logits = &mut scratch.logits;
             for py in py_lo..=py_hi {
                 logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
             }
@@ -857,48 +1029,7 @@ impl SegDecode<'_, '_> {
                     }
                 }
             }
-            let win_w = x_hi - x_lo;
-            let win_h = y_hi - y_lo;
-            window.clear();
-            let win_len = win_w.checked_mul(win_h).ok_or_else(oom)?;
-            window.try_reserve(win_len).map_err(|_| oom())?;
-            window.resize(win_len, 0);
-            // Upsample only the canvas rows the window needs, once per detection. Generation
-            // marks avoid clearing the whole row-ready array for every detection.
-            // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
-            let gen = next_row_gen(row_gen_counter, row_gen);
-            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
-                for r in [cy0, cy1] {
-                    if row_gen[r] != gen {
-                        let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
-                        to_canvas.row(logits, wm, r, row);
-                        row_gen[r] = gen;
-                    }
-                }
-            }
-            for y in y_lo..y_hi {
-                let (y0, y1, fy, omy) = to_orig.ys[y];
-                let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
-                let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
-                let cy = y as f32 + 0.5;
-                let win_row = (y - y_lo) * win_w;
-                for x in x_lo..x_hi {
-                    let (x0, x1, fx, omx) = to_orig.xs[x];
-                    let p00 = row0[x0];
-                    let p10 = row0[x1];
-                    let p01 = row1[x0];
-                    let p11 = row1[x1];
-                    let t = p00 * omx + p10 * fx;
-                    let bb = p01 * omx + p11 * fx;
-                    let v = t * omy + bb * fy;
-                    let cx = x as f32 + 0.5;
-                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
-                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
-                        window[win_row + (x - x_lo)] = 1;
-                    }
-                }
-            }
-            let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &window);
+            let rle = self.encode_window(scratch, b, x_lo..x_hi, y_lo..y_hi)?;
             detections.push(Detection {
                 class_id: cd.class_id as i32,
                 label: ctx.pd.labels[cd.class_id].clone(),
@@ -956,9 +1087,7 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         return Ok(ItemOutput { detections: Vec::new(), scores: vec![] });
     }
     let proto_cells = hm.checked_mul(wm).ok_or_else(oom)?;
-    let canvas_cells = canvas_h.checked_mul(canvas_w).ok_or_else(oom)?;
-    let scratch_bytes = (proto_cells + canvas_cells) * std::mem::size_of::<f32>()
-        + canvas_h * std::mem::size_of::<u32>();
+    let proto_bytes = proto_cells.checked_mul(std::mem::size_of::<f32>()).ok_or_else(oom)?;
     let key_canvas = (wm, hm, canvas_w, canvas_h, None);
     let key_orig = (canvas_w, canvas_h, ow, oh, crop);
     with_bilinear_tables(key_canvas, Some(key_orig), |to_canvas, to_orig| {
@@ -971,7 +1100,6 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
             nm,
             hm,
             wm,
-            canvas_w,
             ow,
             oh,
             base,
@@ -982,13 +1110,18 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
             to_orig,
         };
         let decode_with = |scratch: &mut SegScratch| -> CResult<ItemOutput> {
-            scratch.prepare(proto_cells, canvas_cells, canvas_h)?;
+            grow_scratch(&mut scratch.logits, proto_cells)?;
             seg.run(scratch)
         };
-        if scratch_bytes <= SEG_SCRATCH_MAX_BYTES {
+        if proto_bytes <= SEG_SCRATCH_MAX_BYTES {
             if let Some(res) = SEG_SCRATCH.with(|cell| {
                 let mut scratch = cell.try_borrow_mut().ok()?;
-                Some(decode_with(&mut scratch))
+                let result = decode_with(&mut scratch);
+                // Stripe and row capacities depend on the actual boxes, not just the canvas.
+                if scratch.retained_bytes() > SEG_SCRATCH_MAX_BYTES {
+                    *scratch = SegScratch::default();
+                }
+                Some(result)
             }) {
                 return res;
             }
