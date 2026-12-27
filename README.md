@@ -152,7 +152,7 @@ just build
 - **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换。服务端主路径（classification 与非 classification）及 `preprocess_canvas` 的 letterbox 路径都将通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致。
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox；目标尺寸均为本次请求的有效尺寸（`input_size` 或模型默认尺寸），整请求全部输入项共享，解码的画布、锚点尺度、`prototypes` 上采样与坐标还原同样以有效尺寸为准。
 - **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
-- **合批**：仅当 ONNX 图所有绑定 batch 维均动态且项数 >1 时合批单次执行，否则逐项执行；结果顺序与输入项一致。
+- **请求内合批**：仅当 ONNX 图所有绑定的 batch 维均动态且项数 >1 时启用。整批输入张量 ≤512 MiB 时执行一次，若超过非零的 `VLENY_INFERENCE_BUDGET_BYTES` 则报错，不拆批。整批 >512 MiB 时按输入顺序分窗，每窗在 512 MiB 和非零预算内取最多项，尾窗按实际项数执行。仅容纳一项或 batch 维静态时逐项推理。结果顺序与输入一致，任一项失败则整请求失败。
 - **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。仅合并有效尺寸相同的请求；有效尺寸不同的等待请求不合并、不报错，留在队列等待同尺寸队首，分别执行。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 - **并行后处理**：多图请求的后处理（解码、NMS、掩码上采样与 RLE、关键点等）同样按项分片并行执行，并发度与预处理一致；结果顺序与错误语义不变。非合批路径每推理完 `并发度` 项即并行解码该批输出，以限制同时保留的输出张量。
@@ -322,7 +322,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS` | `30000` | `LoadModel`/`InspectModel` 分块上传相邻分块间的空闲超时（毫秒），超时返回 `ENGINE_UNAVAILABLE` 并释放已缓冲载荷；`0` 禁用空闲超时（仍遵守 `grpc-timeout`），解析失败按 30000 |
 | `VLENY_TENSOR_SCRATCH_MAX_BYTES` | `67108864`（64 MiB） | 每个副本复用的推理输入张量缓冲上限（字节），超过上限的请求改为一次性分配；`0` 禁用复用，解析失败按 64 MiB |
-| `VLENY_INFERENCE_BUDGET_BYTES` | `1073741824`（1 GiB） | 并发推理输入张量缓冲的进程级预算（字节）；超限时请求排队等待，等待受取消、`grpc-timeout` 与关停宽限约束；单个请求超过预算返回 `ENGINE_UNAVAILABLE`；`0` 表示不限，解析失败按 1 GiB；进程启动后首次使用时解析并缓存 |
+| `VLENY_INFERENCE_BUDGET_BYTES` | `1073741824`（1 GiB） | 并发推理输入张量缓冲的进程级预算（字节）；超限时请求排队等待，等待受取消、`grpc-timeout` 与关停宽限约束；单次缓冲申请（分窗时为最大窗口）超过预算返回 `ENGINE_UNAVAILABLE`；`0` 表示不限，解析失败按 1 GiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_DECODE_BUDGET_BYTES` | `536870912`（512 MiB） | 并发图像解码缓冲的进程级预算（字节）；超限时解码立即返回 `PAYLOAD_TOO_LARGE`；`0` 表示不限，解析失败按 512 MiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_BATCH_MAX_ITEMS` | `64` | 跨请求动态合批时单批合并的最大项数；`0` 禁用跨请求合批，解析失败按 64；进程启动时（创建引擎时）解析并缓存 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
