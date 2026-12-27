@@ -6,6 +6,7 @@ use crate::manifest::{validate_input_size, ColorFormat, InputSize, InputSpec};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::{ReadError, ShmRegistry};
+use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,11 +27,11 @@ use super::{
     preprocess_worker_count, replica_backoff_delay, replica_idle_expired,
 };
 
-pub struct PreparedItem {
+pub struct PreparedItem<P = Bytes> {
     pub orig_w: u32,
     pub orig_h: u32,
     pub color: ColorFormat,
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
 
 pub struct PreparedRequest {
@@ -178,10 +179,10 @@ pub fn color_from_proto(v: i32) -> Option<ColorFormat> {
     }
 }
 
-/// Validated per-item payload. Inline `pixels` are borrowed from the request and only
-/// materialized after whole-request validation passes, so they are never cloned.
+/// Borrow inline pixels until whole-request validation passes, then share compact
+/// buffers with the queued request or copy just the active bytes of padded rows.
 enum ItemData<'a> {
-    Pixels { frame: pb::Frame, pixels: &'a [u8] },
+    Pixels { frame: pb::Frame, pixels: &'a Bytes },
     Shm { s: pb::ShmSlot, frame: pb::Frame },
     /// Encoded item whose decoded pixels stay in `encoded_decoded` until the request passes
     /// whole-request validation, so encoded and decoded copies are not held at the same time.
@@ -335,7 +336,7 @@ pub fn prepare_bound(
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    data: ItemData::Pixels { frame, pixels: pix.as_ref() },
+                    data: ItemData::Pixels { frame, pixels: pix },
                 });
             }
             pb::pixel_payload::Storage::Shm(slot_ref) => {
@@ -518,7 +519,7 @@ pub fn prepare_bound(
         for (idx, c) in checked.into_iter().enumerate() {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = try_compact_rows_from_slice(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
+                    let compact = try_compact_pixel_bytes(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
                         .map_err(|_| payload_oom(idx))?;
                     out_items.push(PreparedItem {
                         orig_w: c.orig_w,
@@ -535,7 +536,7 @@ pub fn prepare_bound(
                         orig_w: c.orig_w,
                         orig_h: c.orig_h,
                         color: c.color,
-                        pixels: d.pixels,
+                        pixels: d.pixels.into(),
                     });
                 }
                 ItemData::Shm { s: _, frame } => {
@@ -548,7 +549,7 @@ pub fn prepare_bound(
                         orig_w: c.orig_w,
                         orig_h: c.orig_h,
                         color: c.color,
-                        pixels: compact,
+                        pixels: compact.into(),
                     });
                 }
             }
@@ -557,7 +558,7 @@ pub fn prepare_bound(
         for (idx, c) in checked.into_iter().enumerate() {
             match c.data {
                 ItemData::Pixels { frame, pixels } => {
-                    let compact = try_compact_rows_from_slice(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
+                    let compact = try_compact_pixel_bytes(pixels, c.orig_w, c.orig_h, c.color, frame.stride)
                         .map_err(|_| payload_oom(idx))?;
                     out_items.push(PreparedItem {
                         orig_w: c.orig_w,
@@ -574,7 +575,7 @@ pub fn prepare_bound(
                         orig_w: c.orig_w,
                         orig_h: c.orig_h,
                         color: c.color,
-                        pixels: d.pixels,
+                        pixels: d.pixels.into(),
                     });
                 }
                 ItemData::Shm { .. } => unreachable!("shm refs collected"),
@@ -767,37 +768,25 @@ pub(crate) fn try_compact_rows_into_owned(
     Ok(out)
 }
 
-/// Copy a validated borrowed pixel buffer into a compact owned buffer (no intermediate clone).
-pub(crate) fn try_compact_rows_from_slice(
-    data: &[u8],
+/// Share validated compact pixels with the request, including owned Submit snapshots.
+fn try_compact_pixel_bytes(
+    pixels: &Bytes,
     w: u32,
     h: u32,
     cf: ColorFormat,
     stride: u32,
-) -> Result<Vec<u8>, ()> {
-    let c = cf.channels();
-    let row_bytes = w as usize * c;
-    let s = if stride == 0 { row_bytes } else { stride as usize };
+) -> Result<Bytes, ()> {
+    let row_bytes = (w as usize).checked_mul(cf.channels()).ok_or(())?;
     let needed = row_bytes.checked_mul(h as usize).ok_or(())?;
-    if s == row_bytes {
-        let n = needed.min(data.len());
-        let mut out = crate::alloc::with_capacity::<u8>(n).map_err(|_| ())?;
-        out.extend_from_slice(&data[..n]);
-        return Ok(out);
+    if stride == 0 || stride as usize == row_bytes {
+        return Ok(pixels.slice(..needed));
     }
     let mut out = crate::alloc::with_capacity::<u8>(needed).map_err(|_| ())?;
-    for y in 0..h as usize {
-        let start = y * s;
-        let end = start + row_bytes;
-        if end <= data.len() {
-            out.extend_from_slice(&data[start..end]);
-        } else {
-            let avail = data.len().saturating_sub(start).min(row_bytes);
-            out.extend_from_slice(&data[start..start + avail]);
-            out.resize(out.len() + (row_bytes - avail), 0);
-        }
+    // validate_raw_pixels guarantees exactly h rows; only the last may omit padding.
+    for row in pixels.chunks(stride as usize) {
+        out.extend_from_slice(&row[..row_bytes]);
     }
-    Ok(out)
+    Ok(out.into())
 }
 
 pub(crate) fn payload_oom(idx: usize) -> CErr {

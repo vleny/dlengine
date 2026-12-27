@@ -404,8 +404,8 @@ pub(crate) fn preprocess_worker_count(n_items: usize, configured: Option<usize>,
 /// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
 /// failing item index is returned, matching serial item order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn preprocess_batch(
-    items: &[PreparedItem],
+pub(crate) fn preprocess_batch<P: AsRef<[u8]> + Sync>(
+    items: &[PreparedItem<P>],
     buf: &mut [f32],
     per: usize,
     target_w: u32,
@@ -418,7 +418,7 @@ pub(crate) fn preprocess_batch(
     let workers = preprocess_workers(n);
     if workers <= 1 {
         for (i, item) in items.iter().enumerate() {
-            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
             geom::preprocess_for_profile_into(
                 img,
                 target_w,
@@ -449,7 +449,7 @@ pub(crate) fn preprocess_batch(
             handles.push(scope.spawn(move || -> Result<(), (usize, CErr)> {
                 for (k, item) in items.iter().enumerate() {
                     let i = start + k;
-                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+                    let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, item.pixels.as_ref());
                     geom::preprocess_for_profile_into(
                         img,
                         target_w,
