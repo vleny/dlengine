@@ -18,6 +18,7 @@ use super::{
     ModelState, REQ_COUNTER, ResidencyPolicy,
     SlotInner, SourceInput, WorkGuard,
     default_store_dir, empty_graph, is_engine_store_dir_name,
+    is_engine_store_dir_name_for, is_engine_temp_dir_name,
     lock, looks_like_engine_dir, lru_now,
     make_model_response, model_dir_name, parse_batch_max_items,
     persisted_graph, placeholder_manifest, read_lock,
@@ -65,8 +66,9 @@ struct StreamedPersist {
     tmp_dir: PathBuf,
 }
 
-/// Stream the package from `reader` into a fresh temp dir under `<store_dir>/models`, validating
-/// and syncing `model.onnx`. The temp dir is removed if validation fails.
+/// Stream the package from `reader` into a fresh temp dir under `<store_dir>/models`, hashing
+/// and decoding `model.onnx` in a single pass before syncing it. The temp dir is removed if
+/// validation fails.
 fn stream_package_for_register<R: std::io::Read + std::io::Seek>(
     store_dir: &Path,
     model_id: &str,
@@ -229,6 +231,7 @@ impl Engine {
             active_device: Mutex::new(initial_device),
             registry_lock: Mutex::new(()),
             residency_lock: Mutex::new(()),
+            replica_worker: Mutex::new(None),
             device_committed: Mutex::new(BTreeMap::new()),
             collection_bytes: AtomicUsize::new(0),
             collection_pending_bytes: AtomicUsize::new(0),
@@ -250,6 +253,55 @@ impl Engine {
         engine
     }
 
+    /// Clean up a hidden staging/tombstone directory left by an earlier run, only when it is
+    /// owned by this engine: a matching generated name, a real directory (never a link), and
+    /// containing only regular store files (or atomic temp siblings). Unknown/ambiguous
+    /// directories are left intact with a diagnostic.
+    fn remove_owned_temp_dir(d: &Path, fname: &str) {
+        let Ok(meta) = std::fs::symlink_metadata(d) else {
+            return;
+        };
+        if !meta.file_type().is_dir() {
+            eprintln!("dlengine: ignoring hidden entry `{fname}`: not a directory");
+            return;
+        }
+        if !is_engine_temp_dir_name(fname) || !looks_like_engine_dir(d) {
+            eprintln!("dlengine: ignoring hidden directory `{fname}`: not an engine staging directory");
+            return;
+        }
+        if let Err(err) = std::fs::remove_dir_all(d) {
+            eprintln!("dlengine: cannot remove leftover engine staging dir `{fname}`: {err}");
+        }
+    }
+
+    /// Clean up a directory containing files that are not regular store files (or a link), only
+    /// when the directory itself is a real engine store or engine temp directory and its name
+    /// proves ownership. Anything else is preserved with a diagnostic.
+    fn remove_owned_dir(d: &Path, fname: &str, model_id: &str) {
+        let Ok(sym) = std::fs::symlink_metadata(d) else {
+            return;
+        };
+        if !sym.file_type().is_dir() {
+            eprintln!("dlengine: ignoring model store entry `{fname}`: not a directory");
+            return;
+        }
+        let owns = is_engine_temp_dir_name(fname)
+            || (!model_id.is_empty() && is_engine_store_dir_name_for(fname, model_id));
+        if !owns {
+            eprintln!("dlengine: ignoring model store dir `{fname}`: directory name is not owned by this engine");
+            return;
+        }
+        if !looks_like_engine_dir(d) {
+            eprintln!(
+                "dlengine: ignoring model store dir `{fname}`: contains entries not managed by this engine or cannot be inspected"
+            );
+            return;
+        }
+        if let Err(err) = std::fs::remove_dir_all(d) {
+            eprintln!("dlengine: cannot remove model store dir `{fname}`: {err}");
+        }
+    }
+
     fn restore_persisted(self: &Arc<Self>) {
         let dir = self.store_dir.join("models");
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -262,17 +314,31 @@ impl Engine {
             name: String,
         }
         let mut candidates: BTreeMap<String, Vec<RestoreDir>> = BTreeMap::new();
-        for e in rd.flatten() {
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("dlengine: cannot read model store entry: {err}");
+                    continue;
+                }
+            };
             let d = e.path();
             let fname = e.file_name();
             let fname = fname.to_string_lossy().into_owned();
             if fname.starts_with('.') {
-                // Leftover temp persistence dir or unload tombstone from an earlier run.
-                let _ = std::fs::remove_dir_all(&d);
+                // Leftover temp persistence dir or unload tombstone from an earlier run. Only
+                // remove entries whose name and contents prove this engine created them; any
+                // other hidden entry is user data and must stay untouched.
+                Self::remove_owned_temp_dir(&d, &fname);
                 continue;
             }
             // Only real directories: never follow symlinks into unrelated locations.
-            if !std::fs::symlink_metadata(&d).map(|m| m.is_dir()).unwrap_or(false) {
+            let Ok(sym) = std::fs::symlink_metadata(&d) else { continue };
+            if sym.file_type().is_symlink() {
+                eprintln!("dlengine: ignoring model store entry `{fname}`: symbolic link");
+                continue;
+            }
+            if !sym.file_type().is_dir() {
                 continue;
             }
             let meta_path = d.join("meta.json");
@@ -303,13 +369,21 @@ impl Engine {
                 incomplete("meta.json has no model_id");
                 continue;
             }
+            // A valid meta.json is still not enough: a non-managed directory (manual copy,
+            // symlink content, unknown files) must never be selected, cleaned, or allowed to
+            // shadow a real registration.
+            if !is_engine_store_dir_name_for(&fname, &model_id) || !looks_like_engine_dir(&d) {
+                Self::remove_owned_dir(&d, &fname, &model_id);
+                continue;
+            }
             let mtime = std::fs::metadata(&meta_path).and_then(|m| m.modified()).ok();
             candidates.entry(model_id).or_default().push(RestoreDir { dir: d, meta, mtime, name: fname });
         }
         for (model_id, mut dirs) in candidates {
             // Deterministic conflict rule: keep the directory whose meta.json was written most
             // recently; ties are broken by directory name (descending). Losers are removed so
-            // they cannot linger as unreferenced orphans.
+            // they cannot linger as unreferenced orphans, but only after re-confirming ownership
+            // so a directory changed since the scan is preserved and diagnosed.
             dirs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
             let RestoreDir { dir: d, meta, name: keep_name, .. } = dirs.remove(0);
             for RestoreDir { dir: loser, name: loser_name, .. } in dirs {
@@ -317,16 +391,17 @@ impl Engine {
                     "dlengine: duplicate model store dir for model `{model_id}`: \
                      keeping `{keep_name}`, removing `{loser_name}`"
                 );
-                if let Err(err) = std::fs::remove_dir_all(&loser) {
-                    eprintln!("dlengine: cannot remove duplicate model store dir `{loser_name}`: {err}");
-                }
+                Self::remove_owned_dir(&loser, &loser_name, &model_id);
             }
             let sha = meta["sha256"].as_str().unwrap_or("").to_string();
             let manifest_v = meta.get("manifest").cloned().unwrap_or(Value::Null);
             let key_sem = meta.get("key_semantics").cloned().unwrap_or(Value::Null);
             let onnx_path = d.join("model.onnx");
-            // Older stores also kept an unused copy of the original archive; drop it on restore.
-            let _ = std::fs::remove_file(d.join("package.vlenym"));
+            // Older stores also kept an unused copy of the original archive; drop it on restore
+            // only after ownership/content checks, never from an unrecognized directory.
+            if is_engine_store_dir_name_for(&keep_name, &model_id) && looks_like_engine_dir(&d) {
+                let _ = std::fs::remove_file(d.join("package.vlenym"));
+            }
 
             let build_error = |reason: pb::ModelFailureReason,
                                message: String,
@@ -511,9 +586,9 @@ impl Engine {
         reason: pb::ModelFailureReason,
         message: &str,
     ) {
-        // Hold the registry lock across the check and the write so a concurrent `UnloadModel`
-        // cannot remove the slot and its metadata while an error state is being written (which
-        // would resurrect the unloaded model on the next restart).
+        // Hold the models lock across the check and the write so a concurrent `unload_model`
+        // (which holds the models write lock while removing `meta.json` and the slot) cannot
+        // interleave with the error-state write and resurrect the unloaded model on restart.
         let models = read_lock(&engine.models);
         match models.get(&slot.model_id) {
             Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
@@ -568,7 +643,7 @@ impl Engine {
         }
         let colls: Vec<Arc<CollectionSlot>> = lock(&self.collections).values().cloned().collect();
         for c in colls {
-            c.cv.notify_all();
+            c.notify.notify_waiters();
         }
         self.work_notify.notify_waiters();
     }
@@ -637,12 +712,36 @@ impl Engine {
         }
         let _reg = lock(&self.registry_lock);
         let removed = {
+            // Serialize marker removal with `persist_error_state` through the `models` write
+            // lock: it holds the read lock across its `meta.json` write, so no terminal state
+            // can be persisted after the registration marker is removed here.
+            let mut models = write_lock(&self.models);
+            let Some(existing) = models.get(model_id).cloned() else {
+                return Ok(());
+            };
+            let meta_path = existing.persist_dir.join("meta.json");
+            if !existing.persist_dir.as_os_str().is_empty() {
+                match std::fs::remove_file(&meta_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        // The registration marker is still on disk: keep the in-memory slot
+                        // intact so retrying UnloadModel (and in-flight requests) can proceed
+                        // normally instead of reporting success while a restart would restore it.
+                        return Err(CErr::new(
+                            Code::EngineUnavailable,
+                            format!(
+                                "cannot unload model `{model_id}`: cannot remove persisted registration metadata: {e}"
+                            ),
+                        ));
+                    }
+                }
+            }
             // Removal and in-flight acquisition are serialized by `models` + `slot.inner`:
             // `lease_model` holds `models` while incrementing `in_flight`; here the slot is
             // removed and marked `unloaded` under `slot.inner` before `models` is released.
             // A request either holds a lease (in-flight, keeps executing on the snapshot) or
             // observes MODEL_NOT_LOADED.
-            let mut models = write_lock(&self.models);
             let removed = models.remove(model_id);
             if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
@@ -653,15 +752,63 @@ impl Engine {
             removed
         };
         if let Some(slot) = removed {
-            // Remove the persisted registration metadata synchronously: `restore_persisted`
-            // skips directories without meta.json, so a crash before deferred deletion cannot
-            // resurrect an explicitly unloaded model. In-flight requests keep reading the
-            // private copy from `persist_dir`; the directory itself is deleted once idle.
-            let _ = std::fs::remove_file(slot.persist_dir.join("meta.json"));
+            // The persisted registration marker is already gone, so a restart cannot resurrect
+            // the unloaded model even while in-flight leases still hold the private ONNX copy.
+            // The directory itself is deleted once the last lease is released.
             slot.notify_waiters();
             self.cleanup_unloaded_if_idle(&slot);
         }
         Ok(())
+    }
+
+    /// Delete the private store directory of an unloaded slot. The registration marker was
+    /// already removed synchronously by `unload_model`; refuse to touch a path that now contains
+    /// `meta.json` (a newer registration), is not an engine-owned store directory, or holds
+    /// entries this engine does not manage. Failures are logged: resources were already
+    /// released once, so cleanup must not re-run resource accounting.
+    fn remove_unloaded_store_dir(slot: &ModelSlot) {
+        let dir = &slot.persist_dir;
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            return;
+        };
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if !meta.file_type().is_dir() {
+            eprintln!("dlengine: not removing unloaded model store dir `{name}`: not a directory");
+            return;
+        }
+        match std::fs::symlink_metadata(dir.join("meta.json")) {
+            Ok(_) => {
+                eprintln!(
+                    "dlengine: not removing unloaded model store dir `{name}` for model `{}`: contains registration metadata",
+                    slot.model_id
+                );
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "dlengine: cannot inspect unloaded model store dir `{name}` for model `{}`: {e}",
+                    slot.model_id
+                );
+                return;
+            }
+        }
+        if !is_engine_store_dir_name_for(&name, &slot.model_id) || !looks_like_engine_dir(dir) {
+            eprintln!(
+                "dlengine: not removing unloaded model store dir `{name}` for model `{}`: not recognized as engine-owned",
+                slot.model_id
+            );
+            return;
+        }
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            eprintln!(
+                "dlengine: cannot remove unloaded model store dir `{name}` for model `{}`: {err}",
+                slot.model_id
+            );
+        }
     }
 
     /// Release the resources of an unloaded slot once no in-flight request references it.
@@ -676,6 +823,7 @@ impl Engine {
             if !inner.unloaded
                 || inner.cleaned
                 || slot.in_flight.load(Ordering::SeqCst) != 0
+                || inner.replicas_loading > 0
                 || matches!(inner.state, ModelState::Loading | ModelState::Warming)
             {
                 return;
@@ -702,7 +850,7 @@ impl Engine {
                 crate::runtime::cuda_synchronize(ord);
             }
         }
-        let _ = std::fs::remove_dir_all(&slot.persist_dir);
+        Self::remove_unloaded_store_dir(slot);
         slot.notify_waiters();
     }
 

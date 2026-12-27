@@ -238,6 +238,9 @@ enum BatchStageOutcome {
 
 /// Result of claiming the queue head's replica and assembling a cross-request batch.
 enum BatchPlan {
+    /// Another leader already claimed this request's entry; the caller must release its
+    /// replica and wait for the claiming leader's result instead of producing a second one.
+    ClaimedByBatch,
     /// No member could be included (the leader itself aborted); its error is already delivered.
     Empty,
     /// Only the leader participates: run the existing single-request path.
@@ -424,7 +427,7 @@ pub(crate) fn with_scratch<R>(
 pub struct ReplicaGuard {
     pub(super) slot: Arc<ModelSlot>,
     /// `Some` while the guard is alive. `Drop` takes it out before discarding an unhealthy
-    /// replica so the guard's own reference is released before `discard_unhealthy_replica`
+    /// replica so the guard's own reference is released before `discard_replica`
     /// releases VRAM accounting and synchronizes the device.
     replica: Option<Arc<Replica>>,
     pub(super) engine: Arc<Engine>,
@@ -464,9 +467,11 @@ impl ReplicaGuard {
 }
 
 fn release_replica(slot: &Arc<ModelSlot>, engine: &Arc<Engine>, replica: Arc<Replica>) {
-    // Discard a replica whose backend panicked before releasing it back to the pool.
-    if replica.is_unhealthy() {
-        engine.discard_unhealthy_replica(slot, replica);
+    let inner = lock(&slot.inner);
+    // Expansion can invalidate the model while this session is still in use.
+    if replica.is_unhealthy() || matches!(inner.state, super::ModelState::Error { .. }) {
+        drop(inner);
+        engine.discard_replica(slot, replica);
         return;
     }
     *lock(&replica.idle_since) = Some(Instant::now());
@@ -474,7 +479,8 @@ fn release_replica(slot: &Arc<ModelSlot>, engine: &Arc<Engine>, replica: Arc<Rep
     drop(replica);
     // A replica became free: only the queue head may claim it (lower-priority waiters stay
     // parked until it is their turn).
-    let next_head = queue_head_seq(&lock(&slot.inner).waiters, Instant::now());
+    let next_head = queue_head_seq(&inner.waiters, Instant::now());
+    drop(inner);
     if let Some(seq) = next_head {
         slot.notify_waiter(seq);
     } else {
@@ -544,14 +550,15 @@ impl Engine {
             self.ensure_ready_inner(slot, cancel, deadline)?;
             // Cancellation may have arrived during the load; do not hand out a replica.
             check_wait_abort(self, cancel, deadline)?;
-            // Only the highest-priority waiter may claim an idle replica or expand the pool.
-            let (is_head, claimed, taken_by_batch) = {
-                let inner = lock(&slot.inner);
+            // Only the highest-priority waiter may claim an idle replica or reserve an
+            // expansion. Reservation and head selection happen under the same slot lock.
+            let (is_head, claimed, taken_by_batch, expansion) = {
+                let mut inner = lock(&slot.inner);
                 if entry.is_some_and(|e| e.claimed.load(Ordering::SeqCst)) {
-                    (false, None, true)
+                    (false, None, true, None)
                 } else {
                     let head = is_queue_head(&inner.waiters, me, Instant::now());
-                    let claimed = if head {
+                    let claimed = if head && inner.state.is_ready() {
                         inner
                             .replicas
                             .iter()
@@ -563,7 +570,12 @@ impl Engine {
                     } else {
                         None
                     };
-                    (head, claimed, false)
+                    let expansion = if head && claimed.is_none() {
+                        self.reserve_replica_locked(slot, &mut inner)
+                    } else {
+                        None
+                    };
+                    (head, claimed, false, expansion)
                 }
             };
             if taken_by_batch {
@@ -577,22 +589,10 @@ impl Engine {
                     engine: Arc::clone(self),
                 }));
             }
-            // Every replica is busy: expand on demand if allowed. Idle non-primary replicas are
-            // reclaimed by the background reclaimer (server loop), not on this request path.
-            if is_head && self.can_add_replica(slot) {
-                match self.add_replica(slot, cancel, deadline) {
-                    Ok(Some(replica)) => {
-                        *lock(&replica.idle_since) = None;
-                        replica.busy.store(true, Ordering::SeqCst);
-                        return Ok(AcquireOutcome::Replica(ReplicaGuard {
-                            slot: slot.clone(),
-                            replica: Some(replica),
-                            engine: Arc::clone(self),
-                        }));
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
-                }
+            // Every replica is busy: dispatch the reserved expansion to the background worker.
+            // The head stays in its queue position and continues to re-check idle replicas.
+            if let Some(expansion) = expansion {
+                self.dispatch_replica_expansion(expansion);
             }
             // Every replica is busy: wait for a release or queue change. Only the queue head
             // is woken on a release, and a failed expansion waits until its retry backoff ends.
@@ -681,7 +681,7 @@ impl Engine {
         let plan = self.assemble_batch(slot, &entry, max_items);
         drop(queued);
         match plan {
-            BatchPlan::Empty => {
+            BatchPlan::ClaimedByBatch | BatchPlan::Empty => {
                 drop(guard);
                 wait_entry_result(&entry)
             }
@@ -712,6 +712,12 @@ impl Engine {
         let now = Instant::now();
 
         let mut inner = lock(&slot.inner);
+        // Winning a replica and assembling the batch are not one atomic step: another leader
+        // may have claimed this entry as a follower after the replica was acquired. Re-check
+        // under the slot lock before taking the request or removing any queue state.
+        if leader.claimed.load(Ordering::SeqCst) {
+            return BatchPlan::ClaimedByBatch;
+        }
         inner.waiters.retain(|w| w.seq != leader.waiter.seq);
         inner.batch_entries.retain(|e| e.waiter.seq != leader.waiter.seq);
 

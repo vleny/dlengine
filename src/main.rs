@@ -364,15 +364,8 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
-    let shutdown_engine = engine.clone();
-    let shutdown_reclaim_stop = reclaim_stop.clone();
-    let shutdown = async move {
-        wait_for_shutdown_signal().await;
-        eprintln!("dlengine: shutting down");
-        let _ = shutdown_reclaim_stop.send(true);
-        shutdown_engine.begin_shutdown();
-    };
-    let result = tonic::transport::Server::builder()
+    let (stop_accepting, stopped) = tokio::sync::oneshot::channel();
+    let server = tonic::transport::Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
         .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES)
         .max_frame_size(HTTP2_MAX_FRAME_BYTES)
@@ -381,11 +374,32 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
         .add_service(service)
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await;
-    // Stop the background reclaimer so it cannot start new blocking work during the drain; an
-    // in-flight reclaim tick holds a WorkGuard and is covered by the bounded wait below.
-    let _ = reclaim_stop.send(true);
+        .serve_with_incoming_shutdown(incoming, async move {
+            let _ = stopped.await;
+        });
+    // Tonic waits for open connections after it stops accepting. Bound that wait by the
+    // same absolute deadline as the work drain, even if a client stops reading responses.
+    let result = {
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => result,
+            _ = wait_for_shutdown_signal() => {
+                eprintln!("dlengine: shutting down");
+                let _ = reclaim_stop.send(true);
+                engine.begin_shutdown();
+                let _ = stop_accepting.send(());
+                let deadline = engine.shutdown_deadline().unwrap_or_else(Instant::now);
+                match tokio::time::timeout_at(deadline.into(), &mut server).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        eprintln!("dlengine: shutdown deadline reached while draining gRPC connections");
+                        Ok(())
+                    }
+                }
+            }
+        }
+    };
+    // An in-flight reclaim tick holds a WorkGuard and is covered by the bounded wait below.
     reclaimer.abort();
     // Bounded drain: wait for accepted blocking tasks until the shutdown grace deadline.
     let remaining = engine

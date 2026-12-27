@@ -296,9 +296,8 @@ pub struct ModelSlot {
     pub persist_dir: PathBuf,
     pub inner: Mutex<SlotInner>,
     pub cv: Condvar,
-    /// Number of accepted requests that still hold a lease on this slot (including requests
-    /// waiting for automatic readiness and accepted `Submit` requests). Only mutated while the
-    /// engine registry lock is held for acquisition, or by lease drops.
+    /// Leases held by accepted requests (including readiness waits and `Submit`) and background
+    /// replica builds. Acquired under `inner` before unload can mark the slot, released on drop.
     pub in_flight: AtomicUsize,
     /// Last use time in monotonic seconds since process start (LRU ordering). Updated with
     /// relaxed atomics and at most once per second, so the hot path does not write under a lock.
@@ -436,7 +435,9 @@ pub struct Collection {
 
 pub struct CollectionSlot {
     pub inner: Mutex<Collection>,
-    pub cv: Condvar,
+    /// Wakes the active async `Collect` stream when the collection changes (new accepted
+    /// request, seal, terminal result) or shutdown begins.
+    pub notify: Arc<tokio::sync::Notify>,
 }
 
 /// Per-device placement state: VRAM budget and what is currently committed to the device.
@@ -510,6 +511,8 @@ pub struct Engine {
     /// Serializes residency changes (loading sessions, adding replicas, evicting) so VRAM
     /// budget checks and placement decisions see a consistent set of resident sessions.
     pub residency_lock: Mutex<()>,
+    /// One lazy worker per engine: creating sessions is serialized by `residency_lock` anyway.
+    replica_worker: Mutex<Option<std::sync::mpsc::Sender<residency::ReplicaExpansion>>>,
     /// Committed VRAM estimate per CUDA ordinal for sessions currently loading or resident.
     pub device_committed: Mutex<BTreeMap<usize, u64>>,
     /// Total result bytes stored across all collections.
@@ -674,35 +677,98 @@ pub(crate) fn model_dir_name(model_id: &str) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
+fn is_canonical_model_hash(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// True when `name` is a directory name produced by `register_model`: the canonical 32-hex
 /// hash or a sibling `{hash}-{pid}-{counter}` name.
 pub(crate) fn is_engine_store_dir_name(name: &str) -> bool {
     let mut parts = name.split('-');
     let Some(hash) = parts.next() else { return false };
-    let hash_ok = hash.len() == 32
-        && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !hash_ok {
+    if !is_canonical_model_hash(hash) {
         return false;
     }
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match (parts.next(), parts.next(), parts.next()) {
         (None, None, None) => true,
-        (Some(pid), Some(counter), None) => digits(pid) && digits(counter),
+        (Some(pid), Some(counter), None) => is_digits(pid) && is_digits(counter),
         _ => false,
     }
 }
 
-/// True when a directory contains at least one known store file and nothing this engine does
-/// not write into a model store directory.
+/// True when `name` is a store directory name owned by `model_id`: the canonical
+/// `model_dir_name(model_id)` or a supported `{hash}-{pid}-{counter}` sibling.
+pub(crate) fn is_engine_store_dir_name_for(name: &str, model_id: &str) -> bool {
+    let canonical = model_dir_name(model_id);
+    is_engine_store_dir_name(name) && name.split('-').next() == Some(canonical.as_str())
+}
+
+/// True when `name` is a hidden staging/tombstone directory name this engine generated:
+/// `.tmp-{canonical_hash}-{pid}-{counter}` (registration temp dir) or the historical
+/// `.trash-{store_dir_name}-{pid}-{counter}` unload tombstone.
+pub(crate) fn is_engine_temp_dir_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix(".tmp-") {
+        let mut parts = rest.rsplitn(3, '-');
+        return match (parts.next(), parts.next(), parts.next()) {
+            (Some(counter), Some(pid), Some(hash)) => {
+                is_digits(counter) && is_digits(pid) && is_canonical_model_hash(hash)
+            }
+            _ => false,
+        };
+    }
+    if let Some(rest) = name.strip_prefix(".trash-") {
+        let mut parts = rest.rsplitn(3, '-');
+        return match (parts.next(), parts.next(), parts.next()) {
+            (Some(counter), Some(pid), Some(store)) => {
+                is_digits(counter) && is_digits(pid) && is_engine_store_dir_name(store)
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+fn is_engine_store_file_name(name: &str) -> bool {
+    matches!(name, "model.onnx" | "meta.json" | "package.vlenym")
+}
+
+/// True when `name` is a temporary sibling file produced by `write_atomic`:
+/// `.{store_file}.tmp-{pid}-{counter}`.
+fn is_engine_atomic_temp_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else { return false };
+    let Some((base, suffix)) = rest.split_once(".tmp-") else { return false };
+    if !is_engine_store_file_name(base) {
+        return false;
+    }
+    let mut parts = suffix.split('-');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(pid), Some(counter), None) => is_digits(pid) && is_digits(counter),
+        _ => false,
+    }
+}
+
+/// True when `d` is a directory containing only regular files this engine writes into a model
+/// store or staging directory (store files plus atomic temp siblings) and at least one store
+/// file. Unknown files (including hidden ones), subdirectories, links and traversal failures
+/// make the directory unrecognized.
 pub(crate) fn looks_like_engine_dir(d: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(d) else { return false };
     let mut saw_known = false;
-    for e in rd.flatten() {
-        let n = e.file_name();
-        let n = n.to_string_lossy();
-        if n == "model.onnx" || n == "meta.json" || n == "package.vlenym" {
+    for e in rd {
+        let Ok(e) = e else { return false };
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { return false };
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { return false };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        if is_engine_store_file_name(name) {
             saw_known = true;
-        } else if !n.starts_with('.') {
+        } else if !is_engine_atomic_temp_file_name(name) {
             return false;
         }
     }

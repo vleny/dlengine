@@ -4,6 +4,7 @@ use crate::pb;
 use crate::proto::dl::engine::v1::inference_service_server::{InferenceService, InferenceServiceServer};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io::{Seek, Write};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -53,25 +54,191 @@ fn shutdown_status() -> Status {
     Status::unavailable("server shutting down")
 }
 
-/// Response stream of `Collect`. Dropping it (client cancel or disconnect) wakes the blocking
-/// task waiting on the collection condvar so it notices the closed channel promptly instead of
-/// relying on a polling interval.
+/// Response stream of `Collect`. Results stay in the collection and are cloned out one frame at
+/// a time on demand, so dropping the stream (client cancel or disconnect) at any point leaves the
+/// full ordered result set replayable by a later `Collect`. Waiting for the seal/terminal results
+/// and backpressure are asynchronous and never occupy a blocking-pool thread.
 struct CollectStream {
-    rx: mpsc::Receiver<Result<pb::InferResponse, Status>>,
+    engine: Arc<Engine>,
     slot: Arc<engine::CollectionSlot>,
+    expected: u32,
+    /// Accepted ids selected when this Collect starts delivering; each frame is replayed in
+    /// order and the final one commits consumption to the collection.
+    order: Vec<String>,
+    next: usize,
+    /// Notification future registered before each state check, so a state change between the
+    /// check and the wait cannot be missed.
+    notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    /// Sleep until the shutdown drain deadline once graceful shutdown has begun.
+    shutdown_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Set once this stream committed consumption or terminated its Collect attempt.
+    finished: bool,
+    /// Drain guard held while this Collect is active.
+    work: Option<WorkGuard>,
 }
 
 impl Stream for CollectStream {
     type Item = Result<pb::InferResponse, Status>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.rx).poll_recv(cx)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let me = self.get_mut();
+        loop {
+            if me.finished {
+                return Poll::Ready(None);
+            }
+            if me.engine.shutdown_expired() {
+                let mut c = engine::lock(&me.slot.inner);
+                c.collecting = false;
+                c.collect_expected = None;
+                c.last_active = Instant::now();
+                me.finished = true;
+                me.work = None;
+                return Poll::Ready(Some(Err(shutdown_status())));
+            }
+            if !me.order.is_empty() {
+                let (resp, last, consumed_bytes) = {
+                    let mut c = engine::lock(&me.slot.inner);
+                    let next = me.next;
+                    let last = next + 1 == me.order.len();
+                    let rid = &me.order[next];
+                    let mut resp = if last { c.results.remove(rid) } else { c.results.get(rid).cloned() };
+                    if last && resp.is_some() {
+                        // Commit only when the final frame is polled out; earlier frames remain
+                        // replayable if this stream is dropped first.
+                        c.consumed = true;
+                        c.collecting = false;
+                        c.collect_expected = None;
+                        c.last_active = Instant::now();
+                        let bytes = std::mem::take(&mut c.total_bytes);
+                        c.results.clear();
+                        (resp.take(), true, bytes)
+                    } else {
+                        if resp.is_none() {
+                            c.collecting = false;
+                            c.collect_expected = None;
+                            c.last_active = Instant::now();
+                            me.finished = true;
+                            me.work = None;
+                        }
+                        (resp, false, 0)
+                    }
+                };
+                let Some(resp) = resp else {
+                    return Poll::Ready(None);
+                };
+                me.next += 1;
+                if last {
+                    me.finished = true;
+                    me.work = None;
+                }
+                if consumed_bytes > 0 {
+                    me.engine.collection_bytes.fetch_sub(consumed_bytes, Ordering::SeqCst);
+                }
+                return Poll::Ready(Some(Ok(resp)));
+            }
+            if me.notified.is_none() {
+                let mut notified = Box::pin(me.slot.notify.clone().notified_owned());
+                // Register before inspecting the collection so no notification is missed.
+                notified.as_mut().enable();
+                me.notified = Some(notified);
+            }
+            let deadline = me.engine.shutdown_deadline();
+            let expected = me.expected;
+            enum Step {
+                Snapshot(Vec<String>),
+                End,
+                AbortShutdown,
+                Wait,
+            }
+            let step = {
+                let mut c = engine::lock(&me.slot.inner);
+                let now = Instant::now();
+                if deadline.is_some_and(|d| now >= d) {
+                    c.collecting = false;
+                    c.collect_expected = None;
+                    c.last_active = now;
+                    Step::AbortShutdown
+                } else {
+                    if c.sealed.is_none() && c.accepted.len() as u32 >= expected {
+                        c.sealed = Some(expected);
+                    }
+                    match c.sealed {
+                        Some(sealed) if sealed != expected => {
+                            c.collecting = false;
+                            c.collect_expected = None;
+                            c.last_active = now;
+                            Step::End
+                        }
+                        Some(_) if c.pending == 0 && c.results.len() >= expected as usize => {
+                            // Pin the exact ordered batch once. Later errors or re-queued work
+                            // cannot change frames already delivered by a retried Collect.
+                            Step::Snapshot(c.accepted.iter().take(expected as usize).cloned().collect())
+                        }
+                        _ => Step::Wait,
+                    }
+                }
+            };
+            match step {
+                Step::Snapshot(snapshot) => {
+                    me.order = snapshot;
+                    me.next = 0;
+                    me.notified = None;
+                    me.shutdown_sleep = None;
+                    continue;
+                }
+                Step::End => {
+                    me.finished = true;
+                    me.work = None;
+                    return Poll::Ready(None);
+                }
+                Step::AbortShutdown => {
+                    me.finished = true;
+                    me.work = None;
+                    return Poll::Ready(Some(Err(shutdown_status())));
+                }
+                Step::Wait => {}
+            }
+            if let Some(d) = deadline {
+                let target = tokio::time::Instant::from_std(d);
+                let recreate = me.shutdown_sleep.as_ref().is_none_or(|sleep| sleep.deadline() != target);
+                if recreate {
+                    me.shutdown_sleep = Some(Box::pin(tokio::time::sleep_until(target)));
+                }
+            } else {
+                me.shutdown_sleep = None;
+            }
+            let notified_ready = match me.notified.as_mut() {
+                Some(notified) => notified.as_mut().poll(cx).is_ready(),
+                None => false,
+            };
+            if notified_ready {
+                me.notified = None;
+                continue;
+            }
+            if let Some(sleep) = me.shutdown_sleep.as_mut() {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    me.shutdown_sleep = None;
+                    continue;
+                }
+            }
+            return Poll::Pending;
+        }
     }
 }
 
 impl Drop for CollectStream {
     fn drop(&mut self) {
-        self.slot.cv.notify_all();
+        if self.finished {
+            return;
+        }
+        let mut c = engine::lock(&self.slot.inner);
+        // Release only this stream's own active Collect claim. The sealed value, accepted order,
+        // pending count and stored results stay intact so a later Collect can replay them.
+        if c.collecting && c.collect_expected == Some(self.expected) {
+            c.collecting = false;
+            c.collect_expected = None;
+            c.last_active = Instant::now();
+        }
     }
 }
 
@@ -353,7 +520,9 @@ fn finalize_collection_result(
     c.pending = c.pending.saturating_sub(1);
     c.total_bytes = c.total_bytes.saturating_add(size);
     c.last_active = Instant::now();
-    coll_slot.cv.notify_all();
+    drop(c);
+    // Wake an active Collect stream so it observes the new terminal result.
+    coll_slot.notify.notify_waiters();
 }
 
 
@@ -756,54 +925,39 @@ impl InferenceService for DlService {
         let writer_engine = engine.clone();
         let writer_cancel = cancel.clone();
         let writer = tokio::spawn(async move {
-            // Wait for shutdown and, once started, its drain deadline. Reused across frames so
-            // no new notifier or timer is created per response.
             let shutdown = async {
-                loop {
-                    let notified = writer_engine.shutdown_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if let Some(deadline) = writer_engine.shutdown_deadline() {
-                        tokio::time::sleep_until(deadline.into()).await;
-                        break;
-                    }
-                    notified.await;
+                shutdown_signal(&writer_engine).await;
+                if let Some(deadline) = writer_engine.shutdown_deadline() {
+                    tokio::time::sleep_until(deadline.into()).await;
                 }
             };
-            tokio::pin!(shutdown);
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    msg = done_rx.recv() => msg,
-                    _ = &mut shutdown => {
-                        writer_cancel.cancel();
-                        engine::lock(&writer_inflight).clear();
-                        let _ = writer_tx.send(Err(shutdown_status())).await;
-                        break;
-                    }
-                };
-                let Some(frame) = next else { break };
-                let owns_inflight = frame.owns_inflight;
-                match frame.out {
-                    Ok(resp) => {
-                        // Only the frame that registered the id may clear it; a duplicate
-                        // rejection shares the in-flight original's id and must not evict it.
-                        if owns_inflight {
+            // Bound both waiting for a worker and waiting for a slow reader to make space.
+            let forward = async {
+                while let Some(frame) = done_rx.recv().await {
+                    let Ok(permit) = writer_tx.reserve().await else { break };
+                    if let Ok(resp) = &frame.out {
+                        // A duplicate rejection does not own the original's in-flight id.
+                        if frame.owns_inflight {
                             engine::lock(&writer_inflight).remove(resp.request_id.as_str());
                         }
-                        if writer_tx.send(Ok(resp)).await.is_err() {
-                            writer_cancel.cancel();
-                            break;
-                        }
                     }
-                    Err(status) => {
-                        engine::lock(&writer_inflight).clear();
-                        let _ = writer_tx.send(Err(status)).await;
+                    let terminal = frame.out.is_err();
+                    permit.send(frame.out);
+                    if terminal {
                         break;
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown => {
+                    let _ = writer_tx.try_send(Err(shutdown_status()));
+                }
+                _ = writer_tx.closed() => {}
+                _ = forward => {}
             }
             writer_cancel.cancel();
+            engine::lock(&writer_inflight).clear();
         });
         drop(tx);
         // Reader task: stops accepting new frames on shutdown/cancel and lets already accepted
@@ -1096,7 +1250,7 @@ impl InferenceService for DlService {
                         total_bytes: 0,
                         pending: 0,
                     }),
-                    cv: std::sync::Condvar::new(),
+                    notify: Arc::new(tokio::sync::Notify::new()),
                 });
                 colls.insert(collection_id.clone(), slot.clone());
                 slot
@@ -1138,7 +1292,7 @@ impl InferenceService for DlService {
             c.last_active = Instant::now();
             drop(c);
             // Wake an in-flight Collect so it observes the new accepted request and the seal.
-            slot.cv.notify_all();
+            slot.notify.notify_waiters();
             (slot, rid)
         };
         // Background execution: holds the registration snapshot (and its in-flight reference)
@@ -1241,124 +1395,18 @@ impl InferenceService for DlService {
             c.collect_expected = Some(req.expected_count);
             c.last_active = Instant::now();
         }
-        let (tx, rx) = mpsc::channel::<Result<pb::InferResponse, Status>>(16);
-        let engine = self.engine.clone();
-        let slot_clone = slot.clone();
         let expected = req.expected_count;
-        let work = engine.begin_work();
-        tokio::task::spawn_blocking(move || {
-            let _work = work;
-            // Wait until accepted count reaches expected and all accepted pending are resolved.
-            // During graceful shutdown the Collect is allowed to drain until the grace deadline.
-            let mut shutdown_aborted = false;
-            let ok = {
-                let mut c = engine::lock(&slot_clone.inner);
-                loop {
-                    if tx.is_closed() {
-                        break false;
-                    }
-                    // The shutdown deadline is fixed once shutdown begins; reading it once per
-                    // wakeup also serves as the condvar wait bound below.
-                    let deadline = engine.shutdown_deadline();
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        shutdown_aborted = true;
-                        break false;
-                    }
-                    if c.sealed.is_none() && c.accepted.len() as u32 >= expected {
-                        c.sealed = Some(expected);
-                    }
-                    let sealed_ok = c.sealed == Some(expected);
-                    if sealed_ok && c.results.len() >= expected as usize && c.pending == 0 {
-                        break true;
-                    }
-                    // If sealed with different count, abort
-                    if let Some(s) = c.sealed {
-                        if s != expected {
-                            break false;
-                        }
-                    }
-                    // Wait for a result, seal, Collect end, client cancel or shutdown instead of
-                    // polling on a timer.
-                    c = match deadline {
-                        Some(d) => {
-                            let wait = d.saturating_duration_since(Instant::now());
-                            slot_clone.cv.wait_timeout(c, wait).unwrap_or_else(|e| e.into_inner()).0
-                        }
-                        None => slot_clone.cv.wait(c).unwrap_or_else(|e| e.into_inner()),
-                    };
-                }
-            };
-            let mut consumed_ok = true;
-            if ok {
-                // Take the results in `accepted` order under a single lock, moving both the
-                // response and its request_id out of the map so no id needs to be cloned. Send
-                // outside the lock; on abort put every unsent entry back for a later Collect.
-                let (batch, leftovers) = {
-                    let mut c = engine::lock(&slot_clone.inner);
-                    let mut results = std::mem::take(&mut c.results);
-                    let mut batch = Vec::with_capacity(expected as usize);
-                    for rid in c.accepted.iter().take(expected as usize) {
-                        if let Some(entry) = results.remove_entry(rid) {
-                            batch.push(entry);
-                        }
-                    }
-                    (batch, results)
-                };
-                let mut rest = batch.into_iter();
-                let mut unsent: Vec<(String, pb::InferResponse)> = Vec::new();
-                for (rid, resp) in rest.by_ref() {
-                    if engine.shutdown_expired() || tx.is_closed() {
-                        unsent.push((rid, resp));
-                        consumed_ok = false;
-                        break;
-                    }
-                    if let Err(err) = tx.blocking_send(Ok(resp)) {
-                        if let Ok(resp) = err.0 {
-                            unsent.push((rid, resp));
-                        }
-                        consumed_ok = false;
-                        break;
-                    }
-                }
-                if !consumed_ok {
-                    // Put the untouched entries and every unsent result back so a later Collect
-                    // still observes them.
-                    unsent.extend(rest);
-                    let mut c = engine::lock(&slot_clone.inner);
-                    c.results.extend(leftovers);
-                    c.results.extend(unsent);
-                }
-            }
-            let released;
-            let aborted = !(ok && consumed_ok);
-            if aborted {
-                shutdown_aborted = shutdown_aborted || engine.shutdown_expired();
-            }
-            {
-                let mut c = engine::lock(&slot_clone.inner);
-                c.collecting = false;
-                c.collect_expected = None;
-                released = if !aborted {
-                    c.consumed = true;
-                    let bytes = c.total_bytes;
-                    c.total_bytes = 0;
-                    // All results were moved out while sending; nothing left to clear.
-                    c.results.clear();
-                    bytes
-                } else {
-                    0
-                };
-                c.last_active = Instant::now();
-            }
-            if released > 0 {
-                engine.collection_bytes.fetch_sub(released, Ordering::SeqCst);
-            }
-            if aborted && shutdown_aborted {
-                let _ = tx.blocking_send(Err(shutdown_status()));
-            }
-            slot_clone.cv.notify_all();
-        });
-        let stream = CollectStream { rx, slot };
+        let stream = CollectStream {
+            engine: self.engine.clone(),
+            slot,
+            expected,
+            order: Vec::new(),
+            next: 0,
+            notified: None,
+            shutdown_sleep: None,
+            finished: false,
+            work: Some(self.engine.begin_work()),
+        };
         Ok(Response::new(Box::pin(stream)))
     }
 
