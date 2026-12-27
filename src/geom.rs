@@ -53,17 +53,66 @@ fn append_varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-#[inline]
-fn push_run(out: &mut Vec<u8>, current: &mut u8, run: &mut u64, v: u8, n: u64) {
-    if n == 0 {
-        return;
+/// Column-major RLE stream. Gaps between submitted column fragments are background;
+/// the pending run spans fragments, columns and stripes until the value changes.
+pub(crate) struct WindowRle {
+    height: u64,
+    total: u64,
+    pos: u64,
+    current: u8,
+    run: u64,
+    out: Vec<u8>,
+}
+
+impl WindowRle {
+    pub(crate) fn new(width: usize, height: usize) -> Self {
+        let height = height as u64;
+        Self { height, total: width as u64 * height, pos: 0, current: 0, run: 0, out: Vec::new() }
     }
-    if v != *current {
-        append_varint(out, *run);
-        *run = 0;
-        *current = v;
+
+    fn flush(&mut self) -> Result<(), std::collections::TryReserveError> {
+        // A u64 varint needs at most ten bytes. Reserve before append_varint's infallible pushes.
+        self.out.try_reserve(10)?;
+        append_varint(&mut self.out, self.run);
+        self.run = 0;
+        Ok(())
     }
-    *run += n;
+
+    #[inline]
+    fn push_run(&mut self, v: u8, n: u64) -> Result<(), std::collections::TryReserveError> {
+        if n != 0 {
+            if v != self.current {
+                self.flush()?;
+                self.current = v;
+            }
+            self.run += n;
+        }
+        Ok(())
+    }
+
+    /// Fragments must be disjoint and supplied in increasing column-major order.
+    pub(crate) fn push_column(
+        &mut self,
+        x: usize,
+        y: usize,
+        pixels: impl ExactSizeIterator<Item = u8>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let start = x as u64 * self.height + y as u64;
+        self.push_run(0, start - self.pos)?;
+        self.pos = start + pixels.len() as u64;
+        for v in pixels {
+            self.push_run(v, 1)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, std::collections::TryReserveError> {
+        if self.total != 0 {
+            self.push_run(0, self.total - self.pos)?;
+            self.flush()?;
+        }
+        Ok(self.out)
+    }
 }
 
 /// Column-major RLE encode where only the window `[x_lo, x_hi) x [y_lo, y_hi)` of the
@@ -79,38 +128,17 @@ pub fn rle_encode_window(
     y_hi: usize,
     window: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    let total = width as u64 * height as u64;
-    if total == 0 {
-        return out;
-    }
-    let x_lo = x_lo.min(width);
-    let x_hi = x_hi.clamp(x_lo, width);
-    let y_lo = y_lo.min(height);
-    let y_hi = y_hi.clamp(y_lo, height);
-    if x_lo >= x_hi || y_lo >= y_hi {
-        append_varint(&mut out, total);
-        return out;
-    }
-    let win_w = x_hi - x_lo;
-    let win_h = y_hi - y_lo;
-    let mut current = 0u8;
-    let mut run = 0u64;
-    // Zero columns before the window, then per window column: leading zero rows, window rows
-    // (column-major) and trailing zero rows; then zero columns after the window.
-    push_run(&mut out, &mut current, &mut run, 0, x_lo as u64 * height as u64);
-    let trailing_rows = (height - y_hi) as u64;
-    for c in x_lo..x_hi {
-        push_run(&mut out, &mut current, &mut run, 0, y_lo as u64);
-        let col = c - x_lo;
-        for r in 0..win_h {
-            push_run(&mut out, &mut current, &mut run, window[r * win_w + col], 1);
+    let mut rle = WindowRle::new(width, height);
+    let x_hi = x_hi.min(width);
+    let y_hi = y_hi.min(height);
+    if x_lo < x_hi && y_lo < y_hi {
+        let win_w = x_hi - x_lo;
+        for x in x_lo..x_hi {
+            let pixels = (0..y_hi - y_lo).map(|r| window[r * win_w + (x - x_lo)]);
+            rle.push_column(x, y_lo, pixels).expect("mask RLE allocation failed");
         }
-        push_run(&mut out, &mut current, &mut run, 0, trailing_rows);
     }
-    push_run(&mut out, &mut current, &mut run, 0, (width - x_hi) as u64 * height as u64);
-    append_varint(&mut out, run);
-    out
+    rle.finish().expect("mask RLE allocation failed")
 }
 
 /// Maximum mask elements the decoder will materialize (resource guard; the protocol allows

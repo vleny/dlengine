@@ -693,14 +693,13 @@ impl BilinearTable {
         Ok(Self { key: (sw, sh, dw, dh, crop), xs, ys })
     }
 
-    /// Write output row `j` into `dst` (length >= xs.len()). Same arithmetic as the original
-    /// loop, so outputs are bit-identical.
+    /// Sample row `j` at global columns starting at `left`, writing a local interval.
     #[inline]
-    fn row(&self, src: &[f32], sw: usize, j: usize, dst: &mut [f32]) {
+    fn row(&self, src: &[f32], sw: usize, j: usize, left: usize, dst: &mut [f32]) {
         let (y0, y1, fy, omy) = self.ys[j];
         let row0 = y0 * sw;
         let row1 = y1 * sw;
-        for (i, &(x0, x1, fx, omx)) in self.xs.iter().enumerate() {
+        for (i, &(x0, x1, fx, omx)) in self.xs[left..left + dst.len()].iter().enumerate() {
             let p00 = src[row0 + x0];
             let p10 = src[row0 + x1];
             let p01 = src[row1 + x0];
@@ -837,52 +836,40 @@ fn with_bilinear_tables<R>(
 #[derive(Default)]
 struct SegScratch {
     logits: Vec<f32>,
-    canvas_rows: Vec<f32>,
-    /// Row generation marks; a row is valid for the current detection when its mark equals `gen`.
-    row_gen: Vec<u32>,
-    gen: u32,
+    canvas_rows: [Vec<f32>; 2],
+    stripe: Vec<u8>,
 }
 
 const SEG_SCRATCH_MAX_BYTES: usize = 16 << 20;
+const SEG_STRIPE_MAX_COLS: usize = 64;
+const SEG_STRIPE_MAX_BYTES: usize = 256 << 10;
 
 thread_local! {
     static SEG_SCRATCH: std::cell::RefCell<SegScratch> = std::cell::RefCell::new(SegScratch::default());
 }
 
-/// Resize a scratch buffer to `len` while keeping its existing capacity (input sizes may vary
-/// between requests). Newly added elements are zeroed; existing elements are left as-is.
-fn resize_scratch<T: Clone + Default>(buf: &mut Vec<T>, len: usize) -> Result<(), std::collections::TryReserveError> {
+/// Keep the high-water length: each used interval is overwritten before it is read.
+fn grow_scratch<T: Clone + Default>(buf: &mut Vec<T>, len: usize) -> CResult<()> {
     if buf.len() < len {
-        buf.try_reserve(len - buf.len())?;
+        buf.try_reserve_exact(len - buf.len()).map_err(|_| oom())?;
+        buf.resize(len, T::default());
     }
-    buf.resize(len, T::default());
     Ok(())
 }
 
 impl SegScratch {
-    /// Resize the buffers to the requested shapes. Existing buffers of the same length are
-    /// kept as-is: stale `logits` values are cleared per detection sub-rectangle and stale
-    /// `canvas_rows` are guarded by `row_gen`.
-    fn prepare(&mut self, proto_cells: usize, canvas_cells: usize, canvas_h: usize) -> CResult<()> {
-        resize_scratch(&mut self.logits, proto_cells).map_err(|_| oom())?;
-        resize_scratch(&mut self.canvas_rows, canvas_cells).map_err(|_| oom())?;
-        resize_scratch(&mut self.row_gen, canvas_h).map_err(|_| oom())?;
+    fn prepare(&mut self, span: usize, cols: usize, rows: usize) -> CResult<()> {
+        let pixels = cols.checked_mul(rows).filter(|&n| n <= SEG_STRIPE_MAX_BYTES).ok_or_else(oom)?;
+        grow_scratch(&mut self.stripe, pixels)?;
+        for row in &mut self.canvas_rows {
+            grow_scratch(row, span)?;
+        }
         Ok(())
     }
 
-}
-
-fn next_row_gen(gen: &mut u32, row_gen: &mut [u32]) -> u32 {
-    match gen.checked_add(1) {
-        Some(g) => {
-            *gen = g;
-            g
-        }
-        None => {
-            row_gen.fill(0);
-            *gen = 1;
-            1
-        }
+    fn retained_bytes(&self) -> usize {
+        let floats = self.logits.capacity() + self.canvas_rows[0].capacity() + self.canvas_rows[1].capacity();
+        floats * std::mem::size_of::<f32>() + self.stripe.capacity()
     }
 }
 
@@ -895,7 +882,6 @@ struct SegDecode<'a, 'b> {
     nm: usize,
     hm: usize,
     wm: usize,
-    canvas_w: usize,
     ow: usize,
     oh: usize,
     base: usize,
@@ -907,6 +893,64 @@ struct SegDecode<'a, 'b> {
 }
 
 impl SegDecode<'_, '_> {
+    fn encode_window(
+        &self,
+        scratch: &mut SegScratch,
+        b: [f32; 4],
+        xs: std::ops::Range<usize>,
+        ys: std::ops::Range<usize>,
+    ) -> CResult<Vec<u8>> {
+        let mut rle = geom::WindowRle::new(self.ow, self.oh);
+        // A stripe contains complete columns. If even one column exceeds the cap, emit
+        // consecutive fragments of that column before moving on to the next one.
+        let rows = ys.len().min(SEG_STRIPE_MAX_BYTES);
+        let cols = (SEG_STRIPE_MAX_BYTES / rows).min(SEG_STRIPE_MAX_COLS);
+        for start in (xs.start..xs.end).step_by(cols) {
+            let width = cols.min(xs.end - start);
+            let samples = &self.to_orig.xs[start..start + width];
+            // Both sample indices are monotone, including the clamped endpoints.
+            let left = samples[0].0;
+            let span = samples[width - 1].1 - left + 1;
+            scratch.prepare(span, width, rows)?;
+            let SegScratch { logits, canvas_rows, stripe } = scratch;
+            let mut cached = [None; 2];
+            for top in (ys.start..ys.end).step_by(rows) {
+                let height = rows.min(ys.end - top);
+                for y in top..top + height {
+                    let (y0, y1, fy, omy) = self.to_orig.ys[y];
+                    // Neighbours are equal or adjacent, so distinct rows never share a slot.
+                    for r in [y0, y1] {
+                        let slot = r % 2;
+                        if cached[slot] != Some(r) {
+                            self.to_canvas.row(logits, self.wm, r, left, &mut canvas_rows[slot][..span]);
+                            cached[slot] = Some(r);
+                        }
+                    }
+                    let row0 = &canvas_rows[y0 % 2];
+                    let row1 = &canvas_rows[y1 % 2];
+                    let cy = y as f32 + 0.5;
+                    for (col, &(x0, x1, fx, omx)) in samples.iter().enumerate() {
+                        let p00 = row0[x0 - left];
+                        let p10 = row0[x1 - left];
+                        let p01 = row1[x0 - left];
+                        let p11 = row1[x1 - left];
+                        let t = p00 * omx + p10 * fx;
+                        let bb = p01 * omx + p11 * fx;
+                        let v = t * omy + bb * fy;
+                        let cx = (start + col) as f32 + 0.5;
+                        let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                        stripe[col * height + (y - top)] =
+                            u8::from(fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]);
+                    }
+                }
+                for (col, pixels) in stripe[..width * height].chunks_exact(height).enumerate() {
+                    rle.push_column(start + col, top, pixels.iter().copied()).map_err(|_| oom())?;
+                }
+            }
+        }
+        rle.finish().map_err(|_| oom())
+    }
+
     fn run(&self, scratch: &mut SegScratch) -> CResult<ItemOutput> {
         let SegDecode {
             ctx,
@@ -916,7 +960,6 @@ impl SegDecode<'_, '_> {
             nm,
             hm,
             wm,
-            canvas_w,
             ow,
             oh,
             base,
@@ -927,9 +970,7 @@ impl SegDecode<'_, '_> {
             to_orig,
         } = *self;
         let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
-        let SegScratch { logits, canvas_rows, row_gen, gen: row_gen_counter } = scratch;
-        let mut window: Vec<u8> = Vec::new();
-        let mut detections = Vec::with_capacity(keep.len());
+        let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
         for &i in keep {
             let cd = &cands[i];
             // Step 5 & 6: sigmoid > 0.5 and restrict to bbox [x1,x2]x[y1,y2] by pixel center.
@@ -943,7 +984,7 @@ impl SegDecode<'_, '_> {
             let y_lo = (((b[1] - 0.5).floor() as i64).saturating_sub(1)).clamp(0, oh as i64) as usize;
             let y_hi = (((b[3] - 0.5).ceil() as i64).saturating_add(2)).clamp(0, oh as i64) as usize;
             if x_lo >= x_hi || y_lo >= y_hi {
-                let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &[]);
+                let rle = geom::WindowRle::new(ow, oh).finish().map_err(|_| oom())?;
                 detections.push(Detection {
                     class_id: cd.class_id as i32,
                     label: ctx.pd.labels[cd.class_id].clone(),
@@ -972,6 +1013,7 @@ impl SegDecode<'_, '_> {
                     py_hi = py_hi.max(p0).max(p1);
                 }
             }
+            let logits = &mut scratch.logits;
             for py in py_lo..=py_hi {
                 logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
             }
@@ -987,48 +1029,7 @@ impl SegDecode<'_, '_> {
                     }
                 }
             }
-            let win_w = x_hi - x_lo;
-            let win_h = y_hi - y_lo;
-            window.clear();
-            let win_len = win_w.checked_mul(win_h).ok_or_else(oom)?;
-            window.try_reserve(win_len).map_err(|_| oom())?;
-            window.resize(win_len, 0);
-            // Upsample only the canvas rows the window needs, once per detection. Generation
-            // marks avoid clearing the whole row-ready array for every detection.
-            // `to_orig.ys` already maps into the crop window `[top, top + content_h)`.
-            let gen = next_row_gen(row_gen_counter, row_gen);
-            for &(cy0, cy1, _, _) in &to_orig.ys[y_lo..y_hi] {
-                for r in [cy0, cy1] {
-                    if row_gen[r] != gen {
-                        let row = &mut canvas_rows[r * canvas_w..(r + 1) * canvas_w];
-                        to_canvas.row(logits, wm, r, row);
-                        row_gen[r] = gen;
-                    }
-                }
-            }
-            for y in y_lo..y_hi {
-                let (y0, y1, fy, omy) = to_orig.ys[y];
-                let row0 = &canvas_rows[y0 * canvas_w..(y0 + 1) * canvas_w];
-                let row1 = &canvas_rows[y1 * canvas_w..(y1 + 1) * canvas_w];
-                let cy = y as f32 + 0.5;
-                let win_row = (y - y_lo) * win_w;
-                for x in x_lo..x_hi {
-                    let (x0, x1, fx, omx) = to_orig.xs[x];
-                    let p00 = row0[x0];
-                    let p10 = row0[x1];
-                    let p01 = row1[x0];
-                    let p11 = row1[x1];
-                    let t = p00 * omx + p10 * fx;
-                    let bb = p01 * omx + p11 * fx;
-                    let v = t * omy + bb * fy;
-                    let cx = x as f32 + 0.5;
-                    let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
-                    if fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3] {
-                        window[win_row + (x - x_lo)] = 1;
-                    }
-                }
-            }
-            let rle = geom::rle_encode_window(ow, oh, x_lo, x_hi, y_lo, y_hi, &window);
+            let rle = self.encode_window(scratch, b, x_lo..x_hi, y_lo..y_hi)?;
             detections.push(Detection {
                 class_id: cd.class_id as i32,
                 label: ctx.pd.labels[cd.class_id].clone(),
@@ -1086,9 +1087,7 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         return Ok(ItemOutput { detections: Vec::new(), scores: vec![] });
     }
     let proto_cells = hm.checked_mul(wm).ok_or_else(oom)?;
-    let canvas_cells = canvas_h.checked_mul(canvas_w).ok_or_else(oom)?;
-    let scratch_bytes = (proto_cells + canvas_cells) * std::mem::size_of::<f32>()
-        + canvas_h * std::mem::size_of::<u32>();
+    let proto_bytes = proto_cells.checked_mul(std::mem::size_of::<f32>()).ok_or_else(oom)?;
     let key_canvas = (wm, hm, canvas_w, canvas_h, None);
     let key_orig = (canvas_w, canvas_h, ow, oh, crop);
     with_bilinear_tables(key_canvas, Some(key_orig), |to_canvas, to_orig| {
@@ -1101,7 +1100,6 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
             nm,
             hm,
             wm,
-            canvas_w,
             ow,
             oh,
             base,
@@ -1112,13 +1110,18 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
             to_orig,
         };
         let decode_with = |scratch: &mut SegScratch| -> CResult<ItemOutput> {
-            scratch.prepare(proto_cells, canvas_cells, canvas_h)?;
+            grow_scratch(&mut scratch.logits, proto_cells)?;
             seg.run(scratch)
         };
-        if scratch_bytes <= SEG_SCRATCH_MAX_BYTES {
+        if proto_bytes <= SEG_SCRATCH_MAX_BYTES {
             if let Some(res) = SEG_SCRATCH.with(|cell| {
                 let mut scratch = cell.try_borrow_mut().ok()?;
-                Some(decode_with(&mut scratch))
+                let result = decode_with(&mut scratch);
+                // Stripe and row capacities depend on the actual boxes, not just the canvas.
+                if scratch.retained_bytes() > SEG_SCRATCH_MAX_BYTES {
+                    *scratch = SegScratch::default();
+                }
+                Some(result)
             }) {
                 return res;
             }
