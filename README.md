@@ -95,7 +95,7 @@ just build
 - 多卡放置：候选卡中选剩余预算最多且当前空闲显存足够的一张；预算不足时先按 LRU 淘汰该卡上无 in-flight 的 `READY` 模型再试。
 - 指定卡创建会话失败时依次尝试其余候选卡（stderr 记 `trying another device`），全部失败或均无预算才回退 CPU（`no CUDA device can hold model ...; falling back to CPU`）。
 - 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
-- CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 memory pattern 与 conv workspace；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
+- CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider` 才判定 CUDA 不可用并回退；API 不可用或无子图信息时按 CUDA 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`。
 - 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
@@ -108,7 +108,7 @@ just build
   - 预算不足且无可淘汰模型时回退 CPU 加载（stderr 记 `no CUDA device can hold model ...; falling back to CPU`）。
   - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
 - **副本等待队列**：无空闲副本时请求按优先级排队——临近 gRPC deadline 的请求优先（EDF，按截止时间从早到晚），无 deadline 的请求按到达顺序（FIFO）排在后面；等待超过 1 秒的请求提升为最高优先级（同类 FIFO），避免被持续到来的紧急请求饿死。仅队列头部的请求可认领空闲副本或触发扩容；`InferTiming.wait_ns` 仍为从请求开始到取得副本的等待时间。
-- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。推理阶段发生 panic 的副本会被标记为不可用并在请求结束后丢弃（扣减显存计数；若为最后一个副本则模型回到 `IDLE`，下次请求重建），后续请求不再复用该会话。
+- **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。单次 `Run` 成功（单图、单请求单批或跨请求合批）后先退出 scratch 临界区并释放推理输入预算许可，再交还副本供下一请求执行；本请求的 CPU 后处理继续读取已分离的 ONNX Runtime 输出，同时持有副本会话引用直至输出与后处理结束。每个副本最多允许一批已分离输出，无可用槽位时或多次 `Run` 路径（分窗、逐项推理）仍在请求期间持有副本；请求的 `SlotLease`、shm 租约与原始输入均保持到响应完成。推理阶段发生 panic 的副本会被标记为不可用并在请求结束后丢弃（若仍有已分离输出在解码，显存计数扣减与设备同步延后到后端会话实际销毁；若为最后一个副本则模型回到 `IDLE`，下次请求重建），后续请求不再复用该会话。
 - **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
 - `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 

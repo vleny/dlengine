@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
+use super::scheduler::DetachedReplica;
 use super::{
     CancelToken, Engine, MAX_RESPONSE_BYTES,
     MAX_TOTAL_PAYLOAD_BYTES, ModelBinding, ModelSlot,
@@ -112,7 +113,7 @@ pub fn execute_prepared(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_inference(
     slot: &Arc<ModelSlot>,
-    guard: &ReplicaGuard,
+    guard: ReplicaGuard,
     engine: &Engine,
     prepared: &PreparedRequest,
     request_id: &str,
@@ -141,14 +142,61 @@ pub(crate) fn run_inference(
     let mut infer_ns: u64 = 0;
     let mut postprocess_ns: u64 = 0;
     let workers = preprocess_workers(n_items);
-    let results: Vec<pb::ItemResult> = if batchable {
+    let results: Vec<pb::ItemResult> = if n_items == 1 {
+        let too_large = || CErr::new(Code::EngineUnavailable, "profile input tensor exceeds 512 MiB");
+        let per = per_item_elems.ok_or_else(too_large)?;
+        per.checked_mul(std::mem::size_of::<f32>())
+            .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
+            .ok_or_else(too_large)?;
+        let Some(replica) = guard.replica() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        let outs = with_scratch(engine, replica, per, cancel, deadline, |scratch| {
+            let item = &prepared.items[0];
+            let t0 = Instant::now();
+            let img = geom::ImageRef::new(item.orig_w, item.orig_h, item.color, &item.pixels);
+            let pre = geom::preprocess_for_profile_into(
+                img,
+                target_w,
+                target_h,
+                dst_color,
+                task,
+                Some((request_id, 0)),
+                scratch,
+            )
+            .map_err(|mut e| {
+                e.item_index = Some(0);
+                e
+            });
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            pre?;
+            let t0 = Instant::now();
+            let outs = run_session(
+                &guard,
+                slot,
+                request_id,
+                scratch,
+                &[1, 3, target_h as usize, target_w as usize],
+            )?;
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            Ok::<RawSessionOutputs, CErr>(outs)
+        })?;
+        let output = RunOutput::attach(guard, outs);
+        let t0 = Instant::now();
+        let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+            let mapped = map_outputs(slot, &output.outs)?;
+            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+        })?;
+        postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        decoded
+    } else if batchable {
         let Some(per) = per_item_elems else {
             return Err(CErr::new(Code::EngineUnavailable, "inference tensor size overflow"));
         };
         let Some(replica) = guard.replica() else {
             return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
         };
-        with_scratch(engine, replica, per * n_items, cancel, deadline, |buf| {
+        let outs = with_scratch(engine, replica, per * n_items, cancel, deadline, |buf| {
             let t0 = Instant::now();
             stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
                 preprocess_batch(
@@ -164,16 +212,18 @@ pub(crate) fn run_inference(
             })?;
             preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
             let t0 = Instant::now();
-            let outs = run_session(guard, slot, request_id, buf, &[n_items, 3, target_h as usize, target_w as usize])?;
+            let outs = run_session(&guard, slot, request_id, buf, &[n_items, 3, target_h as usize, target_w as usize])?;
             infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            let mapped = map_outputs(slot, &outs)?;
-            let t0 = Instant::now();
-            let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
-            })?;
-            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
-            Ok::<Vec<pb::ItemResult>, CErr>(decoded)
-        })?
+            Ok::<RawSessionOutputs, CErr>(outs)
+        })?;
+        let output = RunOutput::attach(guard, outs);
+        let mapped = map_outputs(slot, &output.outs)?;
+        let t0 = Instant::now();
+        let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+        })?;
+        postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        decoded
     } else if batch_fits && n_items > 1 && workers > 1 {
         // Not batch-inferable, but all per-item tensors fit the payload budget: preprocess
         // every item in parallel up front, then run single-item inference sequentially and
@@ -206,7 +256,7 @@ pub(crate) fn run_inference(
                 let tensor = &buf[i * per..(i + 1) * per];
                 let t0 = Instant::now();
                 let outs = match run_session(
-                    guard,
+                    &guard,
                     slot,
                     request_id,
                     tensor,
@@ -301,7 +351,7 @@ pub(crate) fn run_inference(
                         break;
                     }
                     let t0 = Instant::now();
-                    let outs = run_session(guard, slot, request_id, buf, &[n, 3, target_h as usize, target_w as usize])?;
+                    let outs = run_session(&guard, slot, request_id, buf, &[n, 3, target_h as usize, target_w as usize])?;
                     infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     let mapped = map_outputs(slot, &outs)?;
                     let t0 = Instant::now();
@@ -341,7 +391,7 @@ pub(crate) fn run_inference(
                 }
                 let t0 = Instant::now();
                 let outs = match run_session(
-                    guard,
+                    &guard,
                     slot,
                     request_id,
                     scratch,
@@ -732,7 +782,34 @@ pub(crate) fn run_session(
     }
 }
 
-type RawSessionOutputs = Vec<(String, DynValue)>;
+pub(crate) type RawSessionOutputs = Vec<(String, DynValue)>;
+
+/// Owner guards are never read; they only keep the session and replica alive until `outs` drops.
+#[allow(dead_code)]
+enum OutputOwner {
+    Detached(DetachedReplica),
+    Guard(ReplicaGuard),
+}
+
+/// A successful single Run's outputs together with the reference that keeps the session and
+/// output allocator alive during decode. Field order matters: `outs` drops before `_owner`, so
+/// every ORT value is released before its session can be destroyed.
+pub(crate) struct RunOutput {
+    pub(crate) outs: RawSessionOutputs,
+    _owner: OutputOwner,
+}
+
+impl RunOutput {
+    /// Release the replica for the next Run when a detached-output slot is free; otherwise keep
+    /// the guard (and its busy flag) held until this value drops.
+    pub(crate) fn attach(guard: ReplicaGuard, outs: RawSessionOutputs) -> Self {
+        let owner = match guard.try_detach() {
+            Ok(detached) => OutputOwner::Detached(detached),
+            Err(guard) => OutputOwner::Guard(guard),
+        };
+        Self { outs, _owner: owner }
+    }
+}
 
 /// Borrow tensor data from the still-alive session outputs into `RawOutputs`.
 pub(crate) fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {

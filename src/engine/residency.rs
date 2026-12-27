@@ -233,7 +233,7 @@ impl Engine {
     /// Remove a replica whose backend panicked from the pool and release its VRAM accounting.
     /// When it was the last replica the slot returns to `IDLE`, so the next request loads a
     /// fresh primary replica instead of waiting for a session that can never serve again.
-    pub(crate) fn discard_unhealthy_replica(&self, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
+    pub(crate) fn discard_unhealthy_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
         let (vram, ordinal, remaining) = {
             let mut inner = lock(&slot.inner);
             let Some(pos) = inner.replicas.iter().position(|r| Arc::ptr_eq(r, &replica)) else {
@@ -251,24 +251,29 @@ impl Engine {
             }
             (vram, ordinal, inner.replicas.len())
         };
-        // Dropping the last reference destroys the poisoned backend session; release VRAM
-        // accounting and synchronize the device only after that.
+        // Detached outputs may still hold this replica alive while they decode. Defer VRAM
+        // accounting and device synchronization until the last reference drops (the backend field
+        // of Replica drops before ReplicaRetire).
+        replica.defer_vram_release(self, vram, ordinal);
         drop(replica);
-        if let Some(ord) = ordinal {
-            if vram > 0 {
-                let mut committed = lock(&self.device_committed);
-                let e = committed.entry(ord).or_insert(0);
-                *e = e.saturating_sub(vram);
-            }
-            if !self.is_shutting_down() {
-                crate::runtime::cuda_synchronize(ord);
-            }
-        }
         eprintln!(
             "dlengine: discarded unhealthy replica for model `{}` ({remaining} replica(s) remaining)",
             slot.model_id
         );
         slot.notify_waiters();
+    }
+
+    /// Release deferred VRAM accounting after a discarded replica's backend session is destroyed.
+    pub(crate) fn release_replica_vram(&self, vram: u64, ordinal: Option<usize>) {
+        let Some(ord) = ordinal else { return };
+        if vram > 0 {
+            let mut committed = lock(&self.device_committed);
+            let e = committed.entry(ord).or_insert(0);
+            *e = e.saturating_sub(vram);
+        }
+        if !self.is_shutting_down() {
+            crate::runtime::cuda_synchronize(ord);
+        }
     }
 
     /// Whether another replica may be added for `slot` (count limit and VRAM budget).
