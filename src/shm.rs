@@ -2,6 +2,7 @@
 
 use crate::err::{CErr, CResult, Code};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::collections::BTreeMap;
 
 #[cfg(windows)]
@@ -232,7 +233,7 @@ pub struct RegisteredPool {
     pub pool_name: String,
     pub slot_count: u32,
     pub slot_size: u64,
-    pub mapped: MappedPool,
+    pub mapped: Arc<MappedPool>,
     /// per-slot committed seq (initial 0) and occupied flag
     pub committed: Vec<u64>,
     pub occupied: Vec<bool>,
@@ -321,7 +322,7 @@ pub fn register_pool(
         pool_name: pool_name.to_string(),
         slot_count,
         slot_size,
-        mapped,
+        mapped: Arc::new(mapped),
         committed: vec![0; slot_count as usize],
         occupied: vec![false; slot_count as usize],
     };

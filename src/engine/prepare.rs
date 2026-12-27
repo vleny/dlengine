@@ -5,7 +5,7 @@ use crate::imaging::{self, ImgFormat};
 use crate::manifest::{validate_input_size, ColorFormat, InputSize, InputSpec};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
-use crate::shm::{ReadError, ShmRegistry};
+use crate::shm::{MappedPool, ReadError, ShmRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -117,36 +117,91 @@ pub fn validate_request_level(
     Ok((slot, params))
 }
 
-/// Guard holding shm slot occupancy until terminal response.
+/// The mapping stays alive independently of the registry guard. Copy only while leased.
+pub(super) struct ShmRead {
+    pub(super) idx: usize,
+    mapped: Arc<MappedPool>,
+    start: Option<usize>,
+    len: usize,
+}
+
+impl ShmRead {
+    pub(super) fn read(&self) -> Result<Vec<u8>, ReadError> {
+        let start = self.start.ok_or(ReadError::OutOfRange)?;
+        let mut data = Vec::new();
+        self.mapped.read_into_detailed(start, self.len, &mut data)?;
+        Ok(data)
+    }
+}
+
+/// Guard holding shm slot occupancy until terminal response or Submit snapshot completion.
 pub struct ShmLease {
     engine: Arc<Engine>,
-    /// session_id -> slots (pool_name, slot_index) to release; empty list means no lease
-    pub(super) sessions: Vec<(String, Vec<(String, u32)>)>,
+    /// Reuse the validated references as release records, grouped by session.
+    slots: Vec<(usize, pb::ShmSlot)>,
 }
 
 impl ShmLease {
     pub fn empty(engine: Arc<Engine>) -> Self {
-        Self { engine, sessions: Vec::new() }
+        Self { engine, slots: Vec::new() }
+    }
+
+    /// Called once under the same lock as validation. The caller owns the lease outside
+    /// the guard's scope so unwinding always unlocks the registry before Drop re-locks it.
+    pub(super) fn commit_validated(
+        &mut self,
+        reg: &mut ShmRegistry,
+        mut slots: Vec<(usize, pb::ShmSlot)>,
+    ) -> Result<Vec<ShmRead>, ReadError> {
+        let mut reads = crate::alloc::with_capacity(slots.len()).map_err(|_| ReadError::OutOfMemory)?;
+        for (idx, s) in &slots {
+            let pool = &reg.sessions[&s.session_id].pools[&s.pool_name];
+            // Report offset overflow in read order, after seq commit, like a short read.
+            let start = u64::from(s.slot_index)
+                .checked_mul(pool.slot_size)
+                .and_then(|v| usize::try_from(v).ok());
+            reads.push(ShmRead {
+                idx: *idx,
+                mapped: pool.mapped.clone(),
+                start,
+                len: s.data_size as usize,
+            });
+        }
+
+        // Only the release records change order. No allocation or fallible work after this point.
+        slots.sort_unstable_by(|a, b| a.1.session_id.cmp(&b.1.session_id));
+        self.slots = slots;
+        for group in self.slots.chunk_by(|a, b| a.1.session_id == b.1.session_id) {
+            let sess = reg.sessions.get_mut(&group[0].1.session_id).expect("validated session");
+            sess.in_use.fetch_add(1, Ordering::SeqCst);
+            for (_, s) in group {
+                let pool = sess.pools.get_mut(&s.pool_name).expect("validated pool");
+                let si = s.slot_index as usize;
+                pool.committed[si] = s.seq;
+                pool.occupied[si] = true;
+            }
+        }
+        Ok(reads)
     }
 }
 
 impl Drop for ShmLease {
     fn drop(&mut self) {
-        if self.sessions.is_empty() {
+        if self.slots.is_empty() {
             return;
         }
         let mut reg = lock(&self.engine.shm);
-        release_occupancy(&mut reg, &self.sessions);
+        super::release_occupancy(&mut reg, &self.slots);
         reg.expire();
     }
 }
 
-pub(crate) fn release_occupancy(reg: &mut ShmRegistry, sessions: &[(String, Vec<(String, u32)>)]) {
-    for (session_id, slots) in sessions {
-        if let Some(sess) = reg.sessions.get_mut(session_id) {
-            for (pool, idx) in slots {
-                if let Some(p) = sess.pools.get_mut(pool) {
-                    if let Some(occ) = p.occupied.get_mut(*idx as usize) {
+pub(crate) fn release_occupancy(reg: &mut ShmRegistry, slots: &[(usize, pb::ShmSlot)]) {
+    for group in slots.chunk_by(|a, b| a.1.session_id == b.1.session_id) {
+        if let Some(sess) = reg.sessions.get_mut(&group[0].1.session_id) {
+            for (_, s) in group {
+                if let Some(p) = sess.pools.get_mut(&s.pool_name) {
+                    if let Some(occ) = p.occupied.get_mut(s.slot_index as usize) {
                         *occ = false;
                     }
                 }
@@ -469,51 +524,17 @@ pub fn prepare_bound(
                 return Err(CErr::new(Code::EngineUnavailable, "shm slot is occupied").with_item(*idx as u32));
             }
         }
-        // All slots valid: commit seq and occupy atomically.
-        let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
-        for (idx, s) in &shm_refs {
-            let sess = reg
-                .sessions
-                .get_mut(&s.session_id)
-                .ok_or_else(|| CErr::input_item(*idx as u32, "unknown or expired shm session"))?;
-            let pool = sess
-                .pools
-                .get_mut(&s.pool_name)
-                .ok_or_else(|| CErr::input_item(*idx as u32, "pool is not registered in session"))?;
-            let si = s.slot_index as usize;
-            pool.committed[si] = s.seq;
-            pool.occupied[si] = true;
-            per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
-        }
-        for s in per_session.keys() {
-            if let Some(sess) = reg.sessions.get_mut(s) {
-                sess.in_use.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        lease.sessions = per_session.into_iter().collect();
-        // Read slot data (seq commits persist even if a read fails).
-        let mut data_by_idx: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        for (idx, s) in &shm_refs {
-            let sess = reg
-                .sessions
-                .get(&s.session_id)
-                .ok_or_else(|| CErr::input_item(*idx as u32, "unknown or expired shm session"))?;
-            let pool = sess
-                .pools
-                .get(&s.pool_name)
-                .ok_or_else(|| CErr::input_item(*idx as u32, "pool is not registered in session"))?;
-            let start = (s.slot_index as u64)
-                .checked_mul(pool.slot_size)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| CErr::input_item(*idx as u32, "slot data out of mapped range"))?;
-            let mut data = Vec::new();
-            if let Err(e) = pool.mapped.read_into_detailed(start, s.data_size as usize, &mut data) {
-                // `lease` drops and releases occupancy when returning.
-                return Err(shm_read_error(*idx as u32, e));
-            }
-            data_by_idx.insert(*idx, data);
-        }
+        let first_idx = shm_refs[0].0;
+        let reads = lease.commit_validated(&mut reg, shm_refs)
+            .map_err(|e| shm_read_error(first_idx as u32, e))?;
         drop(reg);
+
+        // Keep read failures ahead of row compaction errors. Committed seq survives either.
+        let mut data_by_idx = crate::alloc::with_capacity(reads.len()).map_err(|_| payload_oom(first_idx))?;
+        for read in reads {
+            let data = read.read().map_err(|e| shm_read_error(read.idx as u32, e))?;
+            data_by_idx.push((read.idx, data));
+        }
         let mut shm_iter = data_by_idx.into_iter();
         for (idx, c) in checked.into_iter().enumerate() {
             match c.data {

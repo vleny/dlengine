@@ -5,12 +5,10 @@ use crate::geom;
 use crate::manifest::{ColorFormat, InputSize, Task};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
-use crate::shm::ReadError;
 use bytes::Bytes;
 use ort::value::DynValue;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use super::{
@@ -21,7 +19,7 @@ use super::{
     STAGE_PREPROCESS, ShmLease, SlotLease,
     bind_model, check_shm_static, check_wait_abort,
     lock, log_panic, log_request_panic,
-    panic_payload_message, prepare_bound, release_occupancy,
+    panic_payload_message, prepare_bound,
     reset_panic_log_marker, shm_read_error, stage_guard,
     stage_name, validate_bound_request, with_scratch,
 };
@@ -824,21 +822,22 @@ pub fn snapshot_payloads(
         }
     }
     if !shm_pending.is_empty() {
+        // Declare the lease first: even on panic the registry guard must drop before it.
+        let mut lease = ShmLease::empty(engine.clone());
+        let mut reads = Vec::new();
+        let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
         let mut reg = lock(&engine.shm);
         reg.expire();
-        let mut item_err: BTreeMap<usize, CErr> = BTreeMap::new();
         if !has_reject {
-            // Static checks per item in item order; a bad item still lets later valid shm items be
-            // read and released before SubmitResponse so no slot occupancy leaks.
-            let mut valid: Vec<(usize, pb::ShmSlot)> = Vec::new();
-            for (idx, s) in &shm_pending {
-                match check_shm_static(&reg, s, *idx as u32) {
-                    Ok(()) => valid.push((*idx, s.clone())),
-                    Err(e) => {
-                        item_err.insert(*idx, e);
-                    }
+            // A static rejection does not prevent snapshotting the other valid slots.
+            let mut valid = shm_pending;
+            valid.retain(|(idx, s)| match check_shm_static(&reg, s, *idx as u32) {
+                Ok(()) => true,
+                Err(e) => {
+                    item_err.insert(*idx, e);
+                    false
                 }
-            }
+            });
             // seq then occupancy across all valid slots before any mutation.
             let mut seq_ok = true;
             for (idx, s) in &valid {
@@ -895,64 +894,25 @@ pub fn snapshot_payloads(
                     }
                 }
             }
-            if occ_ok {
-                // Commit seq for all referenced slots (persists even if a read fails) and take
-                // occupancy for the read; occupancy is released before SubmitResponse.
-                for (_, s) in &valid {
-                    let Some(sess) = reg.sessions.get_mut(&s.session_id) else { continue };
-                    let Some(pool) = sess.pools.get_mut(&s.pool_name) else { continue };
-                    let si = s.slot_index as usize;
-                    pool.committed[si] = s.seq;
-                    pool.occupied[si] = true;
-                }
-                let mut per_session: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
-                for (_, s) in &valid {
-                    per_session.entry(s.session_id.clone()).or_default().push((s.pool_name.clone(), s.slot_index));
-                }
-                for sess_id in per_session.keys() {
-                    if let Some(sess) = reg.sessions.get_mut(sess_id) {
-                        sess.in_use.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                let mut reads: Vec<(usize, Result<Vec<u8>, ReadError>)> = Vec::new();
-                for (idx, s) in &valid {
-                    let Some(sess) = reg.sessions.get(&s.session_id) else {
-                        item_err.insert(
-                            *idx,
-                            CErr::input_item(*idx as u32, "unknown or expired shm session"),
-                        );
-                        continue;
-                    };
-                    let Some(pool) = sess.pools.get(&s.pool_name) else {
-                        item_err.insert(
-                            *idx,
-                            CErr::input_item(*idx as u32, "pool is not registered in session"),
-                        );
-                        continue;
-                    };
-                    let mut data = Vec::new();
-                    let r = usize::try_from(s.slot_index as u64 * pool.slot_size)
-                        .map_err(|_| ReadError::OutOfRange)
-                        .and_then(|start| {
-                            pool.mapped
-                                .read_into_detailed(start, s.data_size as usize, &mut data)
-                                .map(|()| data)
-                        });
-                    reads.push((*idx, r));
-                }
-                let released: Vec<(String, Vec<(String, u32)>)> = per_session.into_iter().collect();
-                release_occupancy(&mut reg, &released);
-                reg.expire();
-                for (idx, r) in reads {
-                    match r {
-                        Ok(data) => items[idx].storage = SnapshotStorage::Pixels(data.into()),
-                        Err(e) => {
-                            item_err.insert(idx, shm_read_error(idx as u32, e));
-                        }
+            if occ_ok && !valid.is_empty() {
+                let first_idx = valid[0].0;
+                match lease.commit_validated(&mut reg, valid) {
+                    Ok(plan) => reads = plan,
+                    Err(e) => {
+                        item_err.insert(first_idx, shm_read_error(first_idx as u32, e));
                     }
                 }
             }
         }
+        drop(reg);
+        for read in reads {
+            let idx = read.idx;
+            items[idx].storage = match read.read() {
+                Ok(data) => SnapshotStorage::Pixels(data.into()),
+                Err(e) => SnapshotStorage::Reject(shm_read_error(idx as u32, e)),
+            };
+        }
+        drop(lease);
         for (idx, e) in item_err {
             items[idx].storage = SnapshotStorage::Reject(e);
         }
