@@ -86,7 +86,7 @@ pub struct DecodedImage {
     pub color: ColorFormat,
     pub pixels: Vec<u8>,
     /// Decode-budget reservation held for as long as the pixel buffer lives.
-    _permit: Option<crate::alloc::BudgetPermit>,
+    pub(crate) permit: crate::alloc::BudgetPermit,
 }
 
 /// Metadata-only image description returned by `decode_info` and `validate_export_image`.
@@ -228,7 +228,7 @@ fn budgeted_image(
     pixels: Vec<u8>,
     permit: crate::alloc::BudgetPermit,
 ) -> DecodedImage {
-    DecodedImage { width, height, color, pixels, _permit: Some(permit) }
+    DecodedImage { width, height, color, pixels, permit }
 }
 
 /// Decode an encoded image for inference: 8-bit per channel, no orientation applied, alpha dropped.
