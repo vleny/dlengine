@@ -276,3 +276,143 @@ _ort_dlls dir cuda:
     done
     printf '%s\n' "$want" > "$dir/.dlengine-ort.tmp.$$"
     mv -f "$dir/.dlengine-ort.tmp.$$" "$dir/.dlengine-ort"
+
+# Fetch the pinned official ONNX Runtime CPU package on the first run, verify its SHA-256,
+# extract the runtime library into the shared user cache (recording SHA-256 in SHA256SUMS)
+# and copy it into `dir` when missing or changed. Prints the staged library path.
+[private]
+[script('sh', '-eu')]
+_ort_cpu dir:
+    dir="$1"
+    sha256_of() {
+        if command -v sha256sum >/dev/null 2>&1; then
+            out=$(sha256sum "$1") || return 1
+        elif command -v shasum >/dev/null 2>&1; then
+            out=$(shasum -a 256 "$1") || return 1
+        else
+            echo "neither sha256sum nor shasum found" >&2
+            exit 1
+        fi
+        printf '%s\n' "${out%% *}"
+    }
+
+    ort_version={{ quote(ort_version) }}
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        MINGW*|MSYS*|CYGWIN*) os=windows ;;
+        *) echo "unsupported OS $(uname -s) for the ONNX Runtime CPU package" >&2; exit 1 ;;
+    esac
+    if [ "$os" = windows ]; then
+        case "$ort_version" in
+            1.32.0) expected="aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127" ;;
+            *) echo "no pinned checksum for ONNX Runtime ${ort_version} on windows" >&2; exit 1 ;;
+        esac
+        lib="onnxruntime.dll"
+        files="onnxruntime.dll onnxruntime_providers_shared.dll"
+        archive_name="onnxruntime.zip"
+        url="https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/onnxruntime-win-x64-${ort_version}.zip"
+    else
+        case "$ort_version" in
+            1.32.0) expected="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503" ;;
+            *) echo "no pinned checksum for ONNX Runtime ${ort_version} on linux" >&2; exit 1 ;;
+        esac
+        lib="libonnxruntime.so"
+        files="libonnxruntime.so libonnxruntime_providers_shared.so"
+        archive_name="onnxruntime.tgz"
+        url="https://github.com/microsoft/onnxruntime/releases/download/v${ort_version}/onnxruntime-linux-x64-${ort_version}.tgz"
+    fi
+
+    cache_root="${VLENY_ORT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dlengine/ort}"
+    if command -v cygpath >/dev/null 2>&1; then
+        cache_root=$(cygpath -u "$cache_root")
+    fi
+    cache="${cache_root}/cpu-${ort_version}"
+
+    cached_sha256() {
+        awk -v f="$1" '$2 == f { print $1; exit }' "$cache/SHA256SUMS"
+    }
+
+    cache_valid() {
+        [ -f "$cache/.complete" ] || return 1
+        [ -f "$cache/SHA256SUMS" ] || return 1
+        for f in $files; do
+            [ -s "$cache/$f" ] || return 1
+            want=$(cached_sha256 "$f")
+            [ -n "$want" ] || return 1
+            [ "$(sha256_of "$cache/$f")" = "$want" ] || return 1
+        done
+    }
+
+    if ! cache_valid; then
+        mkdir -p "$cache"
+        tmp="$(mktemp -d "${TMPDIR:-/tmp}/dlengine-ort.XXXXXX")"
+        sums=""
+        trap 'rm -rf -- "$tmp"; [ -z "$sums" ] || rm -f -- "$sums"; rm -f -- "$cache"/*.tmp.$$' EXIT
+        archive="$tmp/$archive_name"
+        echo "Downloading ONNX Runtime ${ort_version} (CPU, ${os}): $url" >&2
+        curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"
+        got=$(sha256_of "$archive")
+        if [ "$got" != "$expected" ]; then
+            echo "SHA-256 mismatch for $url: got $got, expected $expected" >&2
+            exit 1
+        fi
+        mkdir -p "$tmp/extract"
+        if [ "$os" = windows ]; then
+            if [ -x "/c/Windows/System32/tar.exe" ]; then
+                tar_exe="/c/Windows/System32/tar.exe"
+            elif command -v bsdtar >/dev/null 2>&1; then
+                tar_exe=bsdtar
+            else
+                echo "bsdtar not found (expected /c/Windows/System32/tar.exe on Windows)" >&2
+                exit 1
+            fi
+            (cd "$tmp/extract" && "$tar_exe" -xf "$(cygpath -w "$archive")" --strip-components=2 \
+                '*/lib/onnxruntime.dll' '*/lib/onnxruntime_providers_shared.dll')
+        else
+            tar -xzf "$archive" -C "$tmp/extract" --strip-components=2 \
+                "onnxruntime-linux-x64-${ort_version}/lib/libonnxruntime.so.${ort_version}" \
+                "onnxruntime-linux-x64-${ort_version}/lib/libonnxruntime_providers_shared.so"
+            cp "$tmp/extract/libonnxruntime.so.${ort_version}" "$tmp/extract/libonnxruntime.so"
+        fi
+        sums="$cache/SHA256SUMS.tmp.$$"
+        : > "$sums"
+        for f in $files; do
+            found="$tmp/extract/$f"
+            if [ ! -s "$found" ]; then
+                echo "$f not found in $url" >&2
+                exit 1
+            fi
+            cp "$found" "$cache/$f.tmp.$$"
+            mv -f "$cache/$f.tmp.$$" "$cache/$f"
+            printf '%s  %s\n' "$(sha256_of "$cache/$f")" "$f" >> "$sums"
+        done
+        mv -f "$sums" "$cache/SHA256SUMS"
+        sums=""
+        : > "$cache/.complete"
+        rm -rf -- "$tmp"
+        trap - EXIT
+    fi
+
+    mkdir -p "$dir"
+    for f in $files; do
+        want=$(cached_sha256 "$f")
+        if [ -z "$want" ]; then
+            echo "missing checksum for $f in $cache/SHA256SUMS" >&2
+            exit 1
+        fi
+        if [ -s "$dir/$f" ] && [ "$(sha256_of "$dir/$f")" = "$want" ]; then
+            continue
+        fi
+        cp "$cache/$f" "$dir/$f.tmp.$$"
+        if [ "$(sha256_of "$dir/$f.tmp.$$")" != "$want" ]; then
+            rm -f -- "$dir/$f.tmp.$$"
+            echo "SHA-256 mismatch staging $f into $dir" >&2
+            exit 1
+        fi
+        mv -f "$dir/$f.tmp.$$" "$dir/$f"
+    done
+    abs="$(cd "$dir" && pwd)/$lib"
+    if command -v cygpath >/dev/null 2>&1; then
+        abs=$(cygpath -w "$abs")
+    fi
+    printf '%s\n' "$abs"
