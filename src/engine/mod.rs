@@ -296,9 +296,8 @@ pub struct ModelSlot {
     pub persist_dir: PathBuf,
     pub inner: Mutex<SlotInner>,
     pub cv: Condvar,
-    /// Number of accepted requests that still hold a lease on this slot (including requests
-    /// waiting for automatic readiness and accepted `Submit` requests). Only mutated while the
-    /// engine registry lock is held for acquisition, or by lease drops.
+    /// Leases held by accepted requests (including readiness waits and `Submit`) and background
+    /// replica builds. Acquired under `inner` before unload can mark the slot, released on drop.
     pub in_flight: AtomicUsize,
     /// Last use time in monotonic seconds since process start (LRU ordering). Updated with
     /// relaxed atomics and at most once per second, so the hot path does not write under a lock.
@@ -512,6 +511,8 @@ pub struct Engine {
     /// Serializes residency changes (loading sessions, adding replicas, evicting) so VRAM
     /// budget checks and placement decisions see a consistent set of resident sessions.
     pub residency_lock: Mutex<()>,
+    /// One lazy worker per engine: creating sessions is serialized by `residency_lock` anyway.
+    replica_worker: Mutex<Option<std::sync::mpsc::Sender<residency::ReplicaExpansion>>>,
     /// Committed VRAM estimate per CUDA ordinal for sessions currently loading or resident.
     pub device_committed: Mutex<BTreeMap<usize, u64>>,
     /// Total result bytes stored across all collections.
