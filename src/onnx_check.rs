@@ -280,7 +280,8 @@ struct BufView<'a> {
 
 impl Buf for BufView<'_> {
     fn remaining(&self) -> usize {
-        self.remaining
+        // A failed refill can shorten the stream beneath any number of nested views.
+        self.remaining.min(self.inner.remaining())
     }
     fn chunk(&self) -> &[u8] {
         let c = self.inner.chunk();
@@ -934,8 +935,7 @@ pub fn parse_onnx(data: &[u8], manifest: &Manifest) -> CResult<GraphInfo> {
 /// Decode and validate a model from a file without loading it into memory. Initializer
 /// `raw_data` payloads are skipped, not copied. I/O failures are returned as `Err`.
 pub fn parse_onnx_file(path: &Path, manifest: &Manifest) -> io::Result<CResult<GraphInfo>> {
-    let (graph, _hasher) = parse_onnx_file_hashed(path, manifest)?;
-    Ok(graph)
+    Ok(parse_onnx_file_with_sha256(path, manifest)?.graph)
 }
 
 /// Metadata extracted from an ONNX model without decoding weight payloads or validating against
@@ -1091,92 +1091,69 @@ pub fn extract_onnx_metadata(data: &[u8]) -> CResult<ExtractedOnnx> {
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Sequential `Buf` over a file that hashes every consumed byte (including payloads skipped via
-/// `advance`) and keeps only one chunk in memory.
-struct HashingFileBuf {
-    file: File,
-    total: u64,
-    pos: u64,
+/// `prost`'s slow varint path fixes its get_u8 count before the first advance. Keep that
+/// many bytes available even if the next read fails, including through nested BufViews.
+const VARINT_LOOKAHEAD: usize = 10;
+
+struct StreamBuf<F, E> {
+    read: F,
+    unread: usize,
     buf: Vec<u8>,
     start: usize,
     end: usize,
-    hasher: Sha256,
-    error: Option<io::Error>,
+    error: Option<E>,
 }
 
-impl HashingFileBuf {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let total = file.metadata()?.len();
-        let buf = crate::alloc::zeroed::<u8>(STREAM_CHUNK_BYTES)
-            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory allocating stream buffer"))?;
-        let mut me = Self { file, total, pos: 0, buf, start: 0, end: 0, hasher: Sha256::new(), error: None };
-        me.refill()?;
-        Ok(me)
-    }
-
-    fn refill(&mut self) -> io::Result<()> {
-        if self.start < self.end {
-            return Ok(());
+impl<F, E> StreamBuf<F, E>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, E>,
+{
+    fn refill(&mut self) {
+        if self.unread == 0 || self.end - self.start >= VARINT_LOOKAHEAD {
+            return;
         }
+        // Keep at least one varint lookahead while unread data remains; otherwise fill the
+        // fixed-size chunk so typical decoding reads and callbacks are chunked, not per-byte.
+        // Carry only the short tail. Never write or hash these bytes a second time.
+        self.buf.copy_within(self.start..self.end, 0);
+        self.end -= self.start;
         self.start = 0;
-        self.end = 0;
-        if self.pos >= self.total {
-            return Ok(());
-        }
-        let want = (self.total - self.pos).min(self.buf.len() as u64) as usize;
-        let mut filled = 0;
-        while filled < want {
-            let n = self.file.read(&mut self.buf[filled..want])?;
-            if n == 0 {
-                // File shrank since metadata was read: behave like reading the current file
-                // contents (short buffer), not as an I/O error.
-                self.total = self.pos + filled as u64;
-                break;
-            }
-            filled += n;
-        }
-        self.end = filled;
-        Ok(())
-    }
-
-    fn consume(&mut self, mut cnt: usize) -> io::Result<()> {
-        while cnt > 0 {
-            if self.start == self.end {
-                self.refill()?;
-                if self.start == self.end {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "model.onnx is truncated"));
+        while self.unread > 0 && self.end < self.buf.len() {
+            let want = self.unread.min(self.buf.len() - self.end);
+            match (self.read)(&mut self.buf[self.end..self.end + want]) {
+                Ok(0) => self.unread = 0,
+                Ok(n) => {
+                    self.end += n;
+                    self.unread -= n;
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    self.unread = 0;
                 }
             }
-            let n = cnt.min(self.end - self.start);
-            self.hasher.update(&self.buf[self.start..self.start + n]);
-            self.start += n;
-            self.pos += n as u64;
-            cnt -= n;
         }
-        if self.start == self.end && self.pos < self.total {
-            self.refill()?;
-        }
-        Ok(())
     }
 }
 
-impl Buf for HashingFileBuf {
+impl<F, E> Buf for StreamBuf<F, E>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, E>,
+{
     fn remaining(&self) -> usize {
-        if self.error.is_some() { 0 } else { usize::try_from(self.total - self.pos).unwrap_or(usize::MAX) }
+        self.unread + (self.end - self.start)
     }
 
     fn chunk(&self) -> &[u8] {
-        if self.error.is_some() { &[] } else { &self.buf[self.start..self.end] }
+        &self.buf[self.start..self.end]
     }
 
-    fn advance(&mut self, cnt: usize) {
-        if self.error.is_some() || cnt == 0 {
-            return;
-        }
-        assert!(cnt as u64 <= self.total - self.pos, "advance past end of model.onnx");
-        if let Err(e) = self.consume(cnt) {
-            self.error = Some(e);
+    fn advance(&mut self, mut cnt: usize) {
+        // Skipped weights must pass through the same read path as decoded metadata.
+        while cnt > 0 && self.start < self.end {
+            let n = cnt.min(self.end - self.start);
+            self.start += n;
+            cnt -= n;
+            self.refill();
         }
     }
 }
@@ -1190,26 +1167,42 @@ pub struct ParsedOnnxFile {
 /// Initializer `raw_data` payloads are hashed but never copied into memory. I/O failures are
 /// returned as `Err`; graph validation failures are returned in `ParsedOnnxFile::graph`.
 pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Result<ParsedOnnxFile> {
-    let (graph, hasher) = parse_onnx_file_hashed(path, manifest)?;
-    let sha256 = hex::encode(hasher.finalize());
-    Ok(ParsedOnnxFile { graph, sha256 })
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    parse_onnx_stream(file, len, manifest, std::convert::identity, |_| Ok(()))
 }
 
-fn parse_onnx_file_hashed(path: &Path, manifest: &Manifest) -> io::Result<(CResult<GraphInfo>, Sha256)> {
-    let mut reader = HashingFileBuf::open(path)?;
+/// Decode at most `len` bytes. Each new chunk is delivered once, even if decoding fails
+/// early. The caller can distinguish source errors from failures persisting the chunk.
+pub(crate) fn parse_onnx_stream<E>(
+    mut source: impl Read,
+    len: u64,
+    manifest: &Manifest,
+    read_err: impl Fn(io::Error) -> E,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<ParsedOnnxFile, E> {
+    let unread = usize::try_from(len)
+        .map_err(|_| read_err(io::Error::new(io::ErrorKind::InvalidData, "model.onnx is too large")))?;
+    let buf = crate::alloc::zeroed::<u8>(STREAM_CHUNK_BYTES)
+        .map_err(|_| read_err(io::Error::new(io::ErrorKind::OutOfMemory, "out of memory allocating stream buffer")))?;
+    let mut hasher = Sha256::new();
+    let read = |dst: &mut [u8]| {
+        let n = source.read(dst).map_err(&read_err)?;
+        if n > 0 {
+            on_chunk(&dst[..n])?;
+            hasher.update(&dst[..n]);
+        }
+        Ok(n)
+    };
+    let mut reader = StreamBuf { read, unread, buf, start: 0, end: 0, error: None };
+    reader.refill();
     let graph = parse_onnx_buf(&mut reader, manifest);
-    if let Some(e) = reader.error.take() {
+    // A graph error must not hide an I/O failure or leave the digest incomplete.
+    reader.advance(reader.remaining());
+    if let Some(e) = reader.error {
         return Err(e);
     }
-    // If decoding stopped early (parse error), consume the rest so the digest covers the file.
-    let remaining = reader.remaining();
-    if remaining > 0 {
-        reader.advance(remaining);
-        if let Some(e) = reader.error.take() {
-            return Err(e);
-        }
-    }
-    Ok((graph, reader.hasher))
+    Ok(ParsedOnnxFile { graph, sha256: hex::encode(hasher.finalize()) })
 }
 
 /// Stream a file through SHA-256 in fixed-size chunks (constant memory).

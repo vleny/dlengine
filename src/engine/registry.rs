@@ -65,8 +65,9 @@ struct StreamedPersist {
     tmp_dir: PathBuf,
 }
 
-/// Stream the package from `reader` into a fresh temp dir under `<store_dir>/models`, validating
-/// and syncing `model.onnx`. The temp dir is removed if validation fails.
+/// Stream the package from `reader` into a fresh temp dir under `<store_dir>/models`, hashing
+/// and decoding `model.onnx` in a single pass before syncing it. The temp dir is removed if
+/// validation fails.
 fn stream_package_for_register<R: std::io::Read + std::io::Seek>(
     store_dir: &Path,
     model_id: &str,
