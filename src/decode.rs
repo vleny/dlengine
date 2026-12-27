@@ -5,7 +5,7 @@ use crate::geom::{self, quad_iou_metrics, quad_metrics, LetterboxGeom, Quad, Qua
 use crate::manifest::{param_decl, ParamValue, ProfileData, Task};
 use crate::manifest::InputSize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, TryReserveError};
 
 #[derive(Debug, Clone, Default)]
 pub struct Params {
@@ -139,32 +139,162 @@ fn nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_ob
     try_nms(cands, iou_threshold, max_det, agnostic, is_obb).expect("nms allocation failed")
 }
 
-fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
-    let n = cands.len();
-    let mut suppressed = crate::alloc::zeroed::<bool>(n).map_err(|_| oom())?;
-    let mut keep = Vec::new();
-    for i in 0..n {
-        if suppressed[i] {
-            continue;
+// Delay hashing for small or heavily suppressed inputs. Bound the auxiliary index independently
+// of max_det: each indexed box contributes at most NMS_MAX_CELLS entries, or one overflow entry.
+const NMS_BUCKET_AT: usize = 32;
+const NMS_GRID_AT: usize = 64;
+const NMS_INDEX_LIMIT: usize = 8192;
+const NMS_MAX_CELLS: u64 = 16;
+
+fn nms_bounds(c: &Cand) -> [f64; 4] {
+    match &c.quad_metrics {
+        Some(m) => [m.min_x, m.min_y, m.max_x, m.max_y],
+        None => c.bbox.map(f64::from),
+    }
+}
+
+#[derive(Default)]
+struct NmsGrid {
+    scale: [f64; 2],
+    cells: HashMap<(u16, u16), Vec<usize>>,
+    overflow: Vec<usize>,
+}
+
+impl NmsGrid {
+    // Estimate the two image extents independently from the retained prefix. Later boxes can
+    // extend beyond this initial 16 x 16 region; never scan the tail just to size the grid.
+    fn new(cands: &[Cand], kept: &[(usize, usize)]) -> Self {
+        let (mut width, mut height) = (1.0_f64, 1.0_f64);
+        for &(i, _) in kept {
+            let [_, _, x, y] = nms_bounds(&cands[i]);
+            width = width.max(x);
+            height = height.max(y);
         }
-        keep.push(i);
-        if keep.len() >= max_det {
-            break;
+        Self { scale: [16.0 / width, 16.0 / height], ..Self::default() }
+    }
+
+    fn coverage(&self, cand: &Cand) -> Option<impl Iterator<Item = (u16, u16)>> {
+        let [x1, y1, x2, y2] = nms_bounds(cand);
+        let [sx, sy] = self.scale;
+        let coords = [x1 * sx, y1 * sy, x2 * sx, y2 * sy];
+        if x1 > x2 || y1 > y2 || !coords.iter().all(|v| (0.0..=f64::from(u16::MAX)).contains(v)) {
+            return None;
         }
-        for j in (i + 1)..n {
-            if suppressed[j] || (!agnostic && cands[j].class_id != cands[i].class_id) {
-                continue;
+        // The same monotone projection on both closed endpoints includes even boundary contacts.
+        let [left, top, right, bottom] = coords.map(|v| v as u16);
+        if (u64::from(right - left) + 1) * (u64::from(bottom - top) + 1) > NMS_MAX_CELLS {
+            return None;
+        }
+        Some((top..=bottom).flat_map(move |y| (left..=right).map(move |x| (x, y))))
+    }
+
+    fn insert(&mut self, cand: &Cand, slot: usize) -> Result<(), TryReserveError> {
+        let Some(cells) = self.coverage(cand) else {
+            self.overflow.try_reserve(1)?;
+            self.overflow.push(slot);
+            return Ok(());
+        };
+        for cell in cells {
+            self.cells.try_reserve(1)?;
+            let slots = self.cells.entry(cell).or_default();
+            slots.try_reserve(1)?;
+            slots.push(slot);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct NmsBucket {
+    // Candidate index and last query index, for deduplication across cells.
+    kept: Vec<(usize, usize)>,
+    grid: Option<NmsGrid>,
+}
+
+impl NmsBucket {
+    fn insert(&mut self, cands: &[Cand], i: usize) -> Result<(), TryReserveError> {
+        self.kept.try_reserve(1)?;
+        self.kept.push((i, 0));
+        if let Some(grid) = &mut self.grid {
+            grid.insert(&cands[i], self.kept.len() - 1)?;
+        } else if self.kept.len() == NMS_GRID_AT && cands.len() - i > NMS_BUCKET_AT {
+            let mut grid = NmsGrid::new(cands, &self.kept);
+            for (slot, &(j, _)) in self.kept.iter().enumerate() {
+                grid.insert(&cands[j], slot)?;
             }
+            self.grid = Some(grid);
+        }
+        Ok(())
+    }
+
+    fn suppressed(&mut self, cand: &Cand, query: usize, suppresses: impl Fn(usize) -> bool) -> bool {
+        let covered = self.grid.as_ref().and_then(|grid| grid.coverage(cand).map(|cells| (grid, cells)));
+        let Some((grid, cells)) = covered else {
+            return self.kept.iter().any(|&(j, _)| suppresses(j));
+        };
+        let hits = cells.filter_map(|cell| grid.cells.get(&cell)).flatten();
+        for &slot in grid.overflow.iter().chain(hits) {
+            let (j, seen) = &mut self.kept[slot];
+            if *seen != query {
+                *seen = query;
+                if suppresses(*j) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
+    let mut keep = Vec::<usize>::new();
+    let mut buckets = HashMap::<usize, NmsBucket>::new();
+    let class = |c: &Cand| if agnostic { 0 } else { c.class_id };
+    // Only earlier survivors can suppress this candidate. Preserve the argument order of
+    // polygon clipping, which is not necessarily symmetric in floating-point arithmetic.
+    for (i, cand) in cands.iter().enumerate() {
+        let suppresses = |j: usize| {
+            let prev = &cands[j];
             let iou = if is_obb {
-                match (&cands[i].quad, &cands[i].quad_metrics, &cands[j].quad, &cands[j].quad_metrics) {
+                match (&prev.quad, &prev.quad_metrics, &cand.quad, &cand.quad_metrics) {
                     (Some(a), Some(ma), Some(b), Some(mb)) => quad_iou_metrics(a, ma, b, mb) as f32,
                     _ => 0.0,
                 }
             } else {
-                iou_xyxy(&cands[i].bbox, &cands[j].bbox)
+                iou_xyxy(&prev.bbox, &cand.bbox)
             };
-            if iou > iou_threshold {
-                suppressed[j] = true;
+            iou > iou_threshold
+        };
+        let suppressed = if buckets.is_empty() {
+            keep.iter().any(|&j| class(&cands[j]) == class(cand) && suppresses(j))
+        } else {
+            buckets.get_mut(&class(cand)).is_some_and(|bucket| bucket.suppressed(cand, i, suppresses))
+        };
+        if suppressed {
+            continue;
+        }
+        keep.try_reserve(1).map_err(|_| oom())?;
+        keep.push(i);
+        if keep.len() >= max_det || i + 1 == cands.len() {
+            break;
+        }
+
+        // A negative threshold can suppress even disjoint boxes. On allocation failure discard
+        // the whole optional index, including any partial insertion; keep is always complete.
+        let added = if !buckets.is_empty() {
+            std::slice::from_ref(&i)
+        } else if keep.len() == NMS_BUCKET_AT && iou_threshold >= 0.0 && cands.len() - i > NMS_BUCKET_AT {
+            keep.as_slice()
+        } else {
+            continue;
+        };
+        for &j in added {
+            if keep.len() > NMS_INDEX_LIMIT
+                || buckets.try_reserve(1).is_err()
+                || buckets.entry(class(&cands[j])).or_default().insert(cands, j).is_err()
+            {
+                buckets = HashMap::new();
+                break;
             }
         }
     }
