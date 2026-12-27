@@ -1,6 +1,7 @@
 //! Engine scheduler: replica acquisition, waiter queue and dynamic batching.
 
 use crate::err::{CErr, CResult, Code};
+use crate::manifest::InputSize;
 use crate::pb;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::execute::{decode_item, parallel_map_slots, preprocess_item};
 use super::{
     Backend, CancelToken, Engine, MAX_EVENT_WAIT, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot,
-    PreparedRequest, WaiterEvent,
+    PreparedRequest, RawSessionOutputs, RunOutput, WaiterEvent,
     STAGE_POSTPROCESS, STAGE_PREPROCESS, check_wait_abort, decode_items_offset, lock, map_outputs, preprocess_batch,
     preprocess_workers, run_inference, run_session, stage_guard, wait_budget,
 };
@@ -221,6 +222,20 @@ impl Drop for BatchDelivery {
     }
 }
 
+/// Result of the preprocess-and-Run phase of a cross-request batch. `Run` carries the output
+/// handled after the input buffer and replica are released.
+enum BatchStageOutcome {
+    Finished(CResult<pb::InferResult>),
+    Run {
+        outs: RawSessionOutputs,
+        active: Vec<usize>,
+        work: Vec<BatchItem>,
+        infer_ns: u64,
+        workers: usize,
+        batch_size: InputSize,
+    },
+}
+
 /// Result of claiming the queue head's replica and assembling a cross-request batch.
 enum BatchPlan {
     /// Another leader already claimed this request's entry; the caller must release its
@@ -272,6 +287,12 @@ pub struct Replica {
     /// Reusable inference input tensor buffer (f32 elements), filled completely by preprocessing
     /// before each use. Bounded by `VLENY_TENSOR_SCRATCH_MAX_BYTES` (default 64 MiB).
     pub(super) scratch: Mutex<Vec<f32>>,
+    /// True while a detached output batch from this replica is being decoded. At most one extra
+    /// batch is allowed per replica; further outputs stay on the old path holding the replica.
+    detached_outputs: AtomicBool,
+    /// Deferred VRAM accounting when a replica is discarded while detached outputs keep its
+    /// session alive. Declared last so the backend session drops before the accounting release.
+    retire: ReplicaRetire,
 }
 
 impl Replica {
@@ -282,6 +303,8 @@ impl Replica {
             unhealthy: AtomicBool::new(false),
             idle_since: Mutex::new(None),
             scratch: Mutex::new(Vec::new()),
+            detached_outputs: AtomicBool::new(false),
+            retire: ReplicaRetire::default(),
         })
     }
 
@@ -291,6 +314,59 @@ impl Replica {
 
     pub(crate) fn is_unhealthy(&self) -> bool {
         self.unhealthy.load(Ordering::SeqCst) || self.backend.is_poisoned()
+    }
+
+    pub(super) fn defer_vram_release(
+        &self,
+        engine: &Arc<Engine>,
+        vram: u64,
+        ordinal: Option<usize>,
+    ) {
+        self.retire.set(engine, vram, ordinal);
+    }
+}
+
+struct RetireInfo {
+    engine: std::sync::Weak<Engine>,
+    vram: u64,
+    ordinal: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct ReplicaRetire {
+    inner: Mutex<Option<RetireInfo>>,
+}
+
+impl ReplicaRetire {
+    fn set(&self, engine: &Arc<Engine>, vram: u64, ordinal: Option<usize>) {
+        *lock(&self.inner) = Some(RetireInfo {
+            engine: Arc::downgrade(engine),
+            vram,
+            ordinal,
+        });
+    }
+}
+
+impl Drop for ReplicaRetire {
+    fn drop(&mut self) {
+        let info = lock(&self.inner).take();
+        if let Some(info) = info {
+            if let Some(engine) = info.engine.upgrade() {
+                engine.release_replica_vram(info.vram, info.ordinal);
+            }
+        }
+    }
+}
+
+/// Keeps a released replica's backend session alive while its detached outputs are decoded and
+/// frees the replica's detached-output slot on drop.
+pub(crate) struct DetachedReplica {
+    replica: Arc<Replica>,
+}
+
+impl Drop for DetachedReplica {
+    fn drop(&mut self) {
+        self.replica.detached_outputs.store(false, Ordering::SeqCst);
     }
 }
 
@@ -334,7 +410,9 @@ pub(crate) fn with_scratch<R>(
     let max_bytes = tensor_scratch_max_bytes();
     if max_bytes == 0 || bytes > max_bytes {
         let mut one_off: Vec<f32> = crate::alloc::zeroed(len).map_err(|_| oom())?;
-        return f(&mut one_off);
+        let out = f(&mut one_off);
+        drop(one_off);
+        return out;
     }
     let mut guard = lock(&replica.scratch);
     if guard.len() < len {
@@ -364,30 +442,56 @@ impl ReplicaGuard {
     pub(crate) fn replica(&self) -> Option<&Replica> {
         self.replica.as_deref()
     }
+
+    /// Release the replica's busy flag while keeping its session alive for outputs being
+    /// decoded. Succeeds only when the replica is healthy and has no other detached output
+    /// batch; otherwise returns `self` so the caller keeps the replica held through decode.
+    pub(crate) fn try_detach(mut self) -> Result<DetachedReplica, ReplicaGuard> {
+        let Some(replica) = self.replica.take() else { return Err(self) };
+        if replica.is_unhealthy() {
+            self.replica = Some(replica);
+            return Err(self);
+        }
+        if replica
+            .detached_outputs
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.replica = Some(replica);
+            return Err(self);
+        }
+        let hold = Arc::clone(&replica);
+        release_replica(&self.slot, &self.engine, replica);
+        Ok(DetachedReplica { replica: hold })
+    }
+}
+
+fn release_replica(slot: &Arc<ModelSlot>, engine: &Arc<Engine>, replica: Arc<Replica>) {
+    let inner = lock(&slot.inner);
+    // Expansion can invalidate the model while this session is still in use.
+    if replica.is_unhealthy() || matches!(inner.state, super::ModelState::Error { .. }) {
+        drop(inner);
+        engine.discard_replica(slot, replica);
+        return;
+    }
+    *lock(&replica.idle_since) = Some(Instant::now());
+    replica.busy.store(false, Ordering::SeqCst);
+    drop(replica);
+    // A replica became free: only the queue head may claim it (lower-priority waiters stay
+    // parked until it is their turn).
+    let next_head = queue_head_seq(&inner.waiters, Instant::now());
+    drop(inner);
+    if let Some(seq) = next_head {
+        slot.notify_waiter(seq);
+    } else {
+        slot.cv.notify_all();
+    }
 }
 
 impl Drop for ReplicaGuard {
     fn drop(&mut self) {
         let Some(replica) = self.replica.take() else { return };
-        let inner = lock(&self.slot.inner);
-        // Expansion can invalidate the model while this session is still in use.
-        if replica.is_unhealthy() || matches!(inner.state, super::ModelState::Error { .. }) {
-            drop(inner);
-            self.engine.discard_replica(&self.slot, replica);
-            return;
-        }
-        *lock(&replica.idle_since) = Some(Instant::now());
-        replica.busy.store(false, Ordering::SeqCst);
-        drop(replica);
-        // A replica became free: only the queue head may claim it (lower-priority waiters stay
-        // parked until it is their turn).
-        let next_head = queue_head_seq(&inner.waiters, Instant::now());
-        drop(inner);
-        if let Some(seq) = next_head {
-            self.slot.notify_waiter(seq);
-        } else {
-            self.slot.cv.notify_all();
-        }
+        release_replica(&self.slot, &self.engine, replica);
     }
 }
 
@@ -541,7 +645,7 @@ impl Engine {
             let guard = self.acquire_replica_with(slot, cancel, deadline)?;
             check_wait_abort(self, cancel, deadline)?;
             let wait_ns = start.elapsed().as_nanos() as u64;
-            let mut result = run_inference(slot, &guard, self, &prepared, request_id, cancel, deadline)?;
+            let mut result = run_inference(slot, guard, self, &prepared, request_id, cancel, deadline)?;
             if let Some(t) = result.timing.as_mut() {
                 t.wait_ns = wait_ns;
             }
@@ -584,13 +688,13 @@ impl Engine {
             BatchPlan::Single(member) => {
                 let wait_ns = start.elapsed().as_nanos() as u64;
                 let mut result =
-                    run_inference(slot, &guard, self, &member.request, request_id, cancel, deadline)?;
+                    run_inference(slot, guard, self, &member.request, request_id, cancel, deadline)?;
                 if let Some(t) = result.timing.as_mut() {
                     t.wait_ns = wait_ns;
                 }
                 Ok(result)
             }
-            BatchPlan::Batch(delivery) => self.run_batch(slot, &guard, delivery),
+            BatchPlan::Batch(delivery) => self.run_batch(slot, guard, delivery),
         }
     }
 
@@ -759,7 +863,7 @@ impl Engine {
     fn run_batch(
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
-        guard: &ReplicaGuard,
+        guard: ReplicaGuard,
         mut delivery: BatchDelivery,
     ) -> CResult<pb::InferResult> {
         let batch_size = delivery
@@ -832,7 +936,7 @@ impl Engine {
         let bytes = len.saturating_mul(std::mem::size_of::<f32>());
         let oom = || CErr::new(Code::EngineUnavailable, "out of memory allocating inference tensor");
         let max_bytes = tensor_scratch_max_bytes();
-        if max_bytes == 0 || bytes > max_bytes {
+        let outcome = if max_bytes == 0 || bytes > max_bytes {
             let mut one_off: Vec<f32> = match crate::alloc::zeroed(len) {
                 Ok(v) => v,
                 Err(_) => {
@@ -841,7 +945,9 @@ impl Engine {
                     return wait_entry_result(&delivery.leader_entry);
                 }
             };
-            self.run_batch_inner(slot, guard, &mut delivery, &mut one_off[..len], batch_start, per, &permit)
+            let outcome = self.run_batch_inner(slot, &guard, &mut delivery, &mut one_off[..len], per, &permit);
+            drop(one_off);
+            outcome
         } else {
             let Some(replica) = guard.replica() else {
                 let e = CErr::new(Code::EngineUnavailable, "replica guard holds no replica");
@@ -859,7 +965,30 @@ impl Engine {
                 }
                 scratch.resize(len, 0.0);
             }
-            self.run_batch_inner(slot, guard, &mut delivery, &mut scratch[..len], batch_start, per, &permit)
+            let outcome = self.run_batch_inner(slot, &guard, &mut delivery, &mut scratch[..len], per, &permit);
+            drop(scratch);
+            outcome
+        };
+        // The input tensor buffer, scratch lock and budget permit are no longer needed once the
+        // single Run has returned all outputs. Release the replica before decoding them; the
+        // RunOutput keeps the session and replica lifetime alive until decode ends.
+        drop(permit);
+        match outcome {
+            BatchStageOutcome::Finished(result) => result,
+            BatchStageOutcome::Run { outs, active, work, infer_ns, workers, batch_size } => {
+                let output = RunOutput::attach(guard, outs);
+                Self::decode_batch(
+                    slot,
+                    &mut delivery,
+                    &output.outs,
+                    active,
+                    work,
+                    batch_start,
+                    infer_ns,
+                    workers,
+                    batch_size,
+                )
+            }
         }
     }
 
@@ -871,10 +1000,9 @@ impl Engine {
         guard: &ReplicaGuard,
         delivery: &mut BatchDelivery,
         buf: &mut [f32],
-        batch_start: Instant,
         per: usize,
         _permit: &crate::alloc::BudgetPermit,
-    ) -> CResult<pb::InferResult> {
+    ) -> BatchStageOutcome {
         let manifest = &slot.manifest;
         let pd = &manifest.profile_data;
         let task = manifest.task;
@@ -962,7 +1090,7 @@ impl Engine {
         }
         active.retain(|&idx| !delivery.members[idx].delivered);
         if active.is_empty() {
-            return wait_entry_result(&delivery.leader_entry);
+            return BatchStageOutcome::Finished(wait_entry_result(&delivery.leader_entry));
         }
         if active.len() > 1 {
             self.batch_executions.fetch_add(1, Ordering::Relaxed);
@@ -986,11 +1114,27 @@ impl Engine {
             Ok(outs) => outs,
             Err(e) => {
                 delivery.deliver_all_err(&e);
-                return wait_entry_result(&delivery.leader_entry);
+                return BatchStageOutcome::Finished(wait_entry_result(&delivery.leader_entry));
             }
         };
         let infer_ns = t0.elapsed().as_nanos() as u64;
-        let mapped = match map_outputs(slot, &outs) {
+        BatchStageOutcome::Run { outs, active, work, infer_ns, workers, batch_size }
+    }
+
+    /// Decode one batch's outputs after the input buffer, budget permit and replica were released.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_batch(
+        slot: &Arc<ModelSlot>,
+        delivery: &mut BatchDelivery,
+        outs: &RawSessionOutputs,
+        active: Vec<usize>,
+        mut work: Vec<BatchItem>,
+        batch_start: Instant,
+        infer_ns: u64,
+        workers: usize,
+        batch_size: InputSize,
+    ) -> CResult<pb::InferResult> {
+        let mapped = match map_outputs(slot, outs) {
             Ok(m) => m,
             Err(e) => {
                 delivery.deliver_all_err(&e);

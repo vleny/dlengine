@@ -851,7 +851,7 @@ pub use residency::{bind_model, ModelBinding};
 
 pub(crate) use execute::{
     decode_items_offset, map_outputs, preprocess_batch, preprocess_workers,
-    run_inference, run_session,
+    run_inference, run_session, RawSessionOutputs, RunOutput,
 };
 pub(crate) use prepare::{check_shm_static, release_occupancy, shm_read_error};
 pub(crate) use residency::{
