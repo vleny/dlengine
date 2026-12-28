@@ -67,9 +67,44 @@ pub struct ItemOutput {
     pub scores: Vec<ClassScore>,
 }
 
+/// Tensor data borrowed from a session output, in the model's input/output precision.
+/// Decoding converts elements to `f32` on access so FP16 outputs are never copied wholesale.
+#[derive(Debug, Clone)]
+pub enum TensorData<'a> {
+    F32(Cow<'a, [f32]>),
+    F16(Cow<'a, [half::f16]>),
+}
+
+impl<'a> TensorData<'a> {
+    pub fn len(&self) -> usize {
+        match self {
+            TensorData::F32(d) => d.len(),
+            TensorData::F16(d) => d.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> f32 {
+        match self {
+            TensorData::F32(d) => d[index],
+            TensorData::F16(d) => d[index].to_f32(),
+        }
+    }
+}
+
+impl<'a> From<Cow<'a, [f32]>> for TensorData<'a> {
+    fn from(data: Cow<'a, [f32]>) -> Self {
+        TensorData::F32(data)
+    }
+}
+
 /// Role -> (shape, tensor data). Data borrows the session output so batched results can be
 /// decoded per item without cloning the whole batch tensor.
-pub type RawOutputs<'a> = BTreeMap<String, (Vec<usize>, Cow<'a, [f32]>)>;
+pub type RawOutputs<'a> = BTreeMap<String, (Vec<usize>, TensorData<'a>)>;
 
 struct Cand {
     score: f32,
@@ -313,7 +348,7 @@ struct DecodeCtx<'a> {
 
 fn decode_boxes(
     ctx: &DecodeCtx<'_>,
-    out: &[f32],
+    out: &TensorData<'_>,
     shape: &[usize],
     batch_index: usize,
     nc: usize,
@@ -337,7 +372,7 @@ fn decode_boxes(
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let row = |ch: usize| &out[base + ch * a..base + (ch + 1) * a];
+    let at = |ch: usize, anchor: usize| out.get(base + ch * a + anchor);
     // Output is channel-major [C, A]: scan each class row sequentially to find the
     // per-anchor best score, then scan the four box rows sequentially to emit candidates.
     // The per-anchor class visit order is unchanged, so results are bit-identical.
@@ -345,8 +380,8 @@ fn decode_boxes(
     best_score.resize(a, f32::NEG_INFINITY);
     let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
     for cl in 0..nc {
-        let scores = row(4 + cl);
-        for (anchor, &s) in scores.iter().enumerate() {
+        for anchor in 0..a {
+            let s = at(4 + cl, anchor);
             if s.is_nan() {
                 continue;
             }
@@ -356,13 +391,12 @@ fn decode_boxes(
             }
         }
     }
-    let (cx_row, cy_row, w_row, h_row) = (row(0), row(1), row(2), row(3));
     let mut cands = Vec::new();
     for anchor in 0..a {
-        let cx = cx_row[anchor];
-        let cy = cy_row[anchor];
-        let w = w_row[anchor];
-        let h = h_row[anchor];
+        let cx = at(0, anchor);
+        let cy = at(1, anchor);
+        let w = at(2, anchor);
+        let h = at(3, anchor);
         if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(w) || !is_finite_f32(h) {
             continue;
         }
@@ -390,7 +424,7 @@ fn decode_boxes(
     Ok(cands)
 }
 
-fn output<'a, 'b>(outs: &'a RawOutputs<'b>, role: &str) -> CResult<&'a (Vec<usize>, Cow<'b, [f32]>)> {
+fn output<'a, 'b>(outs: &'a RawOutputs<'b>, role: &str) -> CResult<&'a (Vec<usize>, TensorData<'b>)> {
     outs.get(role)
         .ok_or_else(|| CErr::package("bindings", format!("required output role `{role}` missing from graph outputs")))
 }
@@ -436,7 +470,7 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
     if shape_len(shape) != Some(data.len()) {
         return Err(CErr::package("outputs", "scores output data length mismatch"));
     }
-    let row = &data[batch_index * nc..(batch_index + 1) * nc];
+    let row_start = batch_index * nc;
     let label = |i: usize| ctx.pd.labels.get(i).cloned().unwrap_or_default();
     let mut scores: Vec<ClassScore> = Vec::new();
     match ctx.params.conf_threshold {
@@ -445,7 +479,8 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
             let mut best = f32::NEG_INFINITY;
             let mut best_i = 0usize;
             let mut any = false;
-            for (i, &s) in row.iter().enumerate() {
+            for i in 0..nc {
+                let s = data.get(row_start + i);
                 if !s.is_finite() {
                     continue;
                 }
@@ -461,11 +496,11 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
         }
         Some(t) => {
             let t = t as f32;
-            let mut items: Vec<(usize, f32)> = row
-                .iter()
-                .enumerate()
-                .filter(|(_, &s)| s.is_finite() && s > t)
-                .map(|(i, &s)| (i, s))
+            let mut items: Vec<(usize, f32)> = (0..nc)
+                .filter_map(|i| {
+                    let s = data.get(row_start + i);
+                    (s.is_finite() && s > t).then_some((i, s))
+                })
                 .collect();
             items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             for (i, s) in items {
@@ -514,15 +549,15 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let row = |ch: usize| &data[base + ch * a..base + (ch + 1) * a];
+    let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
     // Scan class rows sequentially to get each anchor's best score, matching the original
     // per-anchor class visit order.
     let mut best_score: Vec<f32> = crate::alloc::with_capacity(a).map_err(|_| oom())?;
     best_score.resize(a, f32::NEG_INFINITY);
     let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
     for cl in 0..nc {
-        let scores = row(8 + cl);
-        for (anchor, &s) in scores.iter().enumerate() {
+        for anchor in 0..a {
+            let s = at(8 + cl, anchor);
             if s.is_nan() {
                 continue;
             }
@@ -532,24 +567,14 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
             }
         }
     }
-    let coord_rows: [&[f32]; 8] = [
-        row(0),
-        row(1),
-        row(2),
-        row(3),
-        row(4),
-        row(5),
-        row(6),
-        row(7),
-    ];
     let mut cands = Vec::new();
     for anchor in 0..a {
         // corners in canvas
         let mut q: Quad = [(0.0, 0.0); 4];
         let mut ok = true;
         for (k, corner) in q.iter_mut().enumerate() {
-            let x = coord_rows[2 * k][anchor];
-            let y = coord_rows[2 * k + 1][anchor];
+            let x = at(2 * k, anchor);
+            let y = at(2 * k + 1, anchor);
             if !is_finite_f32(x) || !is_finite_f32(y) {
                 ok = false;
                 break;
@@ -622,7 +647,7 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
     let c = 4 + nc + extra;
     let a = shape[2];
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+    let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
     let detections = keep
         .iter()
         .map(|&i| {
@@ -876,8 +901,8 @@ impl SegScratch {
 /// Inputs for decoding the kept segmentation detections into RLE masks.
 struct SegDecode<'a, 'b> {
     ctx: &'a DecodeCtx<'b>,
-    data: &'a [f32],
-    proto: &'a [f32],
+    data: &'a TensorData<'b>,
+    proto: &'a TensorData<'b>,
     nc: usize,
     nm: usize,
     hm: usize,
@@ -969,7 +994,7 @@ impl SegDecode<'_, '_> {
             to_canvas,
             to_orig,
         } = *self;
-        let at = |ch: usize, anchor: usize| data[base + ch * a + anchor];
+        let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
         let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
         for &i in keep {
             let cd = &cands[i];
@@ -1019,12 +1044,12 @@ impl SegDecode<'_, '_> {
             }
             for j in 0..nm {
                 let coef = at(4 + nc + j, cd.anchor);
-                let plane = &proto[j * hm * wm..(j + 1) * hm * wm];
+                let plane_base = j * hm * wm;
                 for py in py_lo..=py_hi {
                     let row = py * wm;
-                    let src = &plane[row + px_lo..row + px_hi + 1];
                     let dst = &mut logits[row + px_lo..row + px_hi + 1];
-                    for (d, &s) in dst.iter_mut().zip(src) {
+                    for (k, d) in dst.iter_mut().enumerate() {
+                        let s = proto.get(plane_base + row + px_lo + k);
                         *d += coef * s;
                     }
                 }
@@ -1064,8 +1089,7 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     if shape_len(pshape) != Some(pdata.len()) {
         return Err(CErr::package("outputs", "prototypes output data length mismatch"));
     }
-    let proto_base = batch_index * nm * hm * wm;
-    let proto = &pdata[proto_base..proto_base + nm * hm * wm];
+    let proto = pdata;
     // detections layout [C, A]
     let c = 4 + nc + nm;
     let a = shape[2];
@@ -1195,8 +1219,111 @@ mod tests {
 
     fn outputs(role: &str, shape: &[usize], data: Vec<f32>) -> RawOutputs<'static> {
         let mut m = RawOutputs::new();
-        m.insert(role.to_string(), (shape.to_vec(), Cow::Owned(data)));
+        m.insert(role.to_string(), (shape.to_vec(), TensorData::F32(Cow::Owned(data))));
         m
+    }
+
+    fn outputs_f16(role: &str, shape: &[usize], data: &[f32]) -> RawOutputs<'static> {
+        let data: Vec<half::f16> = data.iter().map(|&v| half::f16::from_f32(v)).collect();
+        let mut m = RawOutputs::new();
+        m.insert(role.to_string(), (shape.to_vec(), TensorData::F16(Cow::Owned(data))));
+        m
+    }
+
+    #[test]
+    fn fp16_outputs_decode_same_as_fp32_for_all_tasks() {
+        let size = InputSize { width: 64, height: 64 };
+        let p = params(None);
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-3;
+
+        // classification
+        let pd = profile(&["a", "b", "c"], &[]);
+        let raw = [0.25f32, 0.875, 0.5];
+        let o32 = outputs("scores", &[1, 3], raw.to_vec());
+        let o16 = outputs_f16("scores", &[1, 3], &raw);
+        let r32 = decode(Task::Classification, &pd, &p, &o32, 0, 64, 64, size).unwrap();
+        let r16 = decode(Task::Classification, &pd, &p, &o16, 0, 64, 64, size).unwrap();
+        assert_eq!(r16.scores.len(), r32.scores.len());
+        for (a, b) in r16.scores.iter().zip(&r32.scores) {
+            assert_eq!((a.class_id, &a.label), (b.class_id, &b.label));
+            assert!(close(a.score, b.score));
+        }
+
+        // detection
+        let pd = profile(&["a", "b"], &[]);
+        let raw = [32f32, 32.0, 16.0, 16.0, 0.75, 0.125];
+        let o32 = outputs("detections", &[1, 6, 1], raw.to_vec());
+        let o16 = outputs_f16("detections", &[1, 6, 1], &raw);
+        let r32 = decode(Task::Detection, &pd, &p, &o32, 0, 64, 64, size).unwrap();
+        let r16 = decode(Task::Detection, &pd, &p, &o16, 0, 64, 64, size).unwrap();
+        assert_eq!(r16.detections.len(), 1);
+        assert_eq!(r16.detections.len(), r32.detections.len());
+        for (a, b) in r16.detections.iter().zip(&r32.detections) {
+            assert_eq!((a.class_id, &a.label), (b.class_id, &b.label));
+            assert!(close(a.score, b.score));
+            let (ba, bb) = (a.bbox.unwrap(), b.bbox.unwrap());
+            assert!(ba.iter().zip(bb.iter()).all(|(x, y)| close(*x, *y)));
+        }
+
+        // obb
+        let pd = profile(&["a"], &[]);
+        let raw = [16f32, 16.0, 32.0, 16.0, 32.0, 32.0, 16.0, 32.0, 0.75];
+        let o32 = outputs("detections", &[1, 9, 1], raw.to_vec());
+        let o16 = outputs_f16("detections", &[1, 9, 1], &raw);
+        let r32 = decode(Task::Obb, &pd, &p, &o32, 0, 64, 64, size).unwrap();
+        let r16 = decode(Task::Obb, &pd, &p, &o16, 0, 64, 64, size).unwrap();
+        assert_eq!(r16.detections.len(), 1);
+        assert_eq!(r16.detections.len(), r32.detections.len());
+        for (a, b) in r16.detections.iter().zip(&r32.detections) {
+            assert_eq!((a.class_id, &a.label), (b.class_id, &b.label));
+            assert!(close(a.score, b.score));
+            let (qa, qb) = (a.quad.unwrap(), b.quad.unwrap());
+            assert!(qa.iter().zip(qb.iter()).all(|(x, y)| close(*x, *y)));
+        }
+
+        // pose
+        let pd = profile(&["person"], &["k0", "k1"]);
+        let raw = [32f32, 32.0, 16.0, 16.0, 0.75, 16.0, 24.0, 0.875, 48.0, 40.0, 0.5];
+        let o32 = outputs("pose_detections", &[1, 11, 1], raw.to_vec());
+        let o16 = outputs_f16("pose_detections", &[1, 11, 1], &raw);
+        let r32 = decode(Task::Pose, &pd, &p, &o32, 0, 64, 64, size).unwrap();
+        let r16 = decode(Task::Pose, &pd, &p, &o16, 0, 64, 64, size).unwrap();
+        assert_eq!(r16.detections.len(), 1);
+        assert_eq!(r16.detections.len(), r32.detections.len());
+        for (a, b) in r16.detections.iter().zip(&r32.detections) {
+            assert_eq!((a.class_id, &a.label), (b.class_id, &b.label));
+            assert!(close(a.score, b.score));
+            let (ba, bb) = (a.bbox.unwrap(), b.bbox.unwrap());
+            assert!(ba.iter().zip(bb.iter()).all(|(x, y)| close(*x, *y)));
+            assert_eq!(a.keypoints.len(), b.keypoints.len());
+            for (ka, kb) in a.keypoints.iter().zip(&b.keypoints) {
+                assert_eq!(ka.name, kb.name);
+                assert!(close(ka.x, kb.x) && close(ka.y, kb.y) && close(ka.visibility, kb.visibility));
+            }
+        }
+
+        // segmentation
+        let pd = profile(&["a"], &[]);
+        let mut raw = vec![0f32; 37];
+        raw[0..5].copy_from_slice(&[32.0, 32.0, 16.0, 16.0, 0.75]);
+        raw[5] = 1.0;
+        let mut protos = vec![0f32; 32 * 4 * 4];
+        protos[..16].fill(2.0);
+        let mut o32 = outputs("detections", &[1, 37, 1], raw.clone());
+        o32.insert("prototypes".to_string(), (vec![1, 32, 4, 4], TensorData::F32(Cow::Owned(protos.clone()))));
+        let mut o16 = outputs_f16("detections", &[1, 37, 1], &raw);
+        protos.iter_mut().for_each(|v| *v = half::f16::from_f32(*v).to_f32());
+        let protos16: Vec<half::f16> = protos.iter().map(|&v| half::f16::from_f32(v)).collect();
+        o16.insert("prototypes".to_string(), (vec![1, 32, 4, 4], TensorData::F16(Cow::Owned(protos16))));
+        let r32 = decode(Task::Segmentation, &pd, &p, &o32, 0, 64, 64, size).unwrap();
+        let r16 = decode(Task::Segmentation, &pd, &p, &o16, 0, 64, 64, size).unwrap();
+        assert_eq!(r16.detections.len(), 1);
+        assert_eq!(r16.detections.len(), r32.detections.len());
+        for (a, b) in r16.detections.iter().zip(&r32.detections) {
+            assert_eq!((a.class_id, &a.label), (b.class_id, &b.label));
+            assert!(close(a.score, b.score));
+            assert_eq!(a.mask_rle, b.mask_rle);
+        }
     }
 
     #[test]
@@ -1311,7 +1438,8 @@ mod tests {
         let c = 4 + nc + nm;
         let at = |ch: usize, anchor: usize| dets[ch * n_anchors + anchor];
         let ctx = DecodeCtx { pd, ow: ow as f32, oh: oh as f32, geom: g, params, input_size: pd.input.default_size() };
-        let cands = decode_boxes(&ctx, dets, &[1, c, n_anchors], 0, nc, nm).unwrap();
+        let dets = TensorData::F32(Cow::Borrowed(dets));
+        let cands = decode_boxes(&ctx, &dets, &[1, c, n_anchors], 0, nc, nm).unwrap();
         let keep = nms(&cands, params.iou_threshold as f32, params.max_det, params.agnostic_nms, false);
         let mut out = Vec::new();
         for &i in &keep {
@@ -1460,8 +1588,8 @@ mod tests {
         let (pd, dets, protos) = seg_inputs(&["a"], (64, 64), &anchors, &scores, &protos, hm, wm);
         let params = params(Some(0.25));
         let mut outs = RawOutputs::new();
-        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
-        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
+        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], TensorData::F32(Cow::Owned(dets.clone()))));
+        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], TensorData::F32(Cow::Owned(protos.clone()))));
         for (ow, oh) in [(64usize, 64usize), (97, 53), (128, 72), (31, 17)] {
             let r = decode(
                 Task::Segmentation,
@@ -1504,8 +1632,8 @@ mod tests {
         let (pd, dets, protos) = seg_inputs(&["a"], (64, 64), &anchors, &scores, &protos, hm, wm);
         let params = params(Some(0.25));
         let mut outs = RawOutputs::new();
-        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], Cow::Owned(dets.clone())));
-        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], Cow::Owned(protos.clone())));
+        outs.insert("detections".to_string(), (vec![1, 4 + 1 + 32, 4], TensorData::F32(Cow::Owned(dets.clone()))));
+        outs.insert("prototypes".to_string(), (vec![1, 32, hm, wm], TensorData::F32(Cow::Owned(protos.clone()))));
         let r = decode(Task::Segmentation, &pd, &params, &outs, 0, 40, 30, pd.input.default_size()).unwrap();
         let expected = reference_mask_rle(
             &RefCase { pd: &pd, params: &params, dets: &dets, protos: &protos, nc: 1, n_anchors: 4, hm, wm },

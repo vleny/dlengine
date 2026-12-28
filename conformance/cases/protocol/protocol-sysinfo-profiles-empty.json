@@ -29,7 +29,11 @@
       "max_protocol_version": "1.0",
       "supported_profiles": [],
       "min_onnx_opset": 1,
-      "max_onnx_opset": 21
+      "max_onnx_opset": 21,
+      "supported_precisions": [
+        "PRECISION_FLOAT32",
+        "PRECISION_FLOAT16"
+      ]
     }
   },
   "expect": {

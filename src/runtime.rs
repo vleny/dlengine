@@ -14,7 +14,8 @@ use ort::ep::{ArenaExtendStrategy, CUDA};
 use ort::ep::TensorRT;
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
-use ort::value::{DynValue, TensorRef};
+use ort::value::{DynValue, PrimitiveTensorElementType, TensorRef};
+use crate::manifest::Precision;
 use std::path::{Path, PathBuf};
 
 use std::sync::Mutex;
@@ -983,9 +984,10 @@ impl Backend {
         batch: usize,
         target: &LoadTarget,
         static_shapes: bool,
+        precision: Precision,
     ) -> Result<Self, (bool, String)> {
         let mut backend = Self::load_unwarmed(path, target, static_shapes)?;
-        backend.warmup(height, width, batch).map_err(|msg| (true, msg))?;
+        backend.warmup(height, width, batch, precision).map_err(|msg| (true, msg))?;
         Ok(backend)
     }
 
@@ -1034,20 +1036,31 @@ impl Backend {
     }
 
     /// Run one warmup forward pass at `[batch, 3, height, width]`.
-    pub fn warmup(&mut self, height: usize, width: usize, batch: usize) -> Result<(), String> {
-        // Warmup tensor uses the same 3-channel input layout as preprocess_for_profile; guard
-        // against manifests whose declared H/W would make the dummy tensor enormous.
+    pub fn warmup(&mut self, height: usize, width: usize, batch: usize, precision: Precision) -> Result<(), String> {
+        // Warmup tensor uses the same 3-channel input layout and element type as preprocessing;
+        // guard against manifests whose declared H/W would make the dummy tensor enormous.
         let n = batch
             .checked_mul(3)
             .and_then(|v| v.checked_mul(height))
             .and_then(|v| v.checked_mul(width))
             .ok_or_else(|| "warmup tensor size overflow".to_string())?;
-        if (n as u64) * 4 > 512 * 1024 * 1024 {
+        let bytes = (n as u64).checked_mul(precision.elem_size() as u64);
+        if bytes.is_none_or(|b| b > 512 * 1024 * 1024) {
             return Err("profile input tensor exceeds 512 MiB".to_string());
         }
-        let dummy: Vec<f32> = crate::alloc::zeroed(n)
-            .map_err(|_| "out of memory allocating warmup tensor".to_string())?;
-        self.run(&dummy, &[batch, 3, height, width]).map_err(|e| e.message)?;
+        let shape = [batch, 3, height, width];
+        match precision {
+            Precision::Float32 => {
+                let dummy: Vec<f32> = crate::alloc::zeroed(n)
+                    .map_err(|_| "out of memory allocating warmup tensor".to_string())?;
+                self.run(&dummy, &shape).map_err(|e| e.message)?;
+            }
+            Precision::Float16 => {
+                let dummy: Vec<half::f16> = crate::alloc::zeroed(n)
+                    .map_err(|_| "out of memory allocating warmup tensor".to_string())?;
+                self.run(&dummy, &shape).map_err(|e| e.message)?;
+            }
+        }
         Ok(())
     }
 
@@ -1055,9 +1068,10 @@ impl Backend {
         &self.device
     }
 
-    /// Run a raw forward pass with a flat NCHW `f32` tensor and return every graph output as
-    /// `(name, value)` in graph output order, without copying tensor data.
-    pub fn run(&mut self, input: &[f32], shape: &[usize]) -> CResult<RawOutputs> {
+    /// Run a raw forward pass with a flat NCHW input tensor (`f32` or `half::f16`, matching the
+    /// model precision) and return every graph output as `(name, value)` in graph output order,
+    /// without copying tensor data.
+    pub fn run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(&mut self, input: &[T], shape: &[usize]) -> CResult<RawOutputs> {
         if let Some(ordinal) = self.device.ordinal {
             try_set_current_cuda_device(ordinal);
         }

@@ -1,6 +1,6 @@
 //! Engine registry: persisted model restore, registration, unload and package helpers.
 
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Precision};
 use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::ShmRegistry;
@@ -24,6 +24,11 @@ use super::{
     persisted_graph, placeholder_manifest, read_lock,
     shutdown_grace, write_lock,
 };
+
+/// Precision persisted in `meta.json` (lowercase or proto enum name), if present and valid.
+fn meta_precision(meta: &Value) -> Option<Precision> {
+    meta.get("precision").and_then(|v| v.as_str()).and_then(Precision::parse)
+}
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_inner(path, data, true)
@@ -408,6 +413,11 @@ impl Engine {
                                manifest: Option<Manifest>,
                                graph: Option<crate::onnx_check::GraphInfo>|
              -> Arc<ModelSlot> {
+                let precision = graph
+                    .as_ref()
+                    .and_then(|g| g.precision())
+                    .or_else(|| meta_precision(&meta))
+                    .unwrap_or(Precision::Float32);
                 let manifest = manifest.unwrap_or_else(|| placeholder_manifest(&meta));
                 let graph = graph.unwrap_or_else(empty_graph);
                 Arc::new(ModelSlot {
@@ -416,6 +426,7 @@ impl Engine {
                     key_semantics: key_sem.clone(),
                     manifest,
                     graph,
+                    precision,
                     onnx_path: onnx_path.clone(),
                     persist_dir: d.clone(),
                     inner: Mutex::new(SlotInner {
@@ -544,12 +555,17 @@ impl Engine {
             };
             // Record the file identity only after the digest (and graph) above were verified.
             let verified = ModelSlot::onnx_stamp(&onnx_path);
+            let precision = graph
+                .precision()
+                .or_else(|| meta_precision(&meta))
+                .unwrap_or(Precision::Float32);
             let slot = Arc::new(ModelSlot {
                 model_id: model_id.clone(),
                 sha256: sha.clone(),
                 key_semantics: key_sem.clone(),
                 manifest,
                 graph,
+                precision,
                 onnx_path,
                 persist_dir: d,
                 inner: Mutex::new(SlotInner {
@@ -603,6 +619,7 @@ impl Engine {
             "family": slot.manifest.family,
             "task_type": slot.manifest.task_type,
             "profile_version": slot.manifest.profile_version,
+            "precision": slot.precision.as_str(),
             "manifest": manifest_to_value(&slot.manifest),
             "key_semantics": slot.key_semantics,
             "graph": if slot.graph.opset > 0 { Some(slot.graph.clone()) } else { None },
@@ -938,6 +955,10 @@ impl Engine {
             "family": manifest.family,
             "task_type": manifest.task_type,
             "profile_version": manifest.profile_version,
+            "precision": graph
+                .precision()
+                .unwrap_or(Precision::Float32)
+                .as_str(),
             "manifest": manifest_to_value(&manifest),
             "key_semantics": key_sem,
             "graph": &graph,
@@ -968,12 +989,14 @@ impl Engine {
         // The streamed model.onnx was hashed and decoded from the file just written and synced;
         // record its identity so the initial load does not re-read, re-hash or re-parse it.
         let verified = ModelSlot::onnx_stamp(&onnx_path);
+        let precision = graph.precision().unwrap_or(Precision::Float32);
         let slot = Arc::new(ModelSlot {
             model_id: model_id.to_string(),
             sha256: sha.clone(),
             key_semantics: key_sem.clone(),
             manifest,
             graph,
+            precision,
             onnx_path,
             persist_dir: dir,
             inner: Mutex::new(SlotInner {

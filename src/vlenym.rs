@@ -446,6 +446,7 @@ fn load_package_impl<R: Read + Seek>(
     let raw = onnx_check::parse_onnx_raw(&model_onnx, &shell.inputs, &shell.outputs, caps)?;
     let manifest = crate::manifest::validate_profile(&shell, task)?;
     let graph = onnx_check::finish_graph(raw, &manifest)?;
+    onnx_check::check_precision_supported(&graph, caps)?;
     Ok(LoadedPackage { manifest, graph, model_onnx, model_sha256: digest })
 }
 
@@ -527,7 +528,11 @@ pub fn load_package_stream_with_caps<R: Read + Seek>(
         ));
     }
     let manifest = crate::manifest::validate_profile(&shell, task)?;
-    let graph = raw_graph.and_then(|raw| onnx_check::finish_graph(raw, &manifest))?;
+    let graph = raw_graph.and_then(|raw| {
+        let g = onnx_check::finish_graph(raw, &manifest)?;
+        onnx_check::check_precision_supported(&g, caps)?;
+        Ok(g)
+    })?;
     Ok(StreamedPackage { manifest, graph, model_sha256: digest })
 }
 

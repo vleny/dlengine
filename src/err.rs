@@ -20,6 +20,7 @@ pub enum Code {
     UnsupportedInputSize,
     UnsupportedProfile,
     UnsupportedOpset,
+    UnsupportedPrecision,
 }
 
 impl Code {
@@ -41,6 +42,7 @@ impl Code {
             Code::UnsupportedInputSize => pb::ErrorCode::UnsupportedInputSize,
             Code::UnsupportedProfile => pb::ErrorCode::UnsupportedProfile,
             Code::UnsupportedOpset => pb::ErrorCode::UnsupportedOpset,
+            Code::UnsupportedPrecision => pb::ErrorCode::UnsupportedPrecision,
         }
     }
 
@@ -51,7 +53,8 @@ impl Code {
             | Code::ModelFailed
             | Code::UnsupportedInputSize
             | Code::UnsupportedProfile
-            | Code::UnsupportedOpset => tonic::Code::FailedPrecondition,
+            | Code::UnsupportedOpset
+            | Code::UnsupportedPrecision => tonic::Code::FailedPrecondition,
             Code::ModelIdConflict | Code::CollectionConflict => tonic::Code::AlreadyExists,
             Code::UnknownProfile | Code::CollectionNotFound => tonic::Code::NotFound,
             Code::PackageInvalid | Code::InputMismatch | Code::BadInput => tonic::Code::InvalidArgument,

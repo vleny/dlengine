@@ -844,14 +844,26 @@ impl Engine {
 
         if let Some((ordinal, cuda_err)) = last_cuda_error {
             if matches!(self.device_request, DeviceRequest::Auto) {
-                eprintln!("dlengine: CUDA unavailable ({cuda_err}); falling back to CPU");
+                eprintln!(
+                    "dlengine: CUDA unavailable ({cuda_err}); model `{}` (precision {}) falling back to CPU \
+                     (actual device: CPU)",
+                    slot.model_id,
+                    slot.precision.as_str()
+                );
             } else {
-                eprintln!("dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); falling back to CPU");
+                eprintln!(
+                    "dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); model `{}` (precision {}) \
+                     falling back to CPU (actual device: CPU)",
+                    slot.model_id,
+                    slot.precision.as_str()
+                );
             }
         } else if !errors.is_empty() {
             eprintln!(
-                "dlengine: no CUDA device can hold model `{}` ({}); falling back to CPU",
+                "dlengine: no CUDA device can hold model `{}` (precision {}) ({}); falling back to CPU \
+                 (actual device: CPU)",
                 slot.model_id,
+                slot.precision.as_str(),
                 errors.join("; ")
             );
         }
@@ -897,7 +909,8 @@ impl Engine {
         );
         let mut backends = vec![backend];
         if let Some(b) = backends.first_mut() {
-            b.warmup(h, w, 1).map_err(|msg| LoadFail::Terminal(pb::ModelFailureReason::Backend, msg))?;
+            b.warmup(h, w, 1, slot.precision)
+                .map_err(|msg| LoadFail::Terminal(pb::ModelFailureReason::Backend, msg))?;
         }
         Ok((backends, device, vram))
     }
@@ -947,7 +960,7 @@ impl Engine {
             slot.manifest.profile_data.input.height as usize,
             slot.manifest.profile_data.input.width as usize,
         );
-        backend.warmup(h, w, 1).map_err(LoadFail::Transient)?;
+        backend.warmup(h, w, 1, slot.precision).map_err(LoadFail::Transient)?;
         if verified.is_none() || ModelSlot::onnx_stamp(&slot.onnx_path) != verified {
             return Err(LoadFail::Transient("stored model.onnx changed during replica load".into()));
         }
@@ -1141,6 +1154,7 @@ impl Engine {
                 vram_bytes: vram,
                 state: inner.state.proto() as i32,
                 profile_version: slot.manifest.profile_version.clone(),
+                precision: slot.precision.proto() as i32,
                 last_error,
             });
         }
@@ -1177,6 +1191,11 @@ impl Engine {
                 .collect(),
             min_onnx_opset: crate::manifest::engine_capabilities().min_onnx_opset as u32,
             max_onnx_opset: crate::manifest::engine_capabilities().max_onnx_opset as u32,
+            supported_precisions: crate::manifest::engine_capabilities()
+                .supported_precisions
+                .iter()
+                .map(|p| p.proto() as i32)
+                .collect(),
             limits: Some(pb::EngineLimits {
                 max_items: MAX_ITEMS as u32,
                 max_model_id_bytes: MAX_MODEL_ID_BYTES as u32,

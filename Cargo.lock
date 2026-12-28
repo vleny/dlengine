@@ -313,6 +313,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "half",
  "hayro-jpeg2000",
  "hex",
  "image",

@@ -14,7 +14,7 @@ Vleny 推理引擎，Rust crate `dlengine` 0.1.0。以独立进程运行，通�
 
 | 版本 | 支持的协议版本 | 支持的 Profile 版本 |
 |---|---|---|
-| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，协议版本区间 `["1.0", "1.0"]`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容）；默认域 ONNX opset 1–21 |
+| 0.1.0 | 推理协议 v1：`dl.engine.v1`，`protocol_version="1.0"`，协议版本区间 `["1.0", "1.0"]`，端点描述符 `endpoint_version=1` | v1.0：`yolov8` / `yolov11` × `classification`、`detection`、`segmentation`、`obb`、`pose`（`profile_version` 主版本 1，次版本兼容）；默认域 ONNX opset 1–21；模型输入/输出精度 float32、float16 |
 
 ## 快速开始
 
@@ -51,8 +51,9 @@ just build
 ### ONNX 图约束
 
 - 默认域 opset 必须存在且为正整数（缺失、为 0 或负数按 `PACKAGE_INVALID` 拒载）；引擎在 `GetSystemInfo` 声明支持区间 `min_onnx_opset=1`、`max_onnx_opset=21`，区间外按 `UNSUPPORTED_OPSET` 拒载（在 ONNX 图结构与 §9 交叉校验之后、Profile 专属校验之前判定）；禁止 external data。
-- 输入：恰有 1 个非 initializer 输入；float32、rank 4、静态 batch 只能为 1、静态通道必须为 3；静态包的静态 H/W 必须等于 `profile_data.input` 默认尺寸（动态轴须能接受默认尺寸），动态包（声明 `profile_data.input.dynamic`）的 H/W 两轴必须均为动态轴。
-- 输出：float32、静态 batch 只能为 1；静态包中 detection/segmentation/obb 的 `detections` 与 pose 的 `pose_detections` 静态锚点轴 `shape[2]` 必须等于默认输入尺寸的锚点数 `(W/8)*(H/8)+(W/16)*(H/16)+(W/32)*(H/32)`（640×640 为 8400），静态包的动态锚点轴允许；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
+- 输入/输出精度：`LoadModel` 按图输入与必需输出张量 dtype 探测模型精度（`float32` 或 `float16`），仅允许同精度配对（FP32 入/出、FP16 入/出），manifest 无精度字段；其它 dtype 或混合精度在 Profile 专属校验阶段按 `PACKAGE_INVALID` 拒载（输入指向 `bindings.inputs[i]`，输出指向 `bindings.outputs[i]`，错误信息含实际 dtype 与允许集合）；精度不在引擎 `GetSystemInfo.supported_precisions` 中时按 `UNSUPPORTED_PRECISION` 拒载（`model.onnx`，在该校验之后、`UNSUPPORTED_OPSET` 之后判定）。
+- 输入：恰有 1 个非 initializer 输入；float32/float16、rank 4、静态 batch 只能为 1、静态通道必须为 3；静态包的静态 H/W 必须等于 `profile_data.input` 默认尺寸（动态轴须能接受默认尺寸），动态包（声明 `profile_data.input.dynamic`）的 H/W 两轴必须均为动态轴。
+- 输出：与输入同精度（float32 或 float16）、静态 batch 只能为 1；静态包中 detection/segmentation/obb 的 `detections` 与 pose 的 `pose_detections` 静态锚点轴 `shape[2]` 必须等于默认输入尺寸的锚点数 `(W/8)*(H/8)+(W/16)*(H/16)+(W/32)*(H/32)`（640×640 为 8400），静态包的动态锚点轴允许；动态包的尺寸相关输出轴必须为动态轴（detection/obb/pose 的锚点轴 `shape[2]`、segmentation 的 `detections` 锚点轴与 `prototypes` 空间轴 `shape[2]`/`shape[3]`），classification 无尺寸相关输出轴。
 - 绑定角色齐全且与任务匹配。
 
 ### 动态输入尺寸
@@ -87,13 +88,13 @@ just build
 
 | 取值 | 行为 |
 |---|---|
-| `auto`（默认） | 允许 CUDA 0；不可用或失败回退 CPU，stderr 记 `dlengine: CUDA unavailable (...); falling back to CPU` |
+| `auto`（默认） | 允许 CUDA 0；不可用或失败回退 CPU，stderr 记 `dlengine: CUDA unavailable (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` |
 | `cpu` | 仅 CPU，不创建 CUDA EP |
-| `cuda` / `cuda:N` | 允许指定卡；失败回退 CPU，stderr 记 `dlengine: CUDA device cuda:{N} failed (...); falling back to CPU` |
+| `cuda` / `cuda:N` | 允许指定卡；失败回退 CPU，stderr 记 `dlengine: CUDA device cuda:{N} failed (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` |
 | `cuda:0,cuda:1` | 允许逗号分隔的多卡列表（去重）；每张模型按剩余显存预算最多的一卡放置 |
 
 - 多卡放置：候选卡中选剩余预算最多且当前空闲显存足够的一张；预算不足时先按 LRU 淘汰该卡上无 in-flight 的 `READY` 模型再试。
-- 指定卡创建会话失败时依次尝试其余候选卡（stderr 记 `trying another device`），全部失败或均无预算才回退 CPU（`no CUDA device can hold model ...; falling back to CPU`）。
+- 指定卡创建会话失败时依次尝试其余候选卡（stderr 记 `trying another device`），全部失败或均无预算才回退 CPU（`no CUDA device can hold model ... (precision ...); falling back to CPU (actual device: CPU)`）。回退时记录告警含 `model_id`、模型精度（`float32`/`float16`）与实际设备 `CPU`，不拒载、不静默；FP16 模型回退 CPU 后在 CPU 上执行并可能慢于 FP32。
 - 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
 - GPU 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
@@ -111,7 +112,7 @@ just build
   - 达到模型个数上限且无可淘汰模型时返回 `ENGINE_UNAVAILABLE`（`no evictable model: ...`），目标模型保持 `IDLE` 可重试。
 - **副本等待队列**：无空闲副本时请求按优先级排队——临近 gRPC deadline 的请求优先（EDF，按截止时间从早到晚），无 deadline 的请求按到达顺序（FIFO）排在后面；等待超过 1 秒的请求提升为最高优先级（同类 FIFO），避免被持续到来的紧急请求饿死。仅队列头部的请求可认领空闲副本或触发扩容；`InferTiming.wait_ns` 仍为从请求开始到取得副本的等待时间。
 - **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。单次 `Run` 成功（单图、单请求单批或跨请求合批）后先退出 scratch 临界区并释放推理输入预算许可，再交还副本供下一请求执行；本请求的 CPU 后处理继续读取已分离的 ONNX Runtime 输出，同时持有副本会话引用直至输出与后处理结束。每个副本最多允许一批已分离输出，无可用槽位时或多次 `Run` 路径（分窗、逐项推理）仍在请求期间持有副本；请求的 `SlotLease`、shm 租约与原始输入均保持到响应完成。推理阶段发生 panic 的副本会被标记为不可用并在请求结束后丢弃（若仍有已分离输出在解码，显存计数扣减与设备同步延后到后端会话实际销毁；若为最后一个副本则模型回到 `IDLE`，下次请求重建），后续请求不再复用该会话。
-- **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
+- **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`（模型精度 `precision` 在登记时固化并持久化，终态模型同样保留）；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
 - `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 
 ## 推理
@@ -155,7 +156,7 @@ just build
 
 - **颜色兼容**：manifest 的 `profile_data.input.color_format` 仅允许 `RGB` 或 `BGR`；Gray 输入转 RGB/BGR，RGB↔BGR 自动互换。服务端主路径（classification 与非 classification）及 `preprocess_canvas` 的 letterbox 路径都将通道映射融合在缩放采样中，不分配整图中间副本，输出与先转换再缩放逐位一致。
 - **尺寸处理**：classification 用 resize + center crop，其余任务 letterbox；目标尺寸均为本次请求的有效尺寸（`input_size` 或模型默认尺寸），整请求全部输入项共享，解码的画布、锚点尺度、`prototypes` 上采样与坐标还原同样以有效尺寸为准。
-- **张量格式**：输出 NCHW float32，除以 255，无 mean/std；预处理直接写入目标缓冲（批缓冲对应槽位或单图复用缓冲），不再生成中间张量后再复制。
+- **张量格式**：输出 NCHW，元素类型与模型精度一致（float32 或 float16），除以 255，无 mean/std；预处理以 float32 计算、直接按目标元素类型写入目标缓冲（FP32/FP16 缓冲，批缓冲对应槽位或单图复用缓冲），不先生成 FP32 中间张量再转换，也不生成中间张量后再复制。后处理按模型精度逐元素读取输出张量（FP16 解码时逐元素转换，不复制整张量）。
 - **请求内合批**：仅当 ONNX 图所有绑定的 batch 维均动态且项数 >1 时启用。整批输入张量 ≤512 MiB 时执行一次，若超过非零的 `VLENY_INFERENCE_BUDGET_BYTES` 则报错，不拆批。整批 >512 MiB 时按输入顺序分窗，每窗在 512 MiB 和非零预算内取最多项，尾窗按实际项数执行。仅容纳一项或 batch 维静态时逐项推理。结果顺序与输入一致，任一项失败则整请求失败。有效尺寸已通过校验但单图张量超过 512 MiB 或尺寸溢出（即使逐项执行也确定无法支持）返回 `UNSUPPORTED_INPUT_SIZE`；仅因可用资源暂时不足（如推理预算暂不可得）返回 `ENGINE_UNAVAILABLE`；两者均不带 `item_index`，且不改变模型登记或将模型置为终态。
 - **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。仅合并有效尺寸相同的请求；有效尺寸不同的等待请求不合并、不报错，留在队列等待同尺寸队首，分别执行。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
@@ -241,12 +242,12 @@ dlengine inspect -m /path/model.vlenym --json
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `-m`、`--model PATH` | 必填 | 本地 `.vlenym` 模型包 |
-| `--json` | 关 | 输出 JSON：`ok`、`path`，成功时含 `model`（family/task/profile_version/sha256/opset/inputs/outputs/labels/keypoint_names/params），失败时含 `error`（`code`、`message`、`field_path`） |
+| `--json` | 关 | 输出 JSON：`ok`、`path`，成功时含 `model`（family/task/profile_version/precision/sha256/opset/inputs/outputs/labels/keypoint_names/params，张量 `dtype` 支持 `float32`/`float16`），失败时含 `error`（`code`、`message`、`field_path`） |
 
-- 默认文本输出：成功时打印模型摘要（family/task/profile_version/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
+- 默认文本输出：成功时打印模型摘要（family/task/profile_version/precision/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
 - 退出码：0 校验通过；1 校验失败（stderr 或 JSON 的 `error` 给出原因）；2 参数错误。
 
-**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；传入 `--model` 时复用 `inspect` 校验模型包。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT）目录存在，不探测 TensorRT EP 是否可加载；不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
+**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；`capabilities` 检查展示支持的 Profile、opset 区间与 `supported_precisions`；传入 `--model` 时复用 `inspect` 校验模型包并展示模型 `precision`。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT）目录存在，不探测 TensorRT EP 是否可加载；不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
 
 ```bash
 dlengine doctor
@@ -261,7 +262,7 @@ dlengine doctor --json --model /path/model.vlenym
 - 默认文本输出：每项一行 `[status] name: detail`，非 `ok` 时附 `advice:`，末尾输出 `summary: N ok, N warn, N fail`。
 - 退出码：0 无失败项（允许有警告，例如无 CUDA 设备）；1 存在失败项（参数/环境变量非法、ORT 无法加载、端点路径非法、单例锁被占用、模型包校验失败等）；2 参数错误。
 
-**Status 子命令**（查询运行中引擎状态）：读取端点描述符（路径规则与 server 一致：`--endpoint PATH` > `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > 平台默认），通过明文 TCP 调用 `GetSystemInfo` 并输出引擎版本、协议版本、后端、设备、显存总量/已用以及各模型状态。只读查询，不新增 RPC、不监听端口、不改动端点文件。
+**Status 子命令**（查询运行中引擎状态）：读取端点描述符（路径规则与 server 一致：`--endpoint PATH` > `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > 平台默认），通过明文 TCP 调用 `GetSystemInfo` 并输出引擎版本、协议版本、后端、设备、显存总量/已用、`supported_precisions` 以及各模型状态（含 `precision`）。只读查询，不新增 RPC、不监听端口、不改动端点文件。
 
 ```bash
 dlengine status
@@ -346,9 +347,10 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ### `GetSystemInfo`
 
-- 同机运行时可选调用；跨机运行时必须在每个新建或显式重建的 gRPC channel 上先调用 `GetSystemInfo` 并按协议校验（协议版本区间、固定上限、`supported_image_formats`、`supported_profiles` 与默认域 opset 区间），通过后才可发送首个业务 RPC（含 `InspectModel`、`LoadModel` 等控制面调用）；查询失败或响应不合规时向调用方报告错误，不得绕过校验。引擎侧无请求字段，只读返回诊断与能力信息。
+- 同机运行时可选调用；跨机运行时必须在每个新建或显式重建的 gRPC channel 上先调用 `GetSystemInfo` 并按协议校验（协议版本区间、固定上限、`supported_image_formats`、`supported_profiles`、默认域 opset 区间、`supported_precisions` 与 `models[].precision`），通过后才可发送首个业务 RPC（含 `InspectModel`、`LoadModel` 等控制面调用）；查询失败或响应不合规时向调用方报告错误，不得绕过校验。引擎侧无请求字段，只读返回诊断与能力信息。
 - 固定字段：`backend="ONNX Runtime"`、`protocol_version="1.0"`、`min_protocol_version="1.0"`、`max_protocol_version="1.0"`、`engine_version="dlengine-0.1.0"`。
-- `supported_profiles`：列出引擎支持的全部 `SupportedProfile`（`family`、`task_type`、`profile_major`），非空且三元组无重复；`min_onnx_opset=1`、`max_onnx_opset=21` 声明默认域 opset 闭区间。调用方在协议版本区间校验之前核对：`supported_profiles` 不合规指向 `supported_profiles`，`min_onnx_opset` / `max_onnx_opset` 缺失、非正或 `min > max` 分别指向 `min_onnx_opset` / `max_onnx_opset`。
+- `supported_profiles`：列出引擎支持的全部 `SupportedProfile`（`family`、`task_type`、`profile_major`），非空且三元组无重复；`min_onnx_opset=1`、`max_onnx_opset=21` 声明默认域 opset 闭区间；`supported_precisions` 声明当前可执行的输入输出精度（当前为 `PRECISION_FLOAT32`、`PRECISION_FLOAT16`，非空、无重复、不含 `PRECISION_UNSPECIFIED` 且必须包含 `PRECISION_FLOAT32`）。调用方在协议版本区间校验之前核对：`supported_profiles` 不合规指向 `supported_profiles`，`min_onnx_opset` / `max_onnx_opset` 缺失、非正或 `min > max` 分别指向 `min_onnx_opset` / `max_onnx_opset`，`supported_precisions` 不合规指向 `supported_precisions`；`models` 缺失或空数组合法，非数组指向 `models`，某项 `precision` 缺失、非法或与模型包精度不一致指向 `models[i].precision`。
+- `models[].precision`：由 ONNX 图输入与必需输出张量 dtype 确定的模型精度（`PRECISION_FLOAT32` / `PRECISION_FLOAT16`），登记时固化，终态错误模型同样返回。
 - `device` / `vram_total_bytes`：`auto`/`cuda` 且尚无模型就绪时为 `CPU`、`0`；模型就绪后刷新为最近一次加载的实际设备（Windows 为 `<显卡名> (CUDA:N)` 与驱动查询到的显存总量；非 Windows 为 `CUDA:N`、0）。
 - `vram_used_bytes`：各 `READY` 模型每副本估算显存之和（`vram_bytes × 副本数`；CPU 模型计 0）；`models[].vram_bytes` 为该模型全部副本的估算值之和。
 - `limits`：见下表。
@@ -396,6 +398,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `UNKNOWN_PROFILE` | `NOT_FOUND` | 不支持的 family/task 或 `profile_version` 主版本非 1 |
 | `UNSUPPORTED_PROFILE` | `FAILED_PRECONDITION` | Profile 已发布但引擎 `supported_profiles` 未声明支持该 `family × task_type × profile_major`（`LoadModel` 与 `InspectModel`） |
 | `UNSUPPORTED_OPSET` | `FAILED_PRECONDITION` | 默认域 opset 落在引擎声明区间 `[min_onnx_opset, max_onnx_opset]` 之外（`LoadModel`） |
+| `UNSUPPORTED_PRECISION` | `FAILED_PRECONDITION` | 模型精度不在引擎 `supported_precisions` 中（`LoadModel`，`model.onnx`） |
 | `COLLECTION_NOT_FOUND` | `NOT_FOUND` | `Collect` 的集合不存在或已过期 |
 | `PACKAGE_INVALID` | `INVALID_ARGUMENT` | 包结构/manifest/图校验失败 |
 | `INPUT_MISMATCH` | `INVALID_ARGUMENT` | 帧尺寸/stride/颜色/载荷长度/shm 引用不合法 |
@@ -407,10 +410,10 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ### stderr 速查
 
-- `dlengine: CUDA unavailable (...); falling back to CPU` / `dlengine: CUDA device cuda:N failed (...); falling back to CPU`：CUDA 不可用，已用 CPU 重建会话。
+- `dlengine: CUDA unavailable (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` / `dlengine: CUDA device cuda:N failed (...); model ... falling back to CPU (actual device: CPU)`：CUDA 不可用，已用 CPU 重建会话（含模型 ID、模型精度与实际设备）。
 - `dlengine: TensorRT unavailable (...); falling back to CUDA`：启用 `tensorrt` feature 后 TensorRT EP 不可用，改用纯 CUDA 会话重试；若 CUDA 也失败，回退链不变。
 - `dlengine: CUDA device cuda:N failed (...); trying another device`：多卡列表中该卡创建会话失败，继续尝试其余候选卡。
-- `dlengine: no CUDA device can hold model ...; falling back to CPU`：候选卡显存预算或空闲显存不足，回退 CPU。
+- `dlengine: no CUDA device can hold model ... (precision ...); falling back to CPU (actual device: CPU)`：候选卡显存预算或空闲显存不足，回退 CPU。
 - `dlengine: cannot add replica for model ...`：并发扩容副本失败（如 OOM），已有副本继续服务。
 - `dlengine: panic during <stage> for model ... (request ...): ...`：预处理/推理/后处理/请求阶段发生 panic；`stage` 为 `preprocess`、`infer`、`postprocess` 或 `request`。
 - `dlengine: discarded unhealthy replica for model ...`：推理 panic 后丢弃不可用副本并重建。

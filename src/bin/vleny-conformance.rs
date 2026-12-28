@@ -72,6 +72,7 @@ fn code_str(code: Code) -> &'static str {
         Code::UnsupportedInputSize => "UNSUPPORTED_INPUT_SIZE",
         Code::UnsupportedProfile => "UNSUPPORTED_PROFILE",
         Code::UnsupportedOpset => "UNSUPPORTED_OPSET",
+        Code::UnsupportedPrecision => "UNSUPPORTED_PRECISION",
     }
 }
 
@@ -208,6 +209,23 @@ fn enum_task(v: &Value) -> Option<Task> {
     }
 }
 
+/// Parse a `Precision` proto value from a conformance JSON value (enum name or number).
+pub(crate) fn enum_precision(v: &Value) -> Option<manifest::Precision> {
+    match v {
+        Value::Number(n) => match n.as_u64() {
+            Some(1) => Some(manifest::Precision::Float32),
+            Some(2) => Some(manifest::Precision::Float16),
+            _ => None,
+        },
+        Value::String(s) => match s.as_str() {
+            "PRECISION_FLOAT32" => Some(manifest::Precision::Float32),
+            "PRECISION_FLOAT16" => Some(manifest::Precision::Float16),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Parse the optional `engine_capabilities` input used by protocol/vlenym conformance cases.
 fn parse_engine_capabilities(
     v: Option<&Value>,
@@ -250,7 +268,26 @@ fn parse_engine_capabilities(
         .ok_or_else(|| invalid("engine_capabilities.max_onnx_opset is required"))
         .and_then(|v| as_u64(v, "engine_capabilities.max_onnx_opset"))
         .and_then(|n| i64::try_from(n).map_err(|_| invalid("engine_capabilities.max_onnx_opset is out of range")))?;
-    Ok(Some(manifest::EngineCapabilities { supported_profiles, min_onnx_opset, max_onnx_opset }))
+    let precisions_val = obj
+        .get("supported_precisions")
+        .ok_or_else(|| invalid("engine_capabilities.supported_precisions is required"))?;
+    let precisions = as_array(precisions_val, "engine_capabilities.supported_precisions")?;
+    let mut supported_precisions = Vec::with_capacity(precisions.len());
+    for (i, p) in precisions.iter().enumerate() {
+        let p = enum_precision(p).ok_or_else(|| {
+            invalid(format!("engine_capabilities.supported_precisions[{i}] is invalid"))
+        })?;
+        if supported_precisions.contains(&p) {
+            return Err(invalid(format!("engine_capabilities.supported_precisions[{i}] is duplicated")));
+        }
+        supported_precisions.push(p);
+    }
+    Ok(Some(manifest::EngineCapabilities {
+        supported_profiles,
+        min_onnx_opset,
+        max_onnx_opset,
+        supported_precisions,
+    }))
 }
 
 // ---------------- Category adapters ----------------
@@ -346,6 +383,7 @@ fn run_vlenym(input: &Value) -> Result<Value, ExecError> {
                 "profile_version": m.profile_version,
                 "profile": format!("{}-{}", m.family, m.task_type),
                 "effective_params": Value::Object(effective),
+                "precision": p.graph.precision().unwrap_or(manifest::Precision::Float32).enum_name(),
                 "model_sha256": p.model_sha256,
                 "batchable": p.graph.batchable,
             }))
@@ -822,7 +860,7 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
                 data.len()
             )));
         }
-        raw.insert(role.clone(), (shape, Cow::Owned(data)));
+        raw.insert(role.clone(), (shape, decode::TensorData::F32(Cow::Owned(data))));
     }
 
     let out = decode::decode(task, &pd, &params, &raw, batch_index, width, height, input_size)

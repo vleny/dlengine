@@ -1,9 +1,9 @@
 {
   "source_tags": {
-    "model": "model-v1.0-rc.4",
+    "model": "model-v1.0-rc.5",
     "annotation": "annotation-v1-rc.4",
-    "inference": "inference-v1-rc.8",
-    "profile": "profile-yolov8-detection-v1.0-rc.4"
+    "inference": "inference-v1-rc.9",
+    "profile": "profile-yolov8-detection-v1.0-rc.5"
   },
   "category_units": {
     "manifest": "model",
@@ -21,7 +21,7 @@
   },
   "case_digests": {
     "manifest": "bd97f9f131a02b3fb855e25868de1a01f838a48cee421ee65fc16fb69921e2c1",
-    "vlenym": "cc4bff2a1ff5786bc0eb03ce0c75752537ef2b1f61b2f06ee273fe865c0687bd",
+    "vlenym": "a2ebc1c060c561e8f554a04960a2cdb9068ba0860ffde68c86e6760456aa9a12",
     "geometry": "a9ec962cfaff4b646e2d9f851a5fbf75d214736ba2763f769c213589d7f5fda8",
     "quad-iou": "d4205e4b988ccbfcdb632d3ae35a46c59c989b6fd9e8ecc2577121b8b0739777",
     "rle": "3b0a0eb65fa5f1a47e4610c1148f66a16fe0e00a8bbe41590e64668d139a9f92",
@@ -31,6 +31,6 @@
     "color-fallback": "23314fb27c4b64c8a7f364cc09850c96175cb161643a627b48fe5894544d0b3c",
     "decode": "7f4e337bee72691a2ceaf4bcc0185259cc85fde9f074d3949f18c6eda3861d2b",
     "endpoint": "ea16250d82dbd8d266c202fef5d81ece10e0a77422777ac3d8c8511c693eebd1",
-    "protocol": "73b063ecea6b333751a429659c55d7e0092326b9530acae3e5fec7561325d5d3"
+    "protocol": "e16fb882ffd8108e43abdc3eaf45c0afe23e108f77e4b52675257bfcd03b5a54"
   }
 }

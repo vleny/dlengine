@@ -1,8 +1,12 @@
 //! Engine scheduler: replica acquisition, waiter queue and dynamic batching.
 
+use crate::decode::TensorData;
 use crate::err::{CErr, CResult, Code};
-use crate::manifest::InputSize;
+use crate::geom;
+use crate::manifest::{InputSize, Precision};
 use crate::pb;
+use ort::value::PrimitiveTensorElementType;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -284,9 +288,11 @@ pub struct Replica {
     /// When the replica last became idle (`None` while busy or never used). Non-primary replicas
     /// idle for longer than `VLENY_REPLICA_IDLE_TTL_MS` are released.
     pub idle_since: Mutex<Option<Instant>>,
-    /// Reusable inference input tensor buffer (f32 elements), filled completely by preprocessing
-    /// before each use. Bounded by `VLENY_TENSOR_SCRATCH_MAX_BYTES` (default 64 MiB).
-    pub(super) scratch: Mutex<Vec<f32>>,
+    /// Reusable inference input tensor buffers (one per supported element type), filled
+    /// completely by preprocessing before each use. Bounded by
+    /// `VLENY_TENSOR_SCRATCH_MAX_BYTES` (default 64 MiB, measured in bytes).
+    pub(super) scratch32: Mutex<Vec<f32>>,
+    pub(super) scratch16: Mutex<Vec<half::f16>>,
     /// True while a detached output batch from this replica is being decoded. At most one extra
     /// batch is allowed per replica; further outputs stay on the old path holding the replica.
     detached_outputs: AtomicBool,
@@ -302,7 +308,8 @@ impl Replica {
             busy: std::sync::atomic::AtomicBool::new(false),
             unhealthy: AtomicBool::new(false),
             idle_since: Mutex::new(None),
-            scratch: Mutex::new(Vec::new()),
+            scratch32: Mutex::new(Vec::new()),
+            scratch16: Mutex::new(Vec::new()),
             detached_outputs: AtomicBool::new(false),
             retire: ReplicaRetire::default(),
         })
@@ -385,22 +392,51 @@ pub(crate) fn tensor_scratch_max_bytes() -> usize {
     })
 }
 
-/// Run `f` with a slice of `len` f32 elements backed by the replica's reusable buffer when it
-/// fits the configured cap. Every element of the slice is written by the caller before it is
+/// Element type of an inference input tensor: ties the preprocessing writer, the reusable
+/// scratch buffer, the ORT session input and the output extraction together.
+pub(crate) trait RunElem:
+    geom::TensorElem + PrimitiveTensorElementType + Clone + Send + Sync + std::fmt::Debug + 'static
+{
+    fn scratch(replica: &Replica) -> &Mutex<Vec<Self>>;
+    fn output<'a>(data: &'a [Self]) -> TensorData<'a>;
+}
+
+impl RunElem for f32 {
+    fn scratch(replica: &Replica) -> &Mutex<Vec<Self>> {
+        &replica.scratch32
+    }
+
+    fn output<'a>(data: &'a [Self]) -> TensorData<'a> {
+        TensorData::F32(Cow::Borrowed(data))
+    }
+}
+
+impl RunElem for half::f16 {
+    fn scratch(replica: &Replica) -> &Mutex<Vec<Self>> {
+        &replica.scratch16
+    }
+
+    fn output<'a>(data: &'a [Self]) -> TensorData<'a> {
+        TensorData::F16(Cow::Borrowed(data))
+    }
+}
+
+/// Run `f` with a slice of `len` elements of type `T` backed by the replica's reusable buffer
+/// for that element type when it fits the configured cap (in bytes). Every element of the slice is written by the caller before it is
 /// read (preprocessing fills the whole tensor). When the scratch buffer grows, old elements are
 /// zeroed once so the retained capacity is bounded by the largest tensor actually used.
 /// Tensor bytes are reserved from the process-wide inference budget
 /// (`VLENY_INFERENCE_BUDGET_BYTES`) before allocation, waiting while the budget is exhausted.
-pub(crate) fn with_scratch<R>(
+pub(crate) fn with_scratch<T: RunElem, R>(
     engine: &Engine,
     replica: &Replica,
     len: usize,
     cancel: Option<&CancelToken>,
     deadline: Option<Instant>,
-    f: impl FnOnce(&mut [f32]) -> CResult<R>,
+    f: impl FnOnce(&mut [T]) -> CResult<R>,
 ) -> CResult<R> {
     let bytes = len
-        .checked_mul(std::mem::size_of::<f32>())
+        .checked_mul(T::SIZE)
         .ok_or_else(|| CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"))?;
     let _permit = crate::alloc::inference_budget().acquire_wait(bytes, || {
         check_wait_abort(engine, cancel, deadline)?;
@@ -409,16 +445,16 @@ pub(crate) fn with_scratch<R>(
     let oom = || CErr::new(Code::EngineUnavailable, "out of memory allocating inference tensor");
     let max_bytes = tensor_scratch_max_bytes();
     if max_bytes == 0 || bytes > max_bytes {
-        let mut one_off: Vec<f32> = crate::alloc::zeroed(len).map_err(|_| oom())?;
+        let mut one_off: Vec<T> = crate::alloc::zeroed(len).map_err(|_| oom())?;
         let out = f(&mut one_off);
         drop(one_off);
         return out;
     }
-    let mut guard = lock(&replica.scratch);
+    let mut guard = lock(T::scratch(replica));
     if guard.len() < len {
         let additional = len - guard.len();
         guard.try_reserve_exact(additional).map_err(|_| oom())?;
-        guard.resize(len, 0.0);
+        guard.resize(len, T::from_f32(0.0));
     }
     f(&mut guard[..len])
 }
@@ -726,7 +762,7 @@ impl Engine {
         let per_item_elems = leader_size.and_then(|sz| {
             3usize.checked_mul(sz.height as usize).and_then(|v| v.checked_mul(sz.width as usize))
         });
-        let per_bytes = per_item_elems.and_then(|p| p.checked_mul(4));
+        let per_bytes = per_item_elems.and_then(|p| p.checked_mul(slot.precision.elem_size()));
         let mut members: Vec<BatchMember> = Vec::new();
 
         if let Err(e) = check_wait_abort(self, leader.cancel.as_ref(), leader.waiter.deadline) {
@@ -864,6 +900,18 @@ impl Engine {
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
         guard: ReplicaGuard,
+        delivery: BatchDelivery,
+    ) -> CResult<pb::InferResult> {
+        match slot.precision {
+            Precision::Float32 => self.run_batch_prec::<f32>(slot, guard, delivery),
+            Precision::Float16 => self.run_batch_prec::<half::f16>(slot, guard, delivery),
+        }
+    }
+
+    fn run_batch_prec<T: RunElem>(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        guard: ReplicaGuard,
         mut delivery: BatchDelivery,
     ) -> CResult<pb::InferResult> {
         let batch_size = delivery
@@ -911,7 +959,7 @@ impl Engine {
                     }
                     offset
                         .checked_mul(per)
-                        .and_then(|len| len.checked_mul(std::mem::size_of::<f32>()))
+                        .and_then(|len| len.checked_mul(T::SIZE))
                         .ok_or_else(|| CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"))
                 },
                 || Ok(wait_budget(self, None, Duration::from_millis(20))),
@@ -933,11 +981,11 @@ impl Engine {
             .map(|m| m.request.items.len())
             .sum::<usize>()
             .saturating_mul(per);
-        let bytes = len.saturating_mul(std::mem::size_of::<f32>());
+        let bytes = len.saturating_mul(T::SIZE);
         let oom = || CErr::new(Code::EngineUnavailable, "out of memory allocating inference tensor");
         let max_bytes = tensor_scratch_max_bytes();
         let outcome = if max_bytes == 0 || bytes > max_bytes {
-            let mut one_off: Vec<f32> = match crate::alloc::zeroed(len) {
+            let mut one_off: Vec<T> = match crate::alloc::zeroed(len) {
                 Ok(v) => v,
                 Err(_) => {
                     let e = oom();
@@ -945,7 +993,8 @@ impl Engine {
                     return wait_entry_result(&delivery.leader_entry);
                 }
             };
-            let outcome = self.run_batch_inner(slot, &guard, &mut delivery, &mut one_off[..len], per, &permit);
+            let outcome =
+                self.run_batch_inner::<T>(slot, &guard, &mut delivery, &mut one_off[..len], per, &permit);
             drop(one_off);
             outcome
         } else {
@@ -954,7 +1003,7 @@ impl Engine {
                 delivery.deliver_all_err(&e);
                 return wait_entry_result(&delivery.leader_entry);
             };
-            let mut scratch = lock(&replica.scratch);
+            let mut scratch = lock(T::scratch(replica));
             if scratch.len() < len {
                 let additional = len - scratch.len();
                 if scratch.try_reserve_exact(additional).is_err() {
@@ -963,9 +1012,10 @@ impl Engine {
                     delivery.deliver_all_err(&e);
                     return wait_entry_result(&delivery.leader_entry);
                 }
-                scratch.resize(len, 0.0);
+                scratch.resize(len, T::from_f32(0.0));
             }
-            let outcome = self.run_batch_inner(slot, &guard, &mut delivery, &mut scratch[..len], per, &permit);
+            let outcome =
+                self.run_batch_inner::<T>(slot, &guard, &mut delivery, &mut scratch[..len], per, &permit);
             drop(scratch);
             outcome
         };
@@ -994,12 +1044,12 @@ impl Engine {
 
     /// Inner batch execution once the tensor buffer and budget permit are held.
     #[allow(clippy::too_many_arguments)]
-    fn run_batch_inner(
+    fn run_batch_inner<T: RunElem>(
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
         guard: &ReplicaGuard,
         delivery: &mut BatchDelivery,
-        buf: &mut [f32],
+        buf: &mut [T],
         per: usize,
         _permit: &crate::alloc::BudgetPermit,
     ) -> BatchStageOutcome {
@@ -1057,7 +1107,7 @@ impl Engine {
                             let rid = &m.entry.request_id;
                             *out = Some(batch_stage(&slot.model_id, rid, STAGE_PREPROCESS, || {
                                 let item = &m.request.items[job.local];
-                                preprocess_item(item, dst, batch_size, dst_color, task, rid, job.local)
+                                preprocess_item::<_, T>(item, dst, batch_size, dst_color, task, rid, job.local)
                             }));
                         }
                     });
@@ -1074,7 +1124,7 @@ impl Engine {
             let result = if work.is_empty() {
                 let rid = &m.entry.request_id;
                 let timed = batch_stage(&slot.model_id, rid, STAGE_PREPROCESS, || {
-                    preprocess_batch(&m.request.items, region, per, target_w, target_h, dst_color, task, rid)
+                    preprocess_batch::<T, _>(&m.request.items, region, per, target_w, target_h, dst_color, task, rid)
                 });
                 timed.result.map(|()| timed.end.saturating_duration_since(timed.start).as_nanos() as u64)
             } else {
@@ -1083,7 +1133,7 @@ impl Engine {
             match result {
                 Ok(ns) => delivery.members[idx].preprocess_ns = ns,
                 Err(e) => {
-                    region.fill(0.0);
+                    region.fill(T::from_f32(0.0));
                     delivery.deliver(idx, Err(e));
                 }
             }
@@ -1104,7 +1154,7 @@ impl Engine {
 
         let leader_rid = delivery.leader_entry.request_id.clone();
         let t0 = Instant::now();
-        let outs = match run_session(
+        let outs = match run_session::<T>(
             guard,
             slot,
             &leader_rid,

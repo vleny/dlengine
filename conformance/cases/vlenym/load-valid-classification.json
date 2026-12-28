@@ -13,6 +13,7 @@
       "task_type": "classification",
       "profile_version": "1.0",
       "profile": "yolov8-classification",
+      "precision": "PRECISION_FLOAT32",
       "effective_params": {},
       "model_sha256": "3c876cb7e79d52f2286859b940a74440d42e37bc067bcb74c6f2e16aabfb79c0",
       "batchable": false

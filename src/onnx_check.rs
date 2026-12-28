@@ -1,5 +1,5 @@
 use crate::err::{CErr, CResult, Code};
-use crate::manifest::{Binding, EngineCapabilities, Manifest, Task, engine_capabilities};
+use crate::manifest::{Binding, EngineCapabilities, Manifest, Precision, Task, engine_capabilities};
 use crate::proto::onnx as onnx_pb;
 use bytes::Buf;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
@@ -11,6 +11,28 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub const FLOAT32: i32 = 1;
+pub const FLOAT16: i32 = 10;
+
+/// Human-readable ONNX tensor dtype name for diagnostics.
+pub fn dtype_name(elem_type: i32) -> String {
+    match elem_type {
+        1 => "float32".to_string(),
+        2 => "uint8".to_string(),
+        3 => "int8".to_string(),
+        4 => "uint16".to_string(),
+        5 => "int16".to_string(),
+        6 => "int32".to_string(),
+        7 => "int64".to_string(),
+        8 => "string".to_string(),
+        9 => "bool".to_string(),
+        10 => "float16".to_string(),
+        11 => "float64".to_string(),
+        12 => "uint32".to_string(),
+        13 => "uint64".to_string(),
+        16 => "bfloat16".to_string(),
+        other => format!("elem_type_{other}"),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +73,12 @@ pub struct GraphInfo {
 }
 
 impl GraphInfo {
+    /// Model precision determined by the graph input dtype (validated to match all required
+    /// outputs). Empty or unvalidated graphs return `None`.
+    pub fn precision(&self) -> Option<Precision> {
+        self.inputs.first().and_then(|t| Precision::from_elem_type(t.elem_type))
+    }
+
     /// True when every input and output dimension is static, so ORT may safely reuse a
     /// memory pattern across runs. Empty graphs (metadata unavailable) return false.
     pub fn all_static(&self) -> bool {
@@ -923,7 +951,24 @@ fn parse_onnx_buf(
     caps: Option<&EngineCapabilities>,
 ) -> CResult<GraphInfo> {
     let raw = parse_onnx_raw_buf(buf, &manifest.inputs, &manifest.outputs, caps)?;
-    finish_graph(raw, manifest)
+    let graph = finish_graph(raw, manifest)?;
+    check_precision_supported(&graph, caps)?;
+    Ok(graph)
+}
+
+/// Reject a valid same-precision model whose precision the engine does not declare after
+/// Profile data contract and tensor validation have passed (inference-protocol §2.1).
+pub(crate) fn check_precision_supported(graph: &GraphInfo, caps: Option<&EngineCapabilities>) -> CResult<()> {
+    let Some(caps) = caps else { return Ok(()) };
+    let Some(precision) = graph.precision() else { return Ok(()) };
+    if !caps.supports_precision(precision) {
+        return Err(CErr::path(
+            Code::UnsupportedPrecision,
+            "model.onnx",
+            format!("unsupported model precision {}", precision.as_str()),
+        ));
+    }
+    Ok(())
 }
 
 /// batchability: all bound inputs and all required outputs have dynamic batch dim
@@ -1241,7 +1286,13 @@ pub fn parse_onnx_file_with_sha256(path: &Path, manifest: &Manifest) -> io::Resu
         std::convert::identity,
         |_| Ok(()),
     )?;
-    Ok(ParsedOnnxFile { graph: parsed.graph.and_then(|raw| finish_graph(raw, manifest)), sha256: parsed.sha256 })
+    let caps = Some(engine_capabilities());
+    let graph = parsed.graph.and_then(|raw| {
+        let g = finish_graph(raw, manifest)?;
+        check_precision_supported(&g, caps)?;
+        Ok(g)
+    });
+    Ok(ParsedOnnxFile { graph, sha256: parsed.sha256 })
 }
 
 pub(crate) struct ParsedRawOnnxFile {
@@ -1330,9 +1381,18 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
     if t.name != in_binding.name {
         return Err(CErr::package(format!("{in_path}.name"), "graph input name mismatch"));
     }
-    if t.elem_type != FLOAT32 {
-        return Err(CErr::package(&in_path, "input tensor dtype must be float32"));
-    }
+    let in_precision = match Precision::from_elem_type(t.elem_type) {
+        Some(p) => p,
+        None => {
+            return Err(CErr::package(
+                &in_path,
+                format!(
+                    "input tensor dtype must be float32 or float16, got {}",
+                    dtype_name(t.elem_type)
+                ),
+            ));
+        }
+    };
     if t.rank() != 4 {
         return Err(CErr::package(&in_path, format!("input tensor rank must be 4, got {}", t.rank())));
     }
@@ -1381,8 +1441,27 @@ fn validate_profile_tensors(manifest: &Manifest, inputs: &[TensorInfo], outputs:
         })?;
         let t = &outputs[out_idx];
         let path = format!("bindings.outputs[{bi}]");
-        if t.elem_type != FLOAT32 {
-            return Err(CErr::package(&path, "output tensor dtype must be float32"));
+        match Precision::from_elem_type(t.elem_type) {
+            None => {
+                return Err(CErr::package(
+                    &path,
+                    format!(
+                        "output tensor dtype must be float32 or float16, got {}",
+                        dtype_name(t.elem_type)
+                    ),
+                ));
+            }
+            Some(p) if p != in_precision => {
+                return Err(CErr::package(
+                    &path,
+                    format!(
+                        "output tensor dtype {} must match input dtype {}",
+                        dtype_name(t.elem_type),
+                        dtype_name(in_precision.elem_type())
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
         match &t.dims.first() {
             Some(Dim::Static(v)) if *v != 1 => {

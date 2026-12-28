@@ -1,10 +1,10 @@
 //! Protocol conformance adapter (inference-protocol §2/§3/§5).
 
-use super::{as_str, enum_task, get_str, invalid, parse_engine_capabilities, ExecError};
+use super::{as_str, enum_precision, enum_task, get_str, invalid, parse_engine_capabilities, ExecError};
 use dlengine::endpoint::{ProtocolRange, ProtocolVersion};
 use dlengine::err::CErr;
 use dlengine::imaging;
-use dlengine::manifest::{self, ColorFormat, EngineCapabilities, ParamValue, Task};
+use dlengine::manifest::{self, ColorFormat, EngineCapabilities, ParamValue, Precision, Task};
 use dlengine::vlenym;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1963,6 +1963,47 @@ fn get_system_info_check(obj: &Map<String, Value>) -> Result<Result<Value, ExecE
     };
     if op_lo > op_hi {
         return Ok(Err(non_compliant("max_onnx_opset")));
+    }
+    let precisions = match resp.get("supported_precisions") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => return Ok(Err(non_compliant("supported_precisions"))),
+    };
+    let mut seen_precisions: BTreeSet<&'static str> = BTreeSet::new();
+    for ent in precisions {
+        let Some(p) = enum_precision(ent) else {
+            return Ok(Err(non_compliant("supported_precisions")));
+        };
+        if !seen_precisions.insert(p.enum_name()) {
+            return Ok(Err(non_compliant("supported_precisions")));
+        }
+    }
+    if !seen_precisions.contains(Precision::Float32.enum_name()) {
+        return Ok(Err(non_compliant("supported_precisions")));
+    }
+    if let Some(models_v) = resp.get("models") {
+        let arr = match models_v.as_array() {
+            Some(a) => a,
+            None => return Ok(Err(non_compliant("models"))),
+        };
+        for (i, ent) in arr.iter().enumerate() {
+            let Some(m) = ent.as_object() else {
+                return Ok(Err(non_compliant(&format!("models[{i}].precision"))));
+            };
+            let Some(p) = m.get("precision").and_then(enum_precision) else {
+                return Ok(Err(non_compliant(&format!("models[{i}].precision"))));
+            };
+            if let Some(Value::String(phex)) = m.get("package_hex") {
+                let Ok(bytes) = hex::decode(phex) else {
+                    return Ok(Err(non_compliant(&format!("models[{i}].precision"))));
+                };
+                let Ok(loaded) = vlenym::load_package_with_caps(bytes, None) else {
+                    return Ok(Err(non_compliant(&format!("models[{i}].precision"))));
+                };
+                if loaded.graph.precision() != Some(p) {
+                    return Ok(Err(non_compliant(&format!("models[{i}].precision"))));
+                }
+            }
+        }
     }
     let (Some(min), Some(max)) = (
         resp.get("min_protocol_version").and_then(Value::as_str),
