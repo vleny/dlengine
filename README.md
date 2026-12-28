@@ -98,8 +98,8 @@ just build
 - CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider`（启用 `tensorrt` feature 时还包括 `TensorrtExecutionProvider`）才判定 GPU 不可用并回退；API 不可用或无子图信息时按 GPU 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`（`tensorrt` feature 下为 `dlengine: could not verify TensorRT/CUDA EP graph assignment ...; assuming GPU`）。
-- 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图、其余节点仍由 CUDA EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 运行时；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。
-- 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
+- 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图、其余节点仍由 CUDA EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 10.14.1.48 并设置 `VLENY_TENSORRT_HOME`（或 `TENSORRT_HOME`）；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。版本与环境配置见“部署（Windows）”。
+- 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）、首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）与首个非空的 TensorRT 根目录（`VLENY_TENSORRT_HOME` → `TENSORRT_HOME`，含 `nvinfer_10.dll` 时用根目录，否则 `lib`、`lib/x64`、`bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
 
@@ -332,6 +332,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_CUDNN_HOME`、`CUDNN_HOME`、`CUDNN_PATH`、`CUDNN_ROOT` | – | cuDNN 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
+| `VLENY_TENSORRT_HOME`、`TENSORRT_HOME` | – | TensorRT 根目录或含 `nvinfer_10.dll` 的 `lib` 目录（TensorRT 版）；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 
 ### 网络与访问边界
 
@@ -418,21 +419,32 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ## 部署（Windows）
 
-`just package [12|13] [0|1]` 产出默认版与 TensorRT 版两个包：`dist/dlengine-<版本>-windows-x64-cuda<N>.zip` 与 `dist/dlengine-<版本>-windows-x64-cuda<N>-tensorrt.zip`，解压即用，无需手动下载或复制 DLL。
+`just package [12|13] [0|1]` 产出默认版与 TensorRT 版两个包：`dist/dlengine-<版本>-windows-x64-cuda<N>.zip` 与 `dist/dlengine-<版本>-windows-x64-cuda<N>-tensorrt.zip`，解压即用，包内已含 ONNX Runtime DLL。
 
-- 参数：默认 CUDA 13；第一参数传 12 编 CUDA 12 变体；第二参数为 1 时两个变体都附带 VC++ 运行库（默认 0 不带）。
-- 包内容：
-  1. `dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译）
-  2. 默认版：`onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`；TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（均取自 ONNX Runtime 官方 GPU 包 `onnxruntime-win-x64-gpu_cuda<N>-<版本>.zip` 同一 `lib/` 目录，下载后校验 SHA-256）
-  3. 仅 `vc=1` 时：`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（VC++ 143 运行库，取自本机 Visual Studio 的 `VC/Redist`，两个变体均附带）；默认不带，宿主机需自行安装 Visual C++ Redistributable
+### 依赖版本
+
+| 依赖 | 版本 / 要求 |
+|---|---|
+| Rust | 1.92+（edition 2021） |
+| `ort` | `=2.0.0-rc.15`（`load-dynamic`、`api-24`，要求 ONNX Runtime 1.24+） |
+| ONNX Runtime | 固定 1.32.0，官方 GPU 包下载后校验 SHA-256，DLL 随包放在 exe 同目录 |
+| CUDA | CUDA 13 包需 13.0+，CUDA 12 包需 12.8+；大版本须与 ORT GPU 包一致 |
+| cuDNN | 9.x（provider 链接 `cudnn64_9.dll`） |
+| TensorRT | 10.14.1.48（ORT 1.32.0 Windows 构建版本）；CUDA 13 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-13.0`，CUDA 12 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-12.9`，需提供 `nvinfer_10.dll`、`nvonnxparser_10.dll` |
+| VC++ | 143 运行库；默认要求宿主机安装，`vc=1` 随包附带 |
+
+### 环境配置
+
+- TensorRT：将解压目录或其 `lib` 目录设为 `VLENY_TENSORRT_HOME`（回退 `TENSORRT_HOME`）。
+- CUDA / cuDNN：`VLENY_CUDA_HOME`（回退 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`）与 `VLENY_CUDNN_HOME`（回退 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`）。
+- 启动时自动把上述根目录下的运行时目录前置到 `PATH`；未设置时依赖系统 `PATH`。ORT DLL 按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH` → `VLENY_ORT_DYLIB_SEARCH_PATH` → exe 同目录 → 系统路径查找，默认包无需设置。
+
+### 包内容与回退
+
+- 包内容：`dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译）；默认版含 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`，TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（四个 DLL 均取自同一官方 ORT GPU 包 `lib/`）；`vc=1` 时两个包另含 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（取自本机 Visual Studio `VC/Redist`）。
+- 回退由引擎完成：TensorRT 初始化或加载失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；CUDA 会话创建、EP 图分配核对或预热失败则丢弃会话并用纯 CPU 重建（不依赖 ONNX Runtime 自动切换）。
+- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN/TensorRT，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
 - `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
-- GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9：
-  - CUDA 大版本须与 ORT GPU 包一致：`onnxruntime-win-x64-gpu_cuda13-*` 需 CUDA 13.0+，`onnxruntime-win-x64-gpu_cuda12-*` 需 CUDA 12.8+。
-  - `ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime 1.24+（API 24）；`just` 当前固定 ORT 1.32.0，GPU 包按上述命名发布。
-  - 设置 `VLENY_CUDA_HOME`（或常规的 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`，指向 CUDA Toolkit 根目录）与 `VLENY_CUDNN_HOME`（或 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`，指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；均未设置时依赖系统 `PATH`。
-  - TensorRT 版另需安装与 ORT GPU 包兼容的 TensorRT 运行时；TensorRT 初始化或加载失败时自动回退纯 CUDA 会话，CUDA 也不可用时仍按原链回退 CPU。
-- 回退由引擎自行完成：CUDA 会话创建、EP 图分配核对或预热任一失败即丢弃会话，用纯 CPU 会话重建（ONNX Runtime C API 不会在 CUDA 初始化失败后自动切到 CPU）。
-- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
 
 ## 开发
 

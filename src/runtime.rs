@@ -115,6 +115,8 @@ const ORT_DYLIB_SEARCH_VARS: &[&str] = &["VLENY_ORT_DYLIB_SEARCH_PATH"];
 const CUDA_HOME_VARS: &[&str] = &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"];
 /// `VLENY_` override first, then the conventional cuDNN environment variables.
 const CUDNN_HOME_VARS: &[&str] = &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"];
+/// `VLENY_` override first, then the conventional TensorRT environment variables.
+const TENSORRT_HOME_VARS: &[&str] = &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"];
 
 fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -126,13 +128,16 @@ fn path_key(p: &Path) -> String {
     }
 }
 
-/// Prepend CUDA/cuDNN runtime directories to `PATH` so ONNX Runtime can resolve
-/// `cudart64_*`, `cublas64_*` and `cudnn64_9` without manual system PATH changes.
+/// Prepend CUDA/cuDNN/TensorRT runtime directories to `PATH` so ONNX Runtime can resolve
+/// `cudart64_*`, `cublas64_*`, `cudnn64_9`, `nvinfer_10` and `nvonnxparser_10` without manual
+/// system PATH changes.
 ///
 /// The CUDA Toolkit root comes from the first non-empty entry of `CUDA_HOME_VARS`; CUDA 12 keeps
 /// runtime DLLs in `<root>\bin`, CUDA 13 moved them to `<root>\bin\x64`. Both layouts are added
 /// when present. The cuDNN root comes from the first non-empty entry of `CUDNN_HOME_VARS`; cuDNN 9
-/// keeps its DLLs in `<root>\bin`.
+/// keeps its DLLs in `<root>\bin`. The TensorRT root comes from the first non-empty entry of
+/// `TENSORRT_HOME_VARS`; the Windows archive keeps its DLLs in `<root>\lib`, and a direct `lib`
+/// directory is accepted too.
 pub fn prepare_cuda_environment() {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(root) = first_env_path(CUDA_HOME_VARS) {
@@ -150,6 +155,19 @@ pub fn prepare_cuda_environment() {
             dirs.push(root);
         } else {
             for rel in ["bin", "bin/x64"] {
+                let dir = root.join(rel);
+                if dir.is_dir() {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    if let Some(root) = first_env_path(TENSORRT_HOME_VARS) {
+        // The TensorRT Windows archive keeps DLLs in lib/, but accept a direct lib directory too.
+        if root.join("nvinfer_10.dll").is_file() {
+            dirs.push(root);
+        } else {
+            for rel in ["lib", "lib/x64", "bin", "bin/x64"] {
                 let dir = root.join(rel);
                 if dir.is_dir() {
                     dirs.push(dir);

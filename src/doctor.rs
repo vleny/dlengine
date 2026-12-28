@@ -205,10 +205,11 @@ fn check_env() -> Vec<Check> {
         }
     }
 
-    // CUDA / cuDNN roots: `VLENY_` override first, then conventional names.
+    // CUDA / cuDNN / TensorRT roots: `VLENY_` override first, then conventional names.
     for (label, vars) in [
         ("CUDA", &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"][..]),
         ("cuDNN", &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"][..]),
+        ("TensorRT", &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"][..]),
     ] {
         for &var in vars {
             let Some(raw) = non_empty_env(var) else { continue };
@@ -490,8 +491,8 @@ fn format_model_error(e: &CErr) -> String {
 // ---------------------------------------------------------------------------
 
 fn collect(args: &DoctorArgs) -> Vec<Check> {
-    // Make CUDA/cuDNN runtime directories discoverable on PATH before probing ORT, matching
-    // server startup. This only mutates the doctor process environment.
+    // Make CUDA/cuDNN/TensorRT runtime directories discoverable on PATH before probing ORT,
+    // matching server startup. This only mutates the doctor process environment.
     runtime::prepare_cuda_environment();
 
     let mut checks = check_env();
