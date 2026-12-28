@@ -1,7 +1,7 @@
 name: CI
 
 # PR 与 main 推送：Linux / Windows 运行 clippy、build、test（含 ONNX Runtime CPU 库的真实推理测试），
-# 另验证 MSRV 与依赖审计。
+# 另验证可选 TensorRT feature 编译、MSRV 与依赖审计。
 on:
   push:
     branches: [main]
@@ -37,6 +37,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Clippy (tensorrt feature)
+        run: cargo clippy --all-targets --locked --features tensorrt -- -D warnings
 
       - name: Build
         run: cargo build --locked
