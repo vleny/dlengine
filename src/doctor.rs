@@ -205,11 +205,19 @@ fn check_env() -> Vec<Check> {
         }
     }
 
-    // CUDA / cuDNN roots: `VLENY_` override first, then conventional names.
-    for (label, vars) in [
+    // CUDA / cuDNN / TensorRT roots: `VLENY_` override first, then conventional names.
+    #[cfg(not(feature = "tensorrt"))]
+    let roots: Vec<(&str, &[&str])> = vec![
         ("CUDA", &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"][..]),
         ("cuDNN", &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"][..]),
-    ] {
+    ];
+    #[cfg(feature = "tensorrt")]
+    let roots: Vec<(&str, &[&str])> = vec![
+        ("CUDA", &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"][..]),
+        ("cuDNN", &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"][..]),
+        ("TensorRT", &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"][..]),
+    ];
+    for (label, vars) in roots {
         for &var in vars {
             let Some(raw) = non_empty_env(var) else { continue };
             let name: &'static str = Box::leak(format!("env.{var}").into_boxed_str());
@@ -219,7 +227,7 @@ fn check_env() -> Vec<Check> {
                 checks.push(Check::fail(
                     name,
                     format!("{var} points to `{raw}`, which is not an existing directory"),
-                    format!("point {var} at the {label} root directory, or unset it"),
+                    format!("point {var} at the {label} runtime directory, or unset it"),
                 ));
             }
         }
@@ -490,8 +498,9 @@ fn format_model_error(e: &CErr) -> String {
 // ---------------------------------------------------------------------------
 
 fn collect(args: &DoctorArgs) -> Vec<Check> {
-    // Make CUDA/cuDNN runtime directories discoverable on PATH before probing ORT, matching
-    // server startup. This only mutates the doctor process environment.
+    // Make CUDA/cuDNN runtime (and TensorRT when the feature is enabled) directories
+    // discoverable on PATH before probing ORT, matching server startup. This only mutates the
+    // doctor process environment.
     runtime::prepare_cuda_environment();
 
     let mut checks = check_env();

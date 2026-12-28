@@ -9,6 +9,11 @@ description = "Vleny inference engine (gRPC, Rust, ONNX Runtime)"
 name = "dlengine"
 path = "src/main.rs"
 
+[features]
+default = []
+# 编译 TensorRT EP 支持（运行时仍按需回退 CUDA/CPU）；默认关闭。
+tensorrt = ["ort/tensorrt"]
+
 [dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "cuda", "api-24", "half", "num-complex"] }
 tonic = "0.14"

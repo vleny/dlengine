@@ -9,4 +9,4 @@
   - 模型只允许来自本地路径或 gRPC 流上传的 `.vlenym` 包；ONNX Runtime 只允许从本机已有文件加载（`VLENY_ORT_DYLIB_PATH`、`VLENY_ORT_DYLIB_SEARCH_PATH`、exe 同目录或系统搜索路径）；ONNX external data 一律拒绝。
   - 缺少依赖或模型文件时必须返回明确错误，不得回退到网络下载。
   - 网络仅用于监听本机回环地址（`127.0.0.1` / `::1`）提供 gRPC 服务，不得主动连接外部地址。
-  - 构建/打包脚本只允许现有的、固定版本并校验 SHA-256 的 ONNX Runtime 获取逻辑；包内三个 ORT DLL 必须来自同一个官方包（`onnxruntime.dll` 运行时加载 `onnxruntime_providers_shared.dll`，并通过它把主机接口表交给 CUDA provider；版本不一致会导致接口不匹配）；不得把下载逻辑带入引擎运行时或新增隐式下载。
+  - 构建/打包脚本只允许现有的、固定版本并校验 SHA-256 的 ONNX Runtime 获取逻辑；包内 ORT DLL（含 TensorRT 变体的 `onnxruntime_providers_tensorrt.dll`）必须来自同一个官方包（`onnxruntime.dll` 运行时加载 `onnxruntime_providers_shared.dll`，并通过它把主机接口表交给 CUDA/TensorRT provider；版本不一致会导致接口不匹配）；不得把下载逻辑带入引擎运行时或新增隐式下载。

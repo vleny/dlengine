@@ -1,14 +1,17 @@
 //! ONNX Runtime session layer for the inference engine.
 //!
 //! ONNX Runtime is loaded dynamically from the official runtime DLLs (`onnxruntime.dll` and
-//! the CUDA execution provider DLLs), so one `dlengine.exe` can run on CUDA or fall back to CPU
-//! without special builds. The engine performs its own preprocessing and decoding per the Vleny
-//! profiles, so this layer only needs session creation, one warmup forward pass and raw tensor
-//! output extraction.
+//! the GPU execution provider DLLs), so one `dlengine.exe` can run on GPU or fall back to CPU
+//! without special builds. The `tensorrt` Cargo feature additionally registers the TensorRT EP
+//! ahead of CUDA and falls back to a plain CUDA session when TensorRT is unavailable. The engine
+//! performs its own preprocessing and decoding per the Vleny profiles, so this layer only needs
+//! session creation, one warmup forward pass and raw tensor output extraction.
 
 use crate::err::{CErr, CResult, Code};
 use ort::environment::{Environment, GlobalThreadPoolOptions};
 use ort::ep::{ArenaExtendStrategy, CUDA};
+#[cfg(feature = "tensorrt")]
+use ort::ep::TensorRT;
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
 use ort::value::{DynValue, TensorRef};
@@ -17,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const CUDA_EP_NAME: &str = "CUDAExecutionProvider";
+#[cfg(feature = "tensorrt")]
+const TENSORRT_EP_NAME: &str = "TensorrtExecutionProvider";
 const RECORD_EP_ASSIGNMENT_KEY: &str = "session.record_ep_graph_assignment_info";
 
 /// Requested execution device(s) from `--device`.
@@ -110,6 +115,9 @@ const ORT_DYLIB_SEARCH_VARS: &[&str] = &["VLENY_ORT_DYLIB_SEARCH_PATH"];
 const CUDA_HOME_VARS: &[&str] = &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"];
 /// `VLENY_` override first, then the conventional cuDNN environment variables.
 const CUDNN_HOME_VARS: &[&str] = &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"];
+/// `VLENY_` override first, then the conventional TensorRT environment variables.
+#[cfg(feature = "tensorrt")]
+const TENSORRT_HOME_VARS: &[&str] = &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"];
 
 fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -127,7 +135,9 @@ fn path_key(p: &Path) -> String {
 /// The CUDA Toolkit root comes from the first non-empty entry of `CUDA_HOME_VARS`; CUDA 12 keeps
 /// runtime DLLs in `<root>\bin`, CUDA 13 moved them to `<root>\bin\x64`. Both layouts are added
 /// when present. The cuDNN root comes from the first non-empty entry of `CUDNN_HOME_VARS`; cuDNN 9
-/// keeps its DLLs in `<root>\bin`.
+/// keeps its DLLs in `<root>\bin`. When built with the `tensorrt` feature, the TensorRT root comes
+/// from the first non-empty entry of `TENSORRT_HOME_VARS`; its Windows archive keeps DLLs in
+/// `<root>\lib`, and a direct `lib` directory is accepted too.
 pub fn prepare_cuda_environment() {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(root) = first_env_path(CUDA_HOME_VARS) {
@@ -145,6 +155,20 @@ pub fn prepare_cuda_environment() {
             dirs.push(root);
         } else {
             for rel in ["bin", "bin/x64"] {
+                let dir = root.join(rel);
+                if dir.is_dir() {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "tensorrt")]
+    if let Some(root) = first_env_path(TENSORRT_HOME_VARS) {
+        // The TensorRT Windows archive keeps DLLs in lib/, but accept a direct lib directory too.
+        if root.join("nvinfer_10.dll").is_file() {
+            dirs.push(root);
+        } else {
+            for rel in ["lib", "lib/x64", "bin", "bin/x64"] {
                 let dir = root.join(rel);
                 if dir.is_dir() {
                     dirs.push(dir);
@@ -315,13 +339,7 @@ fn build_cpu_session(env: &Environment, path: &Path, static_shapes: bool) -> Res
         .map_err(|e| format!("Failed to load model on CPU: {e}"))
 }
 
-fn build_cuda_session(
-    env: &Environment,
-    path: &Path,
-    ordinal: usize,
-    vram_limit: Option<u64>,
-    static_shapes: bool,
-) -> Result<Session, String> {
+fn cuda_provider(ordinal: usize, vram_limit: Option<u64>) -> ort::ep::ExecutionProviderDispatch {
     let mut cuda = CUDA::default()
         .with_device_id(ordinal as i32)
         // Heuristic kernel search avoids the EXHAUSTIVE cuDNN autotune, which spikes memory
@@ -332,23 +350,112 @@ fn build_cuda_session(
     if let Some(limit) = vram_limit {
         cuda = cuda.with_memory_limit(limit.min(usize::MAX as u64) as usize);
     }
-    let mut builder = configure_builder(env, true, static_shapes)?;
-    builder = builder
+    cuda.build().error_on_failure()
+}
+
+fn gpu_builder(env: &Environment, static_shapes: bool) -> Result<SessionBuilder, String> {
+    let builder = configure_builder(env, true, static_shapes)?;
+    builder
         .with_config_entry(RECORD_EP_ASSIGNMENT_KEY, "1")
-        .map_err(|e| format!("Failed to enable EP graph assignment tracking: {e}"))?
-        .with_execution_providers([cuda.build().error_on_failure()])
+        .map_err(|e| format!("Failed to enable EP graph assignment tracking: {e}"))
+}
+
+fn build_cuda_only_session(
+    env: &Environment,
+    path: &Path,
+    ordinal: usize,
+    vram_limit: Option<u64>,
+    static_shapes: bool,
+) -> Result<Session, String> {
+    let mut builder = gpu_builder(env, static_shapes)?
+        .with_execution_providers([cuda_provider(ordinal, vram_limit)])
         .map_err(|e| format!("Failed to initialize CUDA execution provider: {e}"))?;
     builder
         .commit_from_file(path)
         .map_err(|e| format!("Failed to load model on CUDA:{ordinal}: {e}"))
 }
 
-/// Check whether the committed session actually assigned any graph nodes to the CUDA EP.
+/// Build a GPU session with the TensorRT EP ahead of the CUDA EP. TensorRT handles the subgraphs
+/// it can partition and leaves the rest to CUDA; CPU stays ORT's implicit last EP.
+#[cfg(feature = "tensorrt")]
+fn build_tensorrt_session(
+    env: &Environment,
+    path: &Path,
+    ordinal: usize,
+    vram_limit: Option<u64>,
+    static_shapes: bool,
+) -> Result<Session, String> {
+    let tensorrt = TensorRT::default()
+        .with_device_id(ordinal as i32)
+        .build()
+        .error_on_failure();
+    let mut builder = gpu_builder(env, static_shapes)?
+        .with_execution_providers([tensorrt, cuda_provider(ordinal, vram_limit)])
+        .map_err(|e| format!("Failed to initialize TensorRT/CUDA execution providers: {e}"))?;
+    builder
+        .commit_from_file(path)
+        .map_err(|e| format!("Failed to load model on TensorRT/CUDA:{ordinal}: {e}"))
+}
+
+fn build_cuda_session(
+    env: &Environment,
+    path: &Path,
+    ordinal: usize,
+    vram_limit: Option<u64>,
+    static_shapes: bool,
+) -> Result<Session, String> {
+    #[cfg(feature = "tensorrt")]
+    {
+        match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes) {
+            Ok(session) => return Ok(session),
+            Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+        }
+    }
+    build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+}
+
+/// True when `name` is a GPU execution provider this build can assign graph nodes to.
+fn is_gpu_ep_name(name: &str) -> bool {
+    #[cfg(feature = "tensorrt")]
+    {
+        name == CUDA_EP_NAME || name == TENSORRT_EP_NAME
+    }
+    #[cfg(not(feature = "tensorrt"))]
+    {
+        name == CUDA_EP_NAME
+    }
+}
+
+fn unverified_gpu_ep_warning(reason: &str) -> String {
+    #[cfg(feature = "tensorrt")]
+    {
+        format!("could not verify TensorRT/CUDA EP graph assignment ({reason}); assuming GPU")
+    }
+    #[cfg(not(feature = "tensorrt"))]
+    {
+        format!("could not verify CUDA EP graph assignment ({reason}); assuming CUDA")
+    }
+}
+
+fn missing_gpu_ep_message() -> &'static str {
+    #[cfg(feature = "tensorrt")]
+    {
+        "neither TensorRT nor CUDA execution provider was assigned any graph nodes"
+    }
+    #[cfg(not(feature = "tensorrt"))]
+    {
+        "CUDA execution provider was not assigned any graph nodes"
+    }
+}
+
+/// Check whether the committed session actually assigned any graph nodes to a GPU EP
+/// (`CUDAExecutionProvider`, or `TensorrtExecutionProvider` when built with the `tensorrt`
+/// feature).
 ///
 /// Session creation can succeed while the graph is fully placed on CPU (for example when the
-/// CUDA provider is registered but rejects every node). Reporting that session as CUDA would
-/// make `GetSystemInfo.device` misleading, so treat it as a CUDA failure and fall back.
-fn session_uses_cuda(session: &Session) -> Result<bool, String> {
+/// GPU provider is registered but rejects every node). Reporting that session as GPU would make
+/// `GetSystemInfo.device` misleading, so treat it as a GPU failure and fall back.
+fn session_uses_gpu_ep(session: &Session) -> Result<bool, String> {
     use ort::AsPointer;
     use std::ffi::CStr;
 
@@ -367,12 +474,12 @@ fn session_uses_cuda(session: &Session) -> Result<bool, String> {
     // SAFETY: `status` is an OrtStatusPtr returned by ORT; result_from_status takes ownership.
     if let Err(e) = unsafe { ort::Error::result_from_status(status) } {
         // Older runtimes or builds without assignment tracking cannot answer; session creation
-        // already succeeded with the CUDA EP registered, so assume it is in use.
-        eprintln!("dlengine: could not verify CUDA EP graph assignment ({e}); assuming CUDA");
+        // already succeeded with the GPU EP registered, so assume it is in use.
+        eprintln!("dlengine: {}", unverified_gpu_ep_warning(&e.to_string()));
         return Ok(true);
     }
     if subgraphs.is_null() || num_subgraphs == 0 {
-        eprintln!("dlengine: could not verify CUDA EP graph assignment (no subgraph info); assuming CUDA");
+        eprintln!("dlengine: {}", unverified_gpu_ep_warning("no subgraph info"));
         return Ok(true);
     }
     // SAFETY: ORT guarantees `subgraphs` points to `num_subgraphs` valid pointers owned by the
@@ -394,7 +501,7 @@ fn session_uses_cuda(session: &Session) -> Result<bool, String> {
         }
         // SAFETY: `ep_name` is a NUL-terminated string owned by the session's subgraph.
         let name = unsafe { CStr::from_ptr(ep_name) }.to_string_lossy();
-        if name == CUDA_EP_NAME {
+        if is_gpu_ep_name(&name) {
             return Ok(true);
         }
     }
@@ -904,8 +1011,8 @@ impl Backend {
         static_shapes: bool,
     ) -> Result<Self, String> {
         let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes)?;
-        if !session_uses_cuda(&session)? {
-            return Err("CUDA execution provider was not assigned any graph nodes".to_string());
+        if !session_uses_gpu_ep(&session)? {
+            return Err(missing_gpu_ep_message().to_string());
         }
         let device = cuda_backend_device(ordinal);
         Self::from_session(session, device)
