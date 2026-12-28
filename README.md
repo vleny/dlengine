@@ -23,7 +23,7 @@ just build
 ./target/release/dlengine --listen 127.0.0.1:0 --endpoint /absolute/path/engine-endpoint.json
 ```
 
-- **构建**：`just build` 编译 release，并把 ONNX Runtime DLL 放到 exe 同目录（没有 `just` 时直接 `cargo build --release`）。可选 Cargo feature `tensorrt`（默认关闭）启用 TensorRT EP：`cargo build --release --features tensorrt`，详见“设备选择与回退”。
+- **构建**：`just build` 编译 release 的默认版与 TensorRT 版（`target/release/dlengine[.exe]` 与 `dlengine-tensorrt[.exe]`），并把 ONNX Runtime DLL 放到 exe 同目录（没有 `just` 时直接 `cargo build --release` / `cargo build --release --features tensorrt`）。可选 Cargo feature `tensorrt`（默认关闭）启用 TensorRT EP，详见“设备选择与回退”。
   - Rust edition 2021；`protoc` 优先取 `VLENY_PROTOC`，否则取常规的 `PROTOC`，均未设置时由 `protoc-bin-vendored` 提供；`ort` 以 `load-dynamic` 编译。
 - **启动**：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
@@ -98,7 +98,7 @@ just build
 - CUDA 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider`（启用 `tensorrt` feature 时还包括 `TensorrtExecutionProvider`）才判定 GPU 不可用并回退；API 不可用或无子图信息时按 GPU 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`（`tensorrt` feature 下为 `dlengine: could not verify TensorRT/CUDA EP graph assignment ...; assuming GPU`）。
-- 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图、其余节点仍由 CUDA EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 运行时，并将同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 放到 `onnxruntime.dll` 同目录；缺失或加载失败时自动回退 CUDA。
+- 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图、其余节点仍由 CUDA EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 运行时；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。
 - 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
@@ -418,35 +418,35 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ## 部署（Windows）
 
-`just package [12|13] [0|1]` 产出 `dist/dlengine-<版本>-windows-x64-cuda<N>.zip`，解压即用，无需手动下载或复制 DLL。
+`just package [12|13] [0|1]` 产出默认版与 TensorRT 版两个包：`dist/dlengine-<版本>-windows-x64-cuda<N>.zip` 与 `dist/dlengine-<版本>-windows-x64-cuda<N>-tensorrt.zip`，解压即用，无需手动下载或复制 DLL。
 
-- 参数：默认 CUDA 13；第一参数传 12 编 CUDA 12 变体；第二参数为 1 时附带 VC++ 运行库（默认 0 不带）。
+- 参数：默认 CUDA 13；第一参数传 12 编 CUDA 12 变体；第二参数为 1 时两个变体都附带 VC++ 运行库（默认 0 不带）。
 - 包内容：
-  1. `dlengine.exe`
-  2. `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`（取自 ONNX Runtime 官方 GPU 包 `onnxruntime-win-x64-gpu_cuda<N>-<版本>.zip` 的 `lib/` 目录，下载后校验 SHA-256）
-  3. 仅 `vc=1` 时：`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（VC++ 143 运行库，取自本机 Visual Studio 的 `VC/Redist`）；默认不带，宿主机需自行安装 Visual C++ Redistributable
-- `just release [0|1]` 打包 CUDA 13 与 CUDA 12 两个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
+  1. `dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译）
+  2. 默认版：`onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`；TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（均取自 ONNX Runtime 官方 GPU 包 `onnxruntime-win-x64-gpu_cuda<N>-<版本>.zip` 同一 `lib/` 目录，下载后校验 SHA-256）
+  3. 仅 `vc=1` 时：`msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（VC++ 143 运行库，取自本机 Visual Studio 的 `VC/Redist`，两个变体均附带）；默认不带，宿主机需自行安装 Visual C++ Redistributable
+- `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 - GPU 宿主机需 NVIDIA 驱动 + CUDA Toolkit + cuDNN 9：
   - CUDA 大版本须与 ORT GPU 包一致：`onnxruntime-win-x64-gpu_cuda13-*` 需 CUDA 13.0+，`onnxruntime-win-x64-gpu_cuda12-*` 需 CUDA 12.8+。
   - `ort` 2.0.0-rc.15 以 `api-24` 编译，要求 ONNX Runtime 1.24+（API 24）；`just` 当前固定 ORT 1.32.0，GPU 包按上述命名发布。
   - 设置 `VLENY_CUDA_HOME`（或常规的 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`，指向 CUDA Toolkit 根目录）与 `VLENY_CUDNN_HOME`（或 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`，指向 cuDNN 根目录，例如 `C:\Program Files\NVIDIA\CUDNN\v9.x`）；均未设置时依赖系统 `PATH`。
+  - TensorRT 版另需安装与 ORT GPU 包兼容的 TensorRT 运行时；TensorRT 初始化或加载失败时自动回退纯 CUDA 会话，CUDA 也不可用时仍按原链回退 CPU。
 - 回退由引擎自行完成：CUDA 会话创建、EP 图分配核对或预热任一失败即丢弃会话，用纯 CPU 会话重建（ONNX Runtime C API 不会在 CUDA 初始化失败后自动切到 CPU）。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
-- 默认打包不启用 `tensorrt` feature；以 `cargo build --release --features tensorrt` 自构建时，需另将同一 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 放到 `onnxruntime.dll` 同目录，并安装 TensorRT 运行时；缺失时自动回退 CUDA 会话。
 
 ## 开发
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)。
-- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）并记录三个 DLL 的 SHA-256（`SHA256SUMS`）；之后每次构建都会校验缓存与 exe 同目录的 DLL，缺失或被改动时从缓存重新暂存，缓存本身校验失败才重新下载。`just clean` 与切换 worktree 直接复用缓存，不会重复下载。
+- `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）并记录四个 DLL（含 `onnxruntime_providers_tensorrt.dll`）的 SHA-256（`SHA256SUMS`）；之后每次构建都会校验缓存与 exe 同目录的 DLL，缺失或被改动时从缓存重新暂存，缓存本身校验失败（含缺少 TensorRT provider 的旧缓存）才重新下载。`just clean` 与切换 worktree 直接复用缓存，不会重复下载。
 - 需要真实 ONNX Runtime 的测试（`e2e_grpc`、`dynamic_batch`）在找不到本地 ORT 库时跳过；`just _ort_cpu target/ort-cpu` 会按同一方式获取固定版本的 CPU 包到 `~/.cache/dlengine/ort/cpu-<版本>/` 并输出库路径，CI 在 Linux/Windows 用 GitHub Actions 缓存该 CPU 包后以 `VLENY_ORT_DYLIB_PATH` 运行全部测试；CI 另以 `--features tensorrt` 运行 clippy 校验可选 TensorRT feature 可编译。
 
 | 命令 | 作用 |
 |---|---|
 | `just check` | `cargo check --all-targets --locked` |
 | `just test` | `cargo test --locked` |
-| `just build [12\|13]` | 编译 release，并把对应 CUDA 变体的 ORT DLL 放到 exe 同目录 |
+| `just build [12\|13]` | 编译 release 的默认版与 TensorRT 版（`dlengine[.exe]`、`dlengine-tensorrt[.exe]`），并把对应 CUDA 变体的 ORT DLL 放到 exe 同目录 |
 | `just run [参数...]` | 编译并启动 debug 版，参数原样传给 `dlengine` |
-| `just package [12\|13] [0\|1]` | 打包 `dist/*.zip`（含 ONNX Runtime，`vc=1` 时附带 VC++ 运行库） |
-| `just release [0\|1]` | 打包两个变体并上传到 GitHub 草稿 Release |
+| `just package [12\|13] [0\|1]` | 打包 `dist/*.zip`（默认版与 TensorRT 版，含 ONNX Runtime；`vc=1` 时附带 VC++ 运行库） |
+| `just release [0\|1]` | 打包四个变体并上传到 GitHub 草稿 Release |
 | `just clean` | 删除 `target/` 与 `dist/` |
 

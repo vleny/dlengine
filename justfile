@@ -1,8 +1,9 @@
 # dlengine project commands.
 #
-# Recipes run under sh; on Windows keep Git Bash's sh on PATH. ONNX Runtime DLLs are
-# fetched from the pinned official release and placed beside the exe, so only the NVIDIA
-# driver, CUDA Toolkit and cuDNN stay host installations.
+# Recipes run under sh; on Windows keep Git Bash's sh on PATH. ONNX Runtime DLLs (including
+# the TensorRT provider) are fetched from the pinned official release and placed beside the
+# exe, so only the NVIDIA driver, CUDA Toolkit, cuDNN and (for TensorRT builds) TensorRT stay
+# host installations.
 set shell := ["sh", "-cu"]
 set windows-shell := ["sh", "-cu"]
 set positional-arguments
@@ -28,9 +29,16 @@ check:
 test:
     cargo test --locked
 
-# Build the release exe into target/release, staging the ONNX Runtime DLLs beside it.
+# Build default and TensorRT release exes (`dlengine[.exe]`, `dlengine-tensorrt[.exe]`) beside the ORT DLLs.
 [group('build')]
+[script('sh', '-eu')]
 build cuda=default_cuda: (_ort_dlls "target/release" cuda)
+    cargo build --release --locked --features tensorrt
+    suffix=""
+    if [ -f "target/release/dlengine.exe" ]; then
+        suffix=".exe"
+    fi
+    cp "target/release/dlengine${suffix}" "target/release/dlengine-tensorrt${suffix}"
     cargo build --release --locked
 
 # Run a debug build; extra arguments go to dlengine, e.g. `just run --device cpu`.
@@ -45,7 +53,7 @@ clean:
     cargo clean
     rm -rf -- dist
 
-# Bundle dlengine.exe and the ONNX Runtime DLLs into dist/. Set vc=1 to also bundle the VC++ runtime DLLs.
+# Bundle default and TensorRT ONNX Runtime packages (`...-cuda<N>.zip`, `...-cuda<N>-tensorrt.zip`); vc=1 adds VC++ runtime DLLs.
 [group('release')]
 [script('sh', '-eu')]
 [windows]
@@ -61,15 +69,25 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
         0|1) ;;
         *) echo "unsupported VC++ runtime option '$vc': use 0 or 1" >&2; exit 1 ;;
     esac
-    cargo build --release --locked
 
-    name="dlengine-${version}-windows-x64-cuda${cuda}"
-    stage="dist/${name}"
-    rm -rf -- "$stage"
-    mkdir -p "$stage"
-    cp "target/release/dlengine.exe" "$stage/"
-    cp "target/release/onnxruntime.dll" "target/release/onnxruntime_providers_shared.dll" \
-        "target/release/onnxruntime_providers_cuda.dll" "$stage/"
+    base="dlengine-${version}-windows-x64-cuda${cuda}"
+    trt="${base}-tensorrt"
+    rm -rf -- "dist/${base}" "dist/${trt}"
+    mkdir -p "dist/${base}" "dist/${trt}"
+
+    # TensorRT variant first, keeping a copy as dlengine-tensorrt.exe; then the default build
+    # leaves target/release/dlengine.exe in its non-TensorRT form.
+    cargo build --release --locked --features tensorrt
+    cp "target/release/dlengine.exe" "target/release/dlengine-tensorrt.exe"
+    cp "target/release/dlengine.exe" "dist/${trt}/dlengine.exe"
+    cargo build --release --locked
+    cp "target/release/dlengine.exe" "dist/${base}/dlengine.exe"
+
+    for dll in onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll; do
+        cp "target/release/$dll" "dist/${base}/$dll"
+        cp "target/release/$dll" "dist/${trt}/$dll"
+    done
+    cp "target/release/onnxruntime_providers_tensorrt.dll" "dist/${trt}/"
 
     # ONNX Runtime imports the VC++ 143 runtime. By default the host provides it via the
     # Visual C++ Redistributable; `vc=1` ships it app-local from the VS install.
@@ -90,7 +108,8 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
             exit 1
         fi
         for dll in msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll; do
-            cp "$crt/$dll" "$stage/$dll"
+            cp "$crt/$dll" "dist/${base}/$dll"
+            cp "$crt/$dll" "dist/${trt}/$dll"
         done
     fi
 
@@ -99,11 +118,13 @@ package cuda=default_cuda vc="0": (_ort_dlls "target/release" cuda)
         echo "$tar_exe not found" >&2
         exit 1
     fi
-    rm -f -- "dist/${name}.zip"
-    "$tar_exe" -a -cf "dist/${name}.zip" -C dist "$name"
-    echo "dist/${name}.zip"
+    for name in "$base" "$trt"; do
+        rm -f -- "dist/${name}.zip"
+        "$tar_exe" -a -cf "dist/${name}.zip" -C dist "$name"
+        echo "dist/${name}.zip"
+    done
 
-# Package both CUDA variants and upload them to the GitHub release for v<version>. Set vc=1 to bundle the VC++ runtime DLLs.
+# Package CUDA 12/13 default and TensorRT variants and upload them to the v<version> release; vc=1 adds VC++ runtime DLLs.
 [group('release')]
 [script('sh', '-eu')]
 release vc="0":
@@ -118,8 +139,10 @@ release vc="0":
     just package 13 "$vc"
     just package 12 "$vc"
     zip13="dlengine-${version}-windows-x64-cuda13.zip"
+    zip13_trt="dlengine-${version}-windows-x64-cuda13-tensorrt.zip"
     zip12="dlengine-${version}-windows-x64-cuda12.zip"
-    for zip in "$zip13" "$zip12"; do
+    zip12_trt="dlengine-${version}-windows-x64-cuda12-tensorrt.zip"
+    for zip in "$zip13" "$zip13_trt" "$zip12" "$zip12_trt"; do
         if [ ! -s "dist/$zip" ]; then
             echo "missing release asset dist/$zip" >&2
             exit 1
@@ -128,9 +151,9 @@ release vc="0":
     (
         cd dist
         if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$zip13" "$zip12" > SHA256SUMS.tmp
+            sha256sum "$zip13" "$zip13_trt" "$zip12" "$zip12_trt" > SHA256SUMS.tmp
         elif command -v shasum >/dev/null 2>&1; then
-            shasum -a 256 "$zip13" "$zip12" > SHA256SUMS.tmp
+            shasum -a 256 "$zip13" "$zip13_trt" "$zip12" "$zip12_trt" > SHA256SUMS.tmp
         else
             echo "neither sha256sum nor shasum found" >&2
             exit 1
@@ -144,14 +167,16 @@ release vc="0":
     gh release upload "$tag" --clobber \
         dist/SHA256SUMS \
         "dist/$zip13" \
-        "dist/$zip12"
+        "dist/$zip13_trt" \
+        "dist/$zip12" \
+        "dist/$zip12_trt"
     echo "Uploaded assets to release $tag; publish with: gh release edit $tag --draft=false"
 
 # Fetch the pinned official ONNX Runtime GPU zip on the first build, verify its SHA-256,
-# extract the three runtime DLLs into the shared user cache (recording their SHA-256 in
-# SHA256SUMS) and copy them into `dir` when missing or changed. Cached and staged DLLs are
-# verified against the recorded checksums on every build; the cache is rebuilt from the
-# verified archive only when it is missing or fails verification.
+# extract the four runtime DLLs (CUDA and TensorRT providers) into the shared user cache
+# (recording their SHA-256 in SHA256SUMS) and copy them into `dir` when missing or changed.
+# Cached and staged DLLs are verified against the recorded checksums on every build; the cache
+# is rebuilt from the verified archive only when it is missing or fails verification.
 [private]
 [script('sh', '-eu')]
 _ort_dlls dir cuda:
@@ -176,7 +201,7 @@ _ort_dlls dir cuda:
     esac
 
     ort_version={{ quote(ort_version) }}
-    dlls="onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll"
+    dlls="onnxruntime.dll onnxruntime_providers_shared.dll onnxruntime_providers_cuda.dll onnxruntime_providers_tensorrt.dll"
     cache_root="${VLENY_ORT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/dlengine/ort}"
     if command -v cygpath >/dev/null 2>&1; then
         cache_root=$(cygpath -u "$cache_root")
@@ -235,7 +260,8 @@ _ort_dlls dir cuda:
         "$tar_exe" -xf "$archive" -C "$tmp/extract" \
             --include '*/lib/onnxruntime.dll' \
             --include '*/lib/onnxruntime_providers_shared.dll' \
-            --include '*/lib/onnxruntime_providers_cuda.dll'
+            --include '*/lib/onnxruntime_providers_cuda.dll' \
+            --include '*/lib/onnxruntime_providers_tensorrt.dll'
         sums="$cache/SHA256SUMS.tmp.$$"
         : > "$sums"
         for dll in $dlls; do
