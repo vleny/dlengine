@@ -10,6 +10,7 @@ use crate::cli::PackArgs;
 use crate::engine;
 use crate::err::CErr;
 use crate::manifest::{self, ColorFormat, Task};
+use crate::manifest::Precision;
 use crate::onnx_check::{self, Dim, ExtractedOnnx, FLOAT32, TensorInfo};
 use crate::vlenym;
 use serde_json::{Map, Value};
@@ -741,11 +742,23 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Float element type allowed for model tensors: the input tensor's precision (`float32` or
+    /// `float16`), defaulting to `float32` when the input is missing or invalid.
+    fn float_elem_type(&self) -> i32 {
+        self.ex
+            .inputs
+            .first()
+            .map(|t| t.elem_type)
+            .filter(|&e| Precision::from_elem_type(e).is_some())
+            .unwrap_or(FLOAT32)
+    }
+
     fn default_task_by_outputs(&self) -> Task {
-        if self.ex.outputs.iter().any(|t| t.elem_type == FLOAT32 && t.rank() == 2) {
+        let float = self.float_elem_type();
+        if self.ex.outputs.iter().any(|t| t.elem_type == float && t.rank() == 2) {
             return Task::Classification;
         }
-        if self.ex.outputs.iter().any(|t| t.elem_type == FLOAT32 && t.rank() == 4 && t.static_dim(1) == Some(32)) {
+        if self.ex.outputs.iter().any(|t| t.elem_type == float && t.rank() == 4 && t.static_dim(1) == Some(32)) {
             return Task::Segmentation;
         }
         if self.kpt_nk_hint().is_some() {
@@ -777,9 +790,10 @@ impl<'a> Planner<'a> {
     }
 
     fn task_candidates(&self, kpt_nk: Option<usize>) -> Vec<TaskCandidate> {
+        let float = self.float_elem_type();
         let mut out: Vec<TaskCandidate> = Vec::new();
         for t in &self.ex.outputs {
-            if t.elem_type != FLOAT32 || t.rank() != 2 {
+            if t.elem_type != float || t.rank() != 2 {
                 continue;
             }
             if let Some(nc) = static_dim_positive(t, 1) {
@@ -787,15 +801,15 @@ impl<'a> Planner<'a> {
             }
         }
         let has_prototypes =
-            self.ex.outputs.iter().any(|t| t.elem_type == FLOAT32 && t.rank() == 4 && t.static_dim(1) == Some(32));
+            self.ex.outputs.iter().any(|t| t.elem_type == float && t.rank() == 4 && t.static_dim(1) == Some(32));
         if has_prototypes {
-            push_rank3_candidates(&self.ex.outputs, &mut out, Task::Segmentation, Some(36));
+            push_rank3_candidates(&self.ex.outputs, float, &mut out, Task::Segmentation, Some(36));
         }
         let pose_base =
             kpt_nk.and_then(|nk| i64::try_from(nk).ok()).and_then(|n| n.checked_mul(3)).and_then(|v| v.checked_add(4));
-        push_rank3_candidates(&self.ex.outputs, &mut out, Task::Pose, pose_base);
-        push_rank3_candidates(&self.ex.outputs, &mut out, Task::Detection, Some(4));
-        push_rank3_candidates(&self.ex.outputs, &mut out, Task::Obb, Some(8));
+        push_rank3_candidates(&self.ex.outputs, float, &mut out, Task::Pose, pose_base);
+        push_rank3_candidates(&self.ex.outputs, float, &mut out, Task::Detection, Some(4));
+        push_rank3_candidates(&self.ex.outputs, float, &mut out, Task::Obb, Some(8));
         out
     }
 
@@ -914,7 +928,7 @@ impl<'a> Planner<'a> {
             .outputs
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.elem_type == FLOAT32 && t.rank() == rank && pred(t))
+            .filter(|(_, t)| t.elem_type == self.float_elem_type() && t.rank() == rank && pred(t))
             .map(|(i, _)| i)
             .collect()
     }
@@ -984,8 +998,12 @@ impl<'a> Planner<'a> {
         let Some(t) = self.ex.outputs.get(idx) else {
             return Err(format!("no ONNX output tensor matches role `{role}`"));
         };
-        if t.elem_type != FLOAT32 {
-            return Err(format!("ONNX output tensor `{}` for role `{role}` dtype must be float32", t.name));
+        if t.elem_type != self.float_elem_type() {
+            return Err(format!(
+                "ONNX output tensor `{}` for role `{role}` dtype must be float32 or float16 matching the input tensor, got {}",
+                t.name,
+                onnx_check::dtype_name(t.elem_type)
+            ));
         }
         if let Some(Dim::Static(v)) = t.dims.first() {
             if *v != 1 {
@@ -1144,7 +1162,7 @@ impl<'a> Planner<'a> {
             };
             let mut found: Vec<usize> = Vec::new();
             for t in &self.ex.outputs {
-                if t.elem_type != FLOAT32 || t.rank() != 3 {
+                if t.elem_type != self.float_elem_type() || t.rank() != 3 {
                     continue;
                 }
                 let Some(d) = t.static_dim(1) else {
@@ -1326,8 +1344,12 @@ fn validate_extracted_inputs(ex: &ExtractedOnnx) -> Result<(), String> {
     if input.rank() != 4 {
         return Err(format!("ONNX input tensor `{}` rank must be 4, got {}", input.name, input.rank()));
     }
-    if input.elem_type != FLOAT32 {
-        return Err(format!("ONNX input tensor `{}` dtype must be float32", input.name));
+    if Precision::from_elem_type(input.elem_type).is_none() {
+        return Err(format!(
+            "ONNX input tensor `{}` dtype must be float32 or float16, got {}",
+            input.name,
+            onnx_check::dtype_name(input.elem_type)
+        ));
     }
     if let Some(Dim::Static(v)) = input.dims.first() {
         if *v != 1 {
@@ -1425,12 +1447,18 @@ fn push_task_candidate(out: &mut Vec<TaskCandidate>, task: Task, nc: usize) {
     }
 }
 
-fn push_rank3_candidates(outputs: &[TensorInfo], out: &mut Vec<TaskCandidate>, task: Task, base: Option<i64>) {
+fn push_rank3_candidates(
+    outputs: &[TensorInfo],
+    elem_type: i32,
+    out: &mut Vec<TaskCandidate>,
+    task: Task,
+    base: Option<i64>,
+) {
     let Some(base) = base else {
         return;
     };
     for t in outputs {
-        if t.elem_type != FLOAT32 || t.rank() != 3 {
+        if t.elem_type != elem_type || t.rank() != 3 {
             continue;
         }
         let Some(nc) =
@@ -1451,7 +1479,7 @@ fn all_tasks() -> [Task; 5] {
 }
 
 fn describe_tensor(t: &TensorInfo) -> String {
-    let dtype = if t.elem_type == FLOAT32 { "float32".to_string() } else { format!("elem_type_{}", t.elem_type) };
+    let dtype = onnx_check::dtype_name(t.elem_type);
     let dims: Vec<String> = t
         .dims
         .iter()

@@ -1,4 +1,5 @@
 use crate::err::{CErr, CResult, Code};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -450,6 +451,83 @@ pub fn parse_shell(root: &Value) -> CResult<Shell> {
     })
 }
 
+/// Required model input/output tensor precision (ONNX graph input and required outputs).
+/// Serialized as `float32` / `float16` in engine-private persisted metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precision {
+    Float32,
+    Float16,
+}
+
+pub const ONNX_FLOAT32: i32 = 1;
+pub const ONNX_FLOAT16: i32 = 10;
+
+impl Precision {
+    pub fn from_elem_type(elem_type: i32) -> Option<Self> {
+        match elem_type {
+            ONNX_FLOAT32 => Some(Precision::Float32),
+            ONNX_FLOAT16 => Some(Precision::Float16),
+            _ => None,
+        }
+    }
+
+    pub fn elem_type(self) -> i32 {
+        match self {
+            Precision::Float32 => ONNX_FLOAT32,
+            Precision::Float16 => ONNX_FLOAT16,
+        }
+    }
+
+    pub fn elem_size(self) -> usize {
+        match self {
+            Precision::Float32 => 4,
+            Precision::Float16 => 2,
+        }
+    }
+
+    /// Lowercase precision name used in logs and display (`float32` / `float16`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Precision::Float32 => "float32",
+            Precision::Float16 => "float16",
+        }
+    }
+
+    /// Enum value name used by the conformance protocol (`PRECISION_FLOAT32` / `PRECISION_FLOAT16`).
+    pub fn enum_name(self) -> &'static str {
+        match self {
+            Precision::Float32 => "PRECISION_FLOAT32",
+            Precision::Float16 => "PRECISION_FLOAT16",
+        }
+    }
+
+    /// Parse either the lowercase name (`float32`) or the proto enum name (`PRECISION_FLOAT32`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "float32" | "PRECISION_FLOAT32" => Some(Precision::Float32),
+            "float16" | "PRECISION_FLOAT16" => Some(Precision::Float16),
+            _ => None,
+        }
+    }
+
+    pub fn proto(self) -> crate::pb::Precision {
+        match self {
+            Precision::Float32 => crate::pb::Precision::Float32,
+            Precision::Float16 => crate::pb::Precision::Float16,
+        }
+    }
+
+    /// Display name from a proto `Precision` value; unknown/zero values map to `unknown`.
+    pub fn proto_name(value: i32) -> &'static str {
+        match crate::pb::Precision::try_from(value).unwrap_or(crate::pb::Precision::Unspecified) {
+            crate::pb::Precision::Float32 => "float32",
+            crate::pb::Precision::Float16 => "float16",
+            crate::pb::Precision::Unspecified => "unknown",
+        }
+    }
+}
+
 pub const SUPPORTED_FAMILIES: &[&str] = &["yolov8", "yolov11"];
 pub const SUPPORTED_PROFILE_MAJOR: &str = "1";
 /// Lowest default-domain ONNX opset accepted by this engine (`GetSystemInfo.min_onnx_opset`).
@@ -471,6 +549,7 @@ pub struct EngineCapabilities {
     pub supported_profiles: Vec<SupportedProfile>,
     pub min_onnx_opset: i64,
     pub max_onnx_opset: i64,
+    pub supported_precisions: Vec<Precision>,
 }
 
 impl EngineCapabilities {
@@ -483,6 +562,10 @@ impl EngineCapabilities {
 
     pub fn supports_opset(&self, opset: i64) -> bool {
         self.min_onnx_opset <= opset && opset <= self.max_onnx_opset
+    }
+
+    pub fn supports_precision(&self, precision: Precision) -> bool {
+        self.supported_precisions.contains(&precision)
     }
 }
 
@@ -507,6 +590,9 @@ pub fn engine_capabilities() -> &'static EngineCapabilities {
             supported_profiles,
             min_onnx_opset: MIN_ONNX_OPSET,
             max_onnx_opset: MAX_ONNX_OPSET,
+            // ONNX Runtime executes both FP32 and FP16 models on the CPU EP (inserting casts
+            // where a kernel lacks a native FP16 implementation) and on the CUDA EP.
+            supported_precisions: vec![Precision::Float32, Precision::Float16],
         }
     });
     &CAPS

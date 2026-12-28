@@ -5,7 +5,7 @@ use dlengine::engine::{
     MAX_GLOBAL_STREAM_FRAMES, MAX_STREAM_FRAMES, MAX_MESSAGE_BYTES,
 };
 use dlengine::err::{Code, CResult};
-use dlengine::manifest::{ColorFormat, InputSpec, Manifest, ProfileData, Task};
+use dlengine::manifest::{ColorFormat, InputSpec, Manifest, Precision, ProfileData, Task};
 use dlengine::onnx_check::GraphInfo;
 use dlengine::{pb, service};
 use std::collections::BTreeMap;
@@ -52,6 +52,7 @@ fn dummy_slot_color(target: ColorFormat) -> Arc<ModelSlot> {
         key_semantics: serde_json::json!({}),
         manifest,
         graph,
+        precision: Precision::Float32,
         onnx_path: Default::default(),
         persist_dir: Default::default(),
         inner: Mutex::new(SlotInner {

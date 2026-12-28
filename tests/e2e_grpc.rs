@@ -5,6 +5,34 @@ use support::*;
 use tonic::Code;
 
 #[tokio::test]
+async fn fp16_model_loads_on_cpu_and_reports_precision() {
+    require_ort!();
+    let case: serde_json::Value =
+        serde_json::from_str(include_str!("../conformance/cases/vlenym/load-valid-detection-fp16.json")).unwrap();
+    let pkg = hex::decode(case["input"]["package_hex"].as_str().expect("package_hex")).unwrap();
+    let srv = TestServer::start().await;
+    let mut c = srv.client().await;
+
+    let resp = load_model_chunks(&mut c, "fp16", &pkg, 64).await.expect("load fp16 package");
+    assert_eq!(resp.model_id, "fp16");
+    wait_model_ready(&mut c, "fp16").await;
+
+    let info = c.get_system_info(pb::GetSystemInfoRequest {}).await.unwrap().into_inner();
+    assert!(info.supported_precisions.contains(&(pb::Precision::Float32 as i32)));
+    assert!(info.supported_precisions.contains(&(pb::Precision::Float16 as i32)));
+    let m = info.models.iter().find(|m| m.model_id == "fp16").expect("model listed");
+    assert_eq!(m.precision, pb::Precision::Float16 as i32);
+    assert_eq!(m.state, pb::ModelState::Ready as i32);
+
+    let item = pixels_item(Some(frame(640, 640, pb::ColorFormat::Rgb, 640 * 3)), rgb_pixels(640, 640));
+    let out = c.infer(infer_request("fp16", Some("req-fp16"), vec![item])).await.expect("infer fp16").into_inner();
+    let r = unpack_ok(out);
+    assert_eq!(r.results.len(), 1);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn get_system_info_reports_fixed_fields() {
     require_ort!();
     let srv = TestServer::start().await;

@@ -292,6 +292,9 @@ pub struct ModelSlot {
     pub key_semantics: Value,
     pub manifest: Manifest,
     pub graph: crate::onnx_check::GraphInfo,
+    /// Model input/output precision fixed at registration from the ONNX graph; kept in terminal
+    /// error states as well.
+    pub precision: crate::manifest::Precision,
     pub onnx_path: PathBuf,
     pub persist_dir: PathBuf,
     pub inner: Mutex<SlotInner>,

@@ -1635,6 +1635,28 @@ pub struct Canvas {
 /// Color fallback + Profile resize/crop/letterbox to the target canvas (no tensor wrapping).
 /// For letterbox tasks the color fallback is fused into the resize sampling, so no full-size
 /// converted copy is allocated; classification keeps the explicit conversion path.
+/// Element type of the NCHW input tensor written by preprocessing: `f32` for float32 models
+/// and `half::f16` for float16 models. Preprocessing computes at float32 precision and converts
+/// only when writing the final tensor element (`from_f32`).
+pub trait TensorElem: Copy + Default + Send + Sync + 'static {
+    const SIZE: usize = std::mem::size_of::<Self>();
+    fn from_f32(v: f32) -> Self;
+}
+
+impl TensorElem for f32 {
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        v
+    }
+}
+
+impl TensorElem for half::f16 {
+    #[inline]
+    fn from_f32(v: f32) -> Self {
+        half::f16::from_f32(v)
+    }
+}
+
 pub fn preprocess_canvas(
     src: ImageRef<'_>,
     target_w: u32,
@@ -1702,12 +1724,12 @@ fn norm_lut() -> &'static [f32; 256] {
 /// u8 canvas and then dividing every channel by 255.0. The color fallback from `src.color` to
 /// `dst_color` is fused into the sampling: source pixels are read through the channel mapping,
 /// so no full-size converted intermediate is allocated and the result is bit-identical.
-fn resize_opencv_into_planes(
+fn resize_opencv_into_planes<T: TensorElem>(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,
     dst_color: ColorFormat,
-    planes: &mut [f32],
+    planes: &mut [T],
     dst_row_stride: usize,
     dst_off: usize,
 ) -> Result<(), ()> {
@@ -1730,9 +1752,9 @@ fn resize_opencv_into_planes(
             for i in 0..dst_w as usize {
                 let si = s + i * sch;
                 let di = d + i;
-                r_plane[di] = lut[src.pix[si + map[0]] as usize];
-                g_plane[di] = lut[src.pix[si + map[1]] as usize];
-                b_plane[di] = lut[src.pix[si + map[2]] as usize];
+                r_plane[di] = T::from_f32(lut[src.pix[si + map[0]] as usize]);
+                g_plane[di] = T::from_f32(lut[src.pix[si + map[1]] as usize]);
+                b_plane[di] = T::from_f32(lut[src.pix[si + map[2]] as usize]);
             }
         }
         return Ok(());
@@ -1754,9 +1776,9 @@ fn resize_opencv_into_planes(
                     let v = top * yj.omf + bot * yj.f;
                     *o = lut[clamp_u8(v) as usize];
                 }
-                r_plane[d] = out[0];
-                g_plane[d] = out[1];
-                b_plane[d] = out[2];
+                r_plane[d] = T::from_f32(out[0]);
+                g_plane[d] = T::from_f32(out[1]);
+                b_plane[d] = T::from_f32(out[2]);
             }
         }
     })
@@ -1765,12 +1787,12 @@ fn resize_opencv_into_planes(
 /// Letterbox directly into the NCHW f32 planes: resized content centered, fill 114 on the
 /// padding border only. Same pixels as [`letterbox`] followed by `/255.0`; the color fallback
 /// to `dst_color` is fused into the resize sampling.
-fn letterbox_to_planes(
+fn letterbox_to_planes<T: TensorElem>(
     src: ImageRef<'_>,
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
-    planes: &mut [f32],
+    planes: &mut [T],
 ) -> Result<LetterboxGeom, ()> {
     let geom = letterbox_geom(src.width, src.height, target_w, target_h);
     let tw = target_w as usize;
@@ -1782,7 +1804,7 @@ fn letterbox_to_planes(
     let left = geom.left as usize;
     let cw = geom.content_w as usize;
     let chh = geom.content_h as usize;
-    let fill = norm_lut()[114];
+    let fill = T::from_f32(norm_lut()[114]);
     // Fill only the padding border; the content region is written directly by the resize.
     let top_end = top * tw;
     r_plane[..top_end].fill(fill);
@@ -1818,12 +1840,12 @@ fn letterbox_to_planes(
 /// sampled without materializing the full resized image, each sample is mapped to `dst_color`
 /// through the color fallback, and normalized through `norm_lut()`. Out-of-range crop pixels
 /// stay 0 (as in the zero-initialized u8 canvas).
-fn resize_center_crop_to_planes(
+fn resize_center_crop_to_planes<T: TensorElem>(
     src: ImageRef<'_>,
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
-    planes: &mut [f32],
+    planes: &mut [T],
 ) -> Result<LetterboxGeom, ()> {
     let lut = norm_lut();
     let hw = target_w as usize * target_h as usize;
@@ -1837,9 +1859,10 @@ fn resize_center_crop_to_planes(
     }
     let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
     // Out-of-range crop pixels stay 0 (as in the zero-initialized u8 canvas).
-    r_plane.fill(0.0);
-    g_plane.fill(0.0);
-    b_plane.fill(0.0);
+    let zero = T::from_f32(0.0);
+    r_plane.fill(zero);
+    g_plane.fill(zero);
+    b_plane.fill(zero);
     write_resize_pil_crop_planes(
         src, rw, rh, left, top, target_w, target_h, dst_color, r_plane, g_plane, b_plane, lut,
     )?;
@@ -1853,7 +1876,7 @@ fn resize_center_crop_to_planes(
 /// [`try_resize_pil_crop`]. Out-of-range crop pixels are left untouched (callers pre-fill them
 /// with 0).
 #[allow(clippy::too_many_arguments)]
-fn write_resize_pil_crop_planes(
+fn write_resize_pil_crop_planes<T: TensorElem>(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,
@@ -1862,9 +1885,9 @@ fn write_resize_pil_crop_planes(
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
-    r_plane: &mut [f32],
-    g_plane: &mut [f32],
-    b_plane: &mut [f32],
+    r_plane: &mut [T],
+    g_plane: &mut [T],
+    b_plane: &mut [T],
     lut: &[f32; 256],
 ) -> Result<(), ()> {
     let sch = src.color.channels();
@@ -1877,9 +1900,9 @@ fn write_resize_pil_crop_planes(
     ];
     let tw = target_w as usize;
     let mut put = |di: usize, pix: &[u8], si: usize| {
-        r_plane[di] = lut[pix[si + map[0]] as usize];
-        g_plane[di] = lut[pix[si + map[1]] as usize];
-        b_plane[di] = lut[pix[si + map[2]] as usize];
+        r_plane[di] = T::from_f32(lut[pix[si + map[0]] as usize]);
+        g_plane[di] = T::from_f32(lut[pix[si + map[1]] as usize]);
+        b_plane[di] = T::from_f32(lut[pix[si + map[2]] as usize]);
     };
     if dst_w == src.width && dst_h == src.height {
         for y in 0..target_h {
@@ -1959,9 +1982,9 @@ fn write_resize_pil_crop_planes(
                     }
                 }
                 let di = di_row + i;
-                r_plane[di] = lut[clip8_fixed(sums[0]) as usize];
-                g_plane[di] = lut[clip8_fixed(sums[1]) as usize];
-                b_plane[di] = lut[clip8_fixed(sums[2]) as usize];
+                r_plane[di] = T::from_f32(lut[clip8_fixed(sums[0]) as usize]);
+                g_plane[di] = T::from_f32(lut[clip8_fixed(sums[1]) as usize]);
+                b_plane[di] = T::from_f32(lut[clip8_fixed(sums[2]) as usize]);
             }
         }
         return Ok(());
@@ -1980,9 +2003,9 @@ fn write_resize_pil_crop_planes(
         for i in 0..tw {
             let si = s + i * dch;
             let di = di_row + i;
-            r_plane[di] = lut[inter.pix[si] as usize];
-            g_plane[di] = lut[inter.pix[si + 1] as usize];
-            b_plane[di] = lut[inter.pix[si + 2] as usize];
+            r_plane[di] = T::from_f32(lut[inter.pix[si] as usize]);
+            g_plane[di] = T::from_f32(lut[inter.pix[si + 1] as usize]);
+            b_plane[di] = T::from_f32(lut[inter.pix[si + 2] as usize]);
         }
     }
     Ok(())
@@ -1992,14 +2015,14 @@ fn write_resize_pil_crop_planes(
 /// have exactly `3 * target_w * target_h` elements. Every element is overwritten, so the
 /// buffer needs no prior initialization. Normalization and canvas writing are fused, avoiding
 /// an intermediate u8 canvas and a separate division pass.
-pub fn preprocess_for_profile_into(
+pub fn preprocess_for_profile_into<T: TensorElem>(
     src: ImageRef<'_>,
     target_w: u32,
     target_h: u32,
     dst_color: ColorFormat,
     task: Task,
     log_path: Option<(&str, usize)>,
-    tensor: &mut [f32],
+    tensor: &mut [T],
 ) -> CResult<Prepared> {
     let orig_w = src.width;
     let orig_h = src.height;
@@ -2010,7 +2033,8 @@ pub fn preprocess_for_profile_into(
     }
     let canvas_bytes = (target_w as u64)
         .checked_mul(target_h as u64)
-        .and_then(|v| v.checked_mul(12));
+        .and_then(|v| v.checked_mul(3))
+        .and_then(|v| v.checked_mul(T::SIZE as u64));
     if canvas_bytes.is_none_or(|b| b > 512 * 1024 * 1024) {
         return Err(CErr::new(crate::err::Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB"));
     }
@@ -2141,6 +2165,23 @@ pub struct PreparedTensor {
 #[cfg(test)]
 mod preprocess_into_tests {
     use super::*;
+
+    #[test]
+    fn fp16_buffer_matches_fp32_rounded_to_fp16() {
+        let w = 13u32;
+        let h = 7u32;
+        let pix: Vec<u8> = (0..(w * h * 3) as usize).map(|i| (i * 53 % 251) as u8).collect();
+        let img = ImageRef::new(w, h, ColorFormat::Rgb, &pix);
+        for (task, tw, th) in [(Task::Detection, 16u32, 16u32), (Task::Classification, 8, 8)] {
+            let mut f32_buf = vec![0f32; 3 * (tw * th) as usize];
+            preprocess_for_profile_into(img, tw, th, ColorFormat::Bgr, task, None, &mut f32_buf).unwrap();
+            let mut f16_buf = vec![half::f16::from_f32(0.0); 3 * (tw * th) as usize];
+            preprocess_for_profile_into(img, tw, th, ColorFormat::Bgr, task, None, &mut f16_buf).unwrap();
+            for (i, (&a, &b)) in f32_buf.iter().zip(&f16_buf).enumerate() {
+                assert_eq!(b.to_bits(), half::f16::from_f32(a).to_bits(), "element {i} differs");
+            }
+        }
+    }
 
     #[test]
     fn into_buffer_matches_allocating_entry_bitwise() {

@@ -58,6 +58,7 @@ enum ErrorCode {
   UNSUPPORTED_INPUT_SIZE = 14; // FAILED_PRECONDITION
   UNSUPPORTED_PROFILE = 15;   // FAILED_PRECONDITION
   UNSUPPORTED_OPSET = 16;     // FAILED_PRECONDITION
+  UNSUPPORTED_PRECISION = 17; // FAILED_PRECONDITION
 }
 
 enum ColorFormat {
@@ -77,6 +78,15 @@ enum ImageFormat {
   IMAGE_FORMAT_BMP = 4;         // BMP，语义见推理协议 §3.2
   IMAGE_FORMAT_TIFF = 5;        // TIFF / BigTIFF（单页），语义见推理协议 §3.2
   IMAGE_FORMAT_JPEG2000 = 6;    // JPEG 2000（.jp2 容器），语义见推理协议 §3.2
+}
+
+// 模型输入输出精度枚举，用于 GetSystemInfoResponse.supported_precisions 与 ModelStatus.precision，语义见 model-package.md §6 与推理协议 §2.7。
+// 取值域：PRECISION_UNSPECIFIED 为无效占位（推理协议 §5），其余为已定义精度；允许精度集合与同精度要求由所属 Profile 与 model-package.md §6 声明。
+// 来源：模型包 ONNX 图输入与必需输出张量 dtype。映射：PRECISION_FLOAT32 ↔ ONNX TensorProto FLOAT（elem_type=1），PRECISION_FLOAT16 ↔ ONNX TensorProto FLOAT16（elem_type=10）。
+enum Precision {
+  PRECISION_UNSPECIFIED = 0; // 无效占位，不得作为业务取值出现，见推理协议 §5
+  PRECISION_FLOAT32 = 1;     // float32，对应 ONNX TensorProto FLOAT（elem_type=1）
+  PRECISION_FLOAT16 = 2;     // float16，对应 ONNX TensorProto FLOAT16（elem_type=10）
 }
 
 enum TaskType {
@@ -343,6 +353,7 @@ message ModelStatus {
   ModelState state = 6;       // 当前模型状态，见推理协议 §6
   string profile_version = 7; // 模型包 manifest profile_version，见推理协议 §2.7
   ModelFailure last_error = 8; // 仅 MODEL_STATE_ERROR 时设置，语义见推理协议 §2.7
+  Precision precision = 9;    // 由 ONNX 图输入与必需输出张量 dtype 确定的输入输出精度，非零，登记时固化，语义见推理协议 §2.7
 }
 
 // 引擎上限，用于 GetSystemInfoResponse.limits，字段语义与取值约束见推理协议 §2.7。
@@ -379,4 +390,5 @@ message GetSystemInfoResponse {
   repeated SupportedProfile supported_profiles = 12; // 引擎支持的 Profile 声明，非空，语义见推理协议 §2.7
   uint32 min_onnx_opset = 13; // 引擎支持的最低默认域 ONNX opset，非零，语义见推理协议 §2.7
   uint32 max_onnx_opset = 14; // 引擎支持的最高默认域 ONNX opset，非零，语义见推理协议 §2.7
+  repeated Precision supported_precisions = 15; // 引擎在当前环境实际支持执行的输入输出精度，非空、无重复且必含 PRECISION_FLOAT32，语义见推理协议 §2.7
 }

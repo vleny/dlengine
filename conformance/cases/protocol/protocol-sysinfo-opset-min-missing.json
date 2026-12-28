@@ -79,7 +79,11 @@
           "profile_major": 1
         }
       ],
-      "max_onnx_opset": 21
+      "max_onnx_opset": 21,
+      "supported_precisions": [
+        "PRECISION_FLOAT32",
+        "PRECISION_FLOAT16"
+      ]
     }
   },
   "expect": {

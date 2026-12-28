@@ -13,6 +13,7 @@
       "task_type": "detection",
       "profile_version": "1.0",
       "profile": "yolov8-detection",
+      "precision": "PRECISION_FLOAT32",
       "effective_params": {
         "conf_threshold": 0.25,
         "iou_threshold": 0.5,

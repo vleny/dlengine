@@ -25,7 +25,10 @@
         }
       ],
       "min_onnx_opset": 13,
-      "max_onnx_opset": 21
+      "max_onnx_opset": 21,
+      "supported_precisions": [
+        "PRECISION_FLOAT32"
+      ]
     }
   },
   "expect": {

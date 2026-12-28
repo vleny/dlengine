@@ -467,13 +467,35 @@ fn check_instance_lock(state_dir: &Path, endpoint_path: Option<&Path>) -> Check 
 // Optional model package validation
 // ---------------------------------------------------------------------------
 
+/// Engine capability declaration: supported Profiles, ONNX opset range and input/output
+/// precisions this build accepts.
+fn check_capabilities() -> Check {
+    let caps = crate::manifest::engine_capabilities();
+    let profiles: Vec<String> = caps
+        .supported_profiles
+        .iter()
+        .map(|p| format!("{}/{}/{}", p.family, p.task.as_str(), p.profile_major))
+        .collect();
+    let precisions: Vec<&str> = caps.supported_precisions.iter().map(|p| p.as_str()).collect();
+    Check::ok(
+        "capabilities",
+        format!(
+            "profiles=[{}] onnx_opset={}..{} supported_precisions=[{}]",
+            profiles.join(", "),
+            caps.min_onnx_opset,
+            caps.max_onnx_opset,
+            precisions.join(", ")
+        ),
+    )
+}
+
 fn check_model(path: &Path) -> Check {
     match inspect::inspect_path(path) {
         Ok(m) => Check::ok(
             "model",
             format!(
-                "family={} task={} profile_version={} sha256={}",
-                m.family, m.task, m.profile_version, m.sha256
+                "family={} task={} profile_version={} precision={} sha256={}",
+                m.family, m.task, m.profile_version, m.precision, m.sha256
             ),
         )
         .with_data(serde_json::to_value(&m).unwrap_or(serde_json::Value::Null)),
@@ -506,6 +528,7 @@ fn collect(args: &DoctorArgs) -> Vec<Check> {
     let mut checks = check_env();
     checks.push(check_ort());
     checks.push(check_cuda());
+    checks.push(check_capabilities());
 
     let state_dir = engine::default_store_dir();
     checks.push(check_state_dir(&state_dir));

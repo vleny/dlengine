@@ -13,6 +13,7 @@
       "task_type": "obb",
       "profile_version": "1.0",
       "profile": "yolov11-obb",
+      "precision": "PRECISION_FLOAT32",
       "effective_params": {
         "conf_threshold": 0.25,
         "iou_threshold": 0.5,

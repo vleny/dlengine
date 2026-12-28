@@ -1,0 +1,95 @@
+{
+  "id": "protocol-sysinfo-precisions-no-float32",
+  "category": "protocol",
+  "spec_unit": "inference",
+  "spec_version": "1",
+  "input": {
+    "op": "get_system_info",
+    "response": {
+      "limits": {
+        "max_items": 64,
+        "max_model_id_bytes": 256,
+        "max_request_id_bytes": 256,
+        "max_package_chunk_bytes": 1048576,
+        "max_item_payload_bytes": 134217728,
+        "max_total_payload_bytes": 536870912,
+        "max_inline_payload_bytes": 134217728,
+        "max_message_bytes": 135266304
+      },
+      "supported_image_formats": [
+        "IMAGE_FORMAT_JPEG",
+        "IMAGE_FORMAT_PNG",
+        "IMAGE_FORMAT_WEBP",
+        "IMAGE_FORMAT_BMP",
+        "IMAGE_FORMAT_TIFF",
+        "IMAGE_FORMAT_JPEG2000"
+      ],
+      "protocol_version": "1.0",
+      "min_protocol_version": "1.0",
+      "max_protocol_version": "1.0",
+      "supported_profiles": [
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_DETECTION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_CLASSIFICATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_SEGMENTATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_OBB",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov8",
+          "task_type": "TASK_TYPE_POSE",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_DETECTION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_CLASSIFICATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_SEGMENTATION",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_OBB",
+          "profile_major": 1
+        },
+        {
+          "family": "yolov11",
+          "task_type": "TASK_TYPE_POSE",
+          "profile_major": 1
+        }
+      ],
+      "min_onnx_opset": 1,
+      "max_onnx_opset": 21,
+      "supported_precisions": [
+        "PRECISION_FLOAT16"
+      ]
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "ENGINE_NON_COMPLIANT",
+      "field_path": "supported_precisions"
+    }
+  }
+}

@@ -2,6 +2,7 @@
 //! `GetSystemInfo` and print a human-readable or JSON summary.
 
 use crate::endpoint::{self, Platform, ValidatedDescriptor};
+use crate::manifest::Precision;
 use crate::pb;
 use clap::Args;
 use serde::Serialize;
@@ -164,6 +165,7 @@ struct StatusModel {
     family: String,
     sha256: String,
     profile_version: String,
+    precision: String,
     vram_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_error: Option<StatusFailure>,
@@ -185,6 +187,7 @@ struct StatusOutput {
     device: String,
     vram_total_bytes: u64,
     vram_used_bytes: u64,
+    supported_precisions: Vec<String>,
     models: Vec<StatusModel>,
 }
 
@@ -198,6 +201,11 @@ fn status_output(info: &pb::GetSystemInfoResponse) -> StatusOutput {
         device: info.device.clone(),
         vram_total_bytes: info.vram_total_bytes,
         vram_used_bytes: info.vram_used_bytes,
+        supported_precisions: info
+            .supported_precisions
+            .iter()
+            .map(|&p| Precision::proto_name(p).to_string())
+            .collect(),
         models: info
             .models
             .iter()
@@ -208,6 +216,7 @@ fn status_output(info: &pb::GetSystemInfoResponse) -> StatusOutput {
                 family: m.family.clone(),
                 sha256: m.sha256.clone(),
                 profile_version: m.profile_version.clone(),
+                precision: Precision::proto_name(m.precision).to_string(),
                 vram_bytes: m.vram_bytes,
                 last_error: m.last_error.as_ref().map(|e| StatusFailure {
                     reason: failure_reason_name(e.reason).to_string(),
@@ -225,7 +234,8 @@ fn render_json(out: &StatusOutput) -> Result<String, String> {
 fn render_text(out: &StatusOutput) -> String {
     let mut s = String::new();
     s.push_str(&format!(
-        "engine: version={} protocol={} protocol_range={}..{} backend={} device={} vram_used={} vram_total={}\n",
+        "engine: version={} protocol={} protocol_range={}..{} backend={} device={} vram_used={} vram_total={} \
+         supported_precisions={}\n",
         out.engine_version,
         out.protocol_version,
         out.min_protocol_version,
@@ -233,7 +243,8 @@ fn render_text(out: &StatusOutput) -> String {
         out.backend,
         out.device,
         out.vram_used_bytes,
-        out.vram_total_bytes
+        out.vram_total_bytes,
+        out.supported_precisions.join(",")
     ));
     if out.models.is_empty() {
         s.push_str("models: (none)\n");
@@ -241,8 +252,15 @@ fn render_text(out: &StatusOutput) -> String {
         s.push_str(&format!("models ({}):\n", out.models.len()));
         for m in &out.models {
             s.push_str(&format!(
-                "  {}: state={} task={} family={} profile_version={} sha256={} vram_bytes={}\n",
-                m.model_id, m.state, m.task_type, m.family, m.profile_version, m.sha256, m.vram_bytes
+                "  {}: state={} task={} family={} profile_version={} precision={} sha256={} vram_bytes={}\n",
+                m.model_id,
+                m.state,
+                m.task_type,
+                m.family,
+                m.profile_version,
+                m.precision,
+                m.sha256,
+                m.vram_bytes
             ));
             if let Some(e) = &m.last_error {
                 s.push_str(&format!("    last_error: reason={} message={}\n", e.reason, e.message));
@@ -413,6 +431,7 @@ mod tests {
                     vram_bytes: 100,
                     state: pb::ModelState::Ready as i32,
                     profile_version: "1.0".into(),
+                    precision: pb::Precision::Float32 as i32,
                     last_error: None,
                 },
                 pb::ModelStatus {
@@ -423,6 +442,7 @@ mod tests {
                     vram_bytes: 0,
                     state: pb::ModelState::Error as i32,
                     profile_version: "1.0".into(),
+                    precision: pb::Precision::Float16 as i32,
                     last_error: Some(pb::ModelFailure {
                         reason: pb::ModelFailureReason::Backend as i32,
                         message: "boom".into(),
@@ -433,6 +453,7 @@ mod tests {
             supported_profiles: vec![],
             min_onnx_opset: 1,
             max_onnx_opset: 21,
+            supported_precisions: vec![pb::Precision::Float32 as i32, pb::Precision::Float16 as i32],
             limits: None,
         };
         let out = status_output(&info);

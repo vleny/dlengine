@@ -3,8 +3,8 @@
 use crate::cli::InspectArgs;
 use crate::engine;
 use crate::err::{CErr, CResult};
-use crate::manifest::ParamValue;
-use crate::onnx_check::{Dim, GraphInfo, TensorInfo, FLOAT32};
+use crate::manifest::{ParamValue, Precision};
+use crate::onnx_check::{self, Dim, GraphInfo, TensorInfo};
 use crate::manifest::Manifest;
 use crate::vlenym;
 use serde::Serialize;
@@ -27,6 +27,7 @@ pub struct ModelReport {
     pub task_type: String,
     pub task: String,
     pub profile_version: String,
+    pub precision: String,
     pub sha256: String,
     pub model_format: String,
     pub opset: i64,
@@ -72,11 +73,7 @@ fn param_json(v: &ParamValue) -> serde_json::Value {
 fn tensor_report(t: &TensorInfo) -> TensorReport {
     TensorReport {
         name: t.name.clone(),
-        dtype: if t.elem_type == FLOAT32 {
-            "float32".to_string()
-        } else {
-            format!("elem_type_{}", t.elem_type)
-        },
+        dtype: onnx_check::dtype_name(t.elem_type),
         shape: t
             .dims
             .iter()
@@ -99,6 +96,10 @@ fn model_report(m: &Manifest, graph: &GraphInfo, model_sha256: &str) -> ModelRep
         task_type: m.task_type.clone(),
         task: m.task.as_str().to_string(),
         profile_version: m.profile_version.clone(),
+        precision: graph
+            .precision()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| Precision::Float32.as_str().to_string()),
         sha256: model_sha256.to_string(),
         model_format: m.model_format.clone(),
         opset: graph.opset,
@@ -147,8 +148,8 @@ fn format_shape(shape: &[JsonDim]) -> String {
 fn text_success(m: &ModelReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "model: family={} task={} profile_version={}\n",
-        m.family, m.task, m.profile_version
+        "model: family={} task={} profile_version={} precision={}\n",
+        m.family, m.task, m.profile_version, m.precision
     ));
     out.push_str(&format!("sha256: {}\n", m.sha256));
     out.push_str(&format!("opset: {}\n", m.opset));
