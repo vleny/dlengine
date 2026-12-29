@@ -100,7 +100,12 @@ just build
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider`（启用 `tensorrt` feature 时还包括 `TensorrtExecutionProvider`）才判定 GPU 不可用并回退；API 不可用或无子图信息时按 GPU 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`（`tensorrt` feature 下为 `dlengine: could not verify TensorRT/CUDA EP graph assignment ...; assuming GPU`）。
 - 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图，其余节点优先由 CUDA EP 执行，CUDA EP 不支持的节点由隐式 CPU EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 10.14.1.48；建议设置 `VLENY_TENSORRT_HOME`（或 `TENSORRT_HOME`）指向其根目录或 `lib`，未设置时依赖系统 `PATH`；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。版本与环境配置见“部署（Windows）”。
-- TensorRT 会话当前仅设置 `device_id`，FP16/INT8、engine cache、动态形状 profile、workspace 上限等使用 ORT 默认值；显存预算与 `with_memory_limit` 仅约束 CUDA EP，TensorRT 实际占用可能超出估算；每次新建会话都会重新构建 engine，动态形状图加载失败时回退纯 CUDA。
+- TensorRT 会话设置 `device_id`，并对静态形状图启用 engine cache（`trt_engine_cache_enable=1`，缓存目录 `<cache_root>/<model.sha256>/`，由 `VLENY_TENSORRT_CACHE` / `VLENY_TENSORRT_CACHE_DIR` 控制，见“环境变量”）；TensorRT 版本、GPU 型号与输入形状由 ORT 自带缓存文件名区分。动态形状图不启用 engine cache（仍按现有逻辑回退纯 CUDA），FP16/INT8、动态形状 profile、workspace 上限等使用 ORT 默认值；显存预算与 `with_memory_limit` 仅约束 CUDA EP，TensorRT 实际占用可能超出估算。
+  - 缓存默认开启：`VLENY_TENSORRT_CACHE=0` 关闭；`VLENY_TENSORRT_CACHE_DIR` 为非空绝对路径时整体覆盖缓存根目录，否则使用 `<state_dir>/tensorrt-cache`（相对路径会被忽略并 stderr 告警一次，不阻止启动）。`VLENY_TENSORRT_CACHE_TTL_MS` 默认 7 天，`0` 禁用自动清理。
+  - 损坏回退：不主动清空缓存，依赖 TensorRT EP 自身重建 engine；仍失败则按现有 `dlengine: TensorRT unavailable (...); falling back to CUDA` 回退纯 CUDA。缓存目录创建失败时告警并退化为不使用 engine cache 的 TensorRT 会话。
+  - 卸载与清理：`UnloadModel` 不删除缓存目录，跨卸载与重启复用；同一 `model_id` 重新登记为不同 `sha256`（含重启后恢复时丢弃的重复登记目录）时删除被替换模型的旧缓存目录，同时仍被其他已登记模型使用的摘要不删。启动恢复完成后扫描一次、之后每 24 小时一次清理过期缓存：仅删除 `tensorrt-cache` 根下 64 位小写十六进制命名、不属于当前已登记模型的摘要且目录 mtime 超过 TTL 的子目录，忽略其他文件与符号链接；正在创建会话的缓存目录不删；删除失败仅 stderr 告警不阻塞。用中的缓存目录（命中或新建后）会刷新 mtime。
+  - 并发：不额外加目录锁；同一 `state_dir` 已由单实例锁保证单进程，进程内副本构建由驻留锁串行；多个实例不要共用同一 `VLENY_TENSORRT_CACHE_DIR`。
+  - 可观测性：TensorRT 会话创建前后各输出一条 `dlengine:` stderr 日志（模型 `model_id`、`sha256`、精度、缓存目录、耗时 ms），由缓存目录创建前后的文件集合（名称、大小、mtime）判断本次为 `hit`（复用已有缓存）、`built`（新建或重新编译）或 `empty`（未产生缓存文件）。
 - 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`；启用 `tensorrt` feature 时，另取首个非空的 TensorRT 根目录（`VLENY_TENSORRT_HOME` → `TENSORRT_HOME`，含 `nvinfer_10.dll` 时用根目录，否则 `lib`、`lib/x64`、`bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
@@ -248,7 +253,7 @@ dlengine inspect -m /path/model.vlenym --json
 - 默认文本输出：成功时打印模型摘要（family/task/profile_version/precision/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
 - 退出码：0 校验通过；1 校验失败（stderr 或 JSON 的 `error` 给出原因）；2 参数错误。
 
-**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；`capabilities` 检查展示支持的 Profile、opset 区间与 `supported_precisions`；传入 `--model` 时复用 `inspect` 校验模型包并展示模型 `precision`。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT）目录存在，不探测 TensorRT EP 是否可加载；不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
+**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；`capabilities` 检查展示支持的 Profile、opset 区间与 `supported_precisions`；传入 `--model` 时复用 `inspect` 校验模型包并展示模型 `precision`。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT）目录存在，不探测 TensorRT EP 是否可加载；启用 `tensorrt` feature 时另以 `tensorrt_cache` 检查展示引擎缓存开关、根目录与过期 TTL（`VLENY_TENSORRT_CACHE_DIR` 为相对路径时给出 warn，其余为 ok）。不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
 
 ```bash
 dlengine doctor
@@ -338,6 +343,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_CUDNN_HOME`、`CUDNN_HOME`、`CUDNN_PATH`、`CUDNN_ROOT` | – | cuDNN 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_TENSORRT_HOME`、`TENSORRT_HOME` | – | TensorRT 根目录或含 `nvinfer_10.dll` 的 `lib` 目录（仅启用 `tensorrt` feature 的构建读取）；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
+| `VLENY_TENSORRT_CACHE` | `1`（开启） | TensorRT engine cache 开关（仅 `tensorrt` feature 构建读取）；`0` 关闭，其他取值或解析失败按开启 |
+| `VLENY_TENSORRT_CACHE_DIR` | `<state_dir>/tensorrt-cache` | TensorRT engine cache 根目录（仅 `tensorrt` feature 构建读取）；非空绝对路径时整体覆盖，实际缓存目录为 `<根目录>/<model.sha256>/`；相对路径被忽略并回退默认目录（stderr 告警一次） |
+| `VLENY_TENSORRT_CACHE_TTL_MS` | `604800000`（7 天） | 未登记模型（不再使用的摘要）的 TensorRT 缓存目录过期时间（毫秒，按目录 mtime 判定）；`0` 禁用自动清理，解析失败按 7 天（仅 `tensorrt` feature 构建读取） |
 | `VLENY_ORT_CUDA` | `13` | `just build`/`package`/`run` 默认使用的 ORT CUDA 变体，取值 `12` 或 `13` |
 | `VLENY_ORT_CACHE` | `~/.cache/dlengine/ort` | `just` 下载并校验 ORT 包的共享缓存目录 |
 
@@ -415,6 +423,10 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 - `dlengine: CUDA unavailable (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` / `dlengine: CUDA device cuda:N failed (...); model ... falling back to CPU (actual device: CPU)`：CUDA 不可用，已用 CPU 重建会话（含模型 ID、模型精度与实际设备）。
 - `dlengine: TensorRT unavailable (...); falling back to CUDA`：启用 `tensorrt` feature 后 TensorRT EP 不可用，改用纯 CUDA 会话重试；若 CUDA 也失败，回退链不变。
+- `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., engine cache ...)` / `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., no engine cache)`：TensorRT 会话创建前日志；前者含缓存目录，后者用于动态形状图或缓存关闭/目录不可创建。
+- `dlengine: TensorRT engine cache hit for model ... (sha256 ..., precision ..., engine cache ..., N ms)` / `... TensorRT engine cache built ...` / `... TensorRT engine cache empty ...`：TensorRT 会话创建后日志，判定本次复用已有缓存（`hit`）、新建/重新编译（`built`）或未产生缓存文件（`empty`），含耗时。
+- `dlengine: TensorRT session created for model ... (sha256 ..., precision ..., no engine cache, N ms)`：未启用/不适用 engine cache 的 TensorRT 会话创建耗时。
+- `dlengine: VLENY_TENSORRT_CACHE_DIR=... is not an absolute path; ignoring it; using ...` / `dlengine: cannot create TensorRT engine cache directory ...` / `dlengine: cannot remove TensorRT engine cache ...` / `dlengine: cannot delete TensorRT engine cache ...`：缓存配置与清理异常（非致命，仅告警）。
 - `dlengine: CUDA device cuda:N failed (...); trying another device`：多卡列表中该卡创建会话失败，继续尝试其余候选卡。
 - `dlengine: no CUDA device can hold model ... (precision ...); falling back to CPU (actual device: CPU)`：候选卡显存预算或空闲显存不足，回退 CPU。
 - `dlengine: cannot add replica for model ...`：并发扩容副本失败（如 OOM），已有副本继续服务。
@@ -452,13 +464,14 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 ### 环境配置
 
 - TensorRT（仅 TensorRT 版生效）：建议将解压目录或其 `lib` 目录设为 `VLENY_TENSORRT_HOME`（回退 `TENSORRT_HOME`）；未设置时依赖系统 `PATH`。
+- TensorRT engine cache（仅 TensorRT 版生效）：默认开启，缓存位于 `<state_dir>/tensorrt-cache/<model.sha256>/`，随 `VLENY_ENGINE_STATE_DIR` 一起管理；可用 `VLENY_TENSORRT_CACHE_DIR`（绝对路径）改放到独立磁盘，`VLENY_TENSORRT_CACHE=0` 关闭，`VLENY_TENSORRT_CACHE_TTL_MS` 调整未登记模型缓存的保留时间（默认 7 天，`0` 禁用清理）。缓存只保存在本机磁盘，不触发任何下载；同一缓存根目录不应被多个实例共用。
 - CUDA / cuDNN：`VLENY_CUDA_HOME`（回退 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`）与 `VLENY_CUDNN_HOME`（回退 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`）。
 - 启动时自动把上述根目录下的运行时目录前置到 `PATH`；未设置时依赖系统 `PATH`。ORT DLL 按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH` → `VLENY_ORT_DYLIB_SEARCH_PATH` → exe 同目录 → 系统路径查找，默认包无需设置。
 
 ### 包内容与回退
 
 - 包内容：`dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译）；默认版含 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`，TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（TensorRT 版共四个 DLL，均取自同一官方 ORT GPU 包 `lib/`）；`vc=1` 时两个包另含 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（取自本机 Visual Studio `VC/Redist`）。
-- 回退由引擎完成：TensorRT 会话创建失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；CUDA 会话创建或 EP 图分配核对失败则尝试其余候选卡并最终回退纯 CPU（不依赖 ONNX Runtime 自动切换）；会话预热失败使模型进入终态 `MODEL_FAILED`（`Backend`），不回退 CPU。
+- 回退由引擎完成：TensorRT 会话创建失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；engine cache 命中或新建失败时同样回退纯 CUDA，不额外清空缓存重试；CUDA 会话创建或 EP 图分配核对失败则尝试其余候选卡并最终回退 CPU（不依赖 ONNX Runtime 自动切换）；会话预热失败使模型进入终态 `MODEL_FAILED`（`Backend`），不回退 CPU。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN/TensorRT，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
 - `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 

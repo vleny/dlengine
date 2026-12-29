@@ -311,7 +311,11 @@ impl Engine {
 
     fn restore_persisted(self: &Arc<Self>) {
         let dir = self.store_dir.join("models");
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            #[cfg(feature = "tensorrt")]
+            crate::tensorrt_cache::on_restore_complete(&self.store_dir, &BTreeMap::new(), &[]);
+            return;
+        };
         // Collect complete store directories per model_id first so duplicates can be resolved
         // deterministically before any slot is built.
         struct RestoreDir {
@@ -321,6 +325,8 @@ impl Engine {
             name: String,
         }
         let mut candidates: BTreeMap<String, Vec<RestoreDir>> = BTreeMap::new();
+        #[cfg(feature = "tensorrt")]
+        let mut discarded_shas: Vec<String> = Vec::new();
         for e in rd {
             let e = match e {
                 Ok(e) => e,
@@ -393,11 +399,17 @@ impl Engine {
             // so a directory changed since the scan is preserved and diagnosed.
             dirs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
             let RestoreDir { dir: d, meta, name: keep_name, .. } = dirs.remove(0);
-            for RestoreDir { dir: loser, name: loser_name, .. } in dirs {
+            for RestoreDir { dir: loser, name: loser_name, meta, .. } in dirs {
                 eprintln!(
                     "dlengine: duplicate model store dir for model `{model_id}`: \
                      keeping `{keep_name}`, removing `{loser_name}`"
                 );
+                #[cfg(feature = "tensorrt")]
+                if let Some(sha) = meta["sha256"].as_str() {
+                    discarded_shas.push(sha.to_string());
+                }
+                #[cfg(not(feature = "tensorrt"))]
+                let _ = &meta;
                 Self::remove_owned_dir(&loser, &loser_name, &model_id);
             }
             let sha = meta["sha256"].as_str().unwrap_or("").to_string();
@@ -593,6 +605,12 @@ impl Engine {
                 verified_onnx: Mutex::new(verified),
             });
             write_lock(&self.models).insert(model_id, slot);
+        }
+        #[cfg(feature = "tensorrt")]
+        {
+            let registered: BTreeMap<String, String> =
+                read_lock(&self.models).iter().map(|(id, slot)| (id.clone(), slot.sha256.clone())).collect();
+            crate::tensorrt_cache::on_restore_complete(&self.store_dir, &registered, &discarded_shas);
         }
     }
 
@@ -1067,6 +1085,14 @@ impl Engine {
                 return Ok(make_model_response(existing));
             }
             models.insert(model_id.to_string(), slot.clone());
+        }
+        #[cfg(feature = "tensorrt")]
+        {
+            // Remove engine cache directories of a model previously registered under this
+            // `model_id` with another digest (for example after UnloadModel and re-registration).
+            let registered: BTreeMap<String, String> =
+                read_lock(&self.models).iter().map(|(id, s)| (id.clone(), s.sha256.clone())).collect();
+            crate::tensorrt_cache::on_model_registered(&self.store_dir, model_id, &sha, &registered);
         }
         drop(_reg);
         // Kick off background automatic loading/warming; LoadModel returns before warmup completes.

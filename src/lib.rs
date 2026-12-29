@@ -18,6 +18,8 @@ pub mod runtime;
 pub mod service;
 pub mod shm;
 pub mod status;
+#[cfg(feature = "tensorrt")]
+pub mod tensorrt_cache;
 pub mod vlenym;
 
 pub use proto::dl::engine::v1 as pb;

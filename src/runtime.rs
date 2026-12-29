@@ -377,7 +377,9 @@ fn build_cuda_only_session(
 }
 
 /// Build a GPU session with the TensorRT EP ahead of the CUDA EP. TensorRT handles the subgraphs
-/// it can partition and leaves the rest to CUDA; CPU stays ORT's implicit last EP.
+/// it can partition and leaves the rest to CUDA; CPU stays ORT's implicit last EP. When
+/// `cache_dir` is set (static-shape graphs with the engine cache enabled), TensorRT reuses or
+/// writes engine cache files there.
 #[cfg(feature = "tensorrt")]
 fn build_tensorrt_session(
     env: &Environment,
@@ -385,11 +387,15 @@ fn build_tensorrt_session(
     ordinal: usize,
     vram_limit: Option<u64>,
     static_shapes: bool,
+    cache_dir: Option<&Path>,
 ) -> Result<Session, String> {
-    let tensorrt = TensorRT::default()
-        .with_device_id(ordinal as i32)
-        .build()
-        .error_on_failure();
+    let mut tensorrt = TensorRT::default().with_device_id(ordinal as i32);
+    if let Some(dir) = cache_dir {
+        tensorrt = tensorrt
+            .with_engine_cache(true)
+            .with_engine_cache_path(dir.to_string_lossy().into_owned());
+    }
+    let tensorrt = tensorrt.build().error_on_failure();
     let mut builder = gpu_builder(env, static_shapes)?
         .with_execution_providers([tensorrt, cuda_provider(ordinal, vram_limit)])
         .map_err(|e| format!("Failed to initialize TensorRT/CUDA execution providers: {e}"))?;
@@ -398,20 +404,136 @@ fn build_tensorrt_session(
         .map_err(|e| format!("Failed to load model on TensorRT/CUDA:{ordinal}: {e}"))
 }
 
+/// Model identity and cache directory for TensorRT engine cache diagnostics and management.
+/// `dir` is `None` when the engine cache is disabled or the model digest is unusable; whether the
+/// cache is actually used is decided at session creation (static-shape graphs only).
+#[derive(Debug, Clone)]
+pub struct TensorRtCacheInfo {
+    pub model_id: String,
+    pub sha256: String,
+    pub precision: Precision,
+    pub dir: Option<PathBuf>,
+}
+
+/// Build a TensorRT session with the engine cache enabled and report whether the cache was hit
+/// or rebuilt, falling back to a plain CUDA session when TensorRT fails.
+#[cfg(feature = "tensorrt")]
+fn build_tensorrt_cached_session(
+    env: &Environment,
+    path: &Path,
+    ordinal: usize,
+    vram_limit: Option<u64>,
+    static_shapes: bool,
+    cache: &TensorRtCacheInfo,
+    dir: &Path,
+) -> Result<Session, String> {
+    let _in_use = crate::tensorrt_cache::mark_in_use(dir);
+    let started = std::time::Instant::now();
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!(
+            "dlengine: cannot create TensorRT engine cache directory `{}` for model `{}` (sha256 {}, precision {}): \
+             {e}; continuing without engine cache",
+            dir.display(),
+            cache.model_id,
+            cache.sha256,
+            cache.precision.as_str()
+        );
+        return match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+            Ok(session) => {
+                eprintln!(
+                    "dlengine: TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, \
+                     {} ms)",
+                    cache.model_id,
+                    cache.sha256,
+                    cache.precision.as_str(),
+                    started.elapsed().as_millis()
+                );
+                Ok(session)
+            }
+            Err(e) => {
+                eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA");
+                build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+            }
+        };
+    }
+    let before = crate::tensorrt_cache::snapshot(dir);
+    eprintln!(
+        "dlengine: creating TensorRT session for model `{}` (sha256 {}, precision {}, engine cache `{}`)",
+        cache.model_id,
+        cache.sha256,
+        cache.precision.as_str(),
+        dir.display()
+    );
+    let result = build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, Some(dir));
+    let elapsed_ms = started.elapsed().as_millis();
+    match result {
+        Ok(session) => {
+            let after = crate::tensorrt_cache::snapshot(dir);
+            let outcome = crate::tensorrt_cache::classify(&before, &after);
+            crate::tensorrt_cache::touch_dir_mtime(dir);
+            eprintln!(
+                "dlengine: TensorRT engine cache {} for model `{}` (sha256 {}, precision {}, engine cache `{}`, \
+                 {elapsed_ms} ms)",
+                outcome.as_str(),
+                cache.model_id,
+                cache.sha256,
+                cache.precision.as_str(),
+                dir.display()
+            );
+            Ok(session)
+        }
+        Err(e) => {
+            eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA");
+            build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+        }
+    }
+}
+
 fn build_cuda_session(
     env: &Environment,
     path: &Path,
     ordinal: usize,
     vram_limit: Option<u64>,
     static_shapes: bool,
+    cache: Option<&TensorRtCacheInfo>,
 ) -> Result<Session, String> {
     #[cfg(feature = "tensorrt")]
     {
-        match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes) {
-            Ok(session) => return Ok(session),
-            Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+        if let Some(cache) = cache {
+            // Only static-shape graphs use the engine cache; dynamic-shape graphs keep the
+            // current behavior (no cache, fall back to CUDA on failure).
+            if let Some(dir) = cache.dir.as_deref().filter(|_| static_shapes) {
+                return build_tensorrt_cached_session(env, path, ordinal, vram_limit, static_shapes, cache, dir);
+            }
+            eprintln!(
+                "dlengine: creating TensorRT session for model `{}` (sha256 {}, precision {}, no engine cache)",
+                cache.model_id,
+                cache.sha256,
+                cache.precision.as_str()
+            );
+            let started = std::time::Instant::now();
+            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+                Ok(session) => {
+                    eprintln!(
+                        "dlengine: TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, \
+                         {} ms)",
+                        cache.model_id,
+                        cache.sha256,
+                        cache.precision.as_str(),
+                        started.elapsed().as_millis()
+                    );
+                    return Ok(session);
+                }
+                Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+            }
+        } else {
+            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+                Ok(session) => return Ok(session),
+                Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+            }
         }
     }
+    let _ = cache;
     build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
 }
 
@@ -966,7 +1088,12 @@ pub struct Backend {
 #[derive(Debug, Clone)]
 pub enum LoadTarget {
     Cpu,
-    Cuda { ordinal: usize, vram_limit: Option<u64> },
+    Cuda {
+        ordinal: usize,
+        vram_limit: Option<u64>,
+        /// TensorRT engine cache identity/directory for this model, if any.
+        cache: Option<TensorRtCacheInfo>,
+    },
 }
 
 /// Raw graph outputs as `(name, value)` in graph output order. The values stay owned by the
@@ -999,8 +1126,9 @@ impl Backend {
         let env = environment().map_err(|msg| (true, msg))?;
         match target {
             LoadTarget::Cpu => Self::load_cpu(&env, path, static_shapes).map_err(|msg| (true, msg)),
-            LoadTarget::Cuda { ordinal, vram_limit } => {
-                Self::load_cuda(&env, path, *ordinal, *vram_limit, static_shapes).map_err(|msg| (true, msg))
+            LoadTarget::Cuda { ordinal, vram_limit, cache } => {
+                Self::load_cuda(&env, path, *ordinal, *vram_limit, static_shapes, cache.as_ref())
+                    .map_err(|msg| (true, msg))
             }
         }
     }
@@ -1011,8 +1139,9 @@ impl Backend {
         ordinal: usize,
         vram_limit: Option<u64>,
         static_shapes: bool,
+        cache: Option<&TensorRtCacheInfo>,
     ) -> Result<Self, String> {
-        let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes)?;
+        let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes, cache)?;
         if !session_uses_gpu_ep(&session)? {
             return Err(missing_gpu_ep_message().to_string());
         }
