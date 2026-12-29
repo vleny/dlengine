@@ -113,6 +113,7 @@ just build
 - **副本等待队列**：无空闲副本时请求按优先级排队——临近 gRPC deadline 的请求优先（EDF，按截止时间从早到晚），无 deadline 的请求按到达顺序（FIFO）排在后面；等待超过 1 秒的请求提升为最高优先级（同类 FIFO），避免被持续到来的紧急请求饿死。仅队列头部的请求可认领空闲副本或触发扩容；`InferTiming.wait_ns` 仍为从请求开始到取得副本的等待时间。
 - **会话副本池**：同一模型默认最多 2 个会话副本（`VLENY_MODEL_REPLICAS`）；有并发请求且无空闲副本时懒扩容一个副本（受副本数与显存预算约束）。扩容失败（如 OOM）时保留已有副本继续服务并记录告警，请求等待空闲副本；失败后按指数退避（1s、2s、4s…上限 30s）再重试扩容，成功后清零。非主副本空闲达到 `VLENY_REPLICA_IDLE_TTL_MS`（默认 60s，0 表示禁用）后自动释放并扣减显存计数，主副本始终保留，后续请求按需重建；CPU 模型同样支持副本池。会话副本各自持有独立 ONNX Runtime 会话，同一会话不并发执行 `Run`。单次 `Run` 成功（单图、单请求单批或跨请求合批）后先退出 scratch 临界区并释放推理输入预算许可，再交还副本供下一请求执行；本请求的 CPU 后处理继续读取已分离的 ONNX Runtime 输出，同时持有副本会话引用直至输出与后处理结束。每个副本最多允许一批已分离输出，无可用槽位时或多次 `Run` 路径（分窗、逐项推理）仍在请求期间持有副本；请求的 `SlotLease`、shm 租约与原始输入均保持到响应完成。推理阶段发生 panic 的副本会被标记为不可用并在请求结束后丢弃（若仍有已分离输出在解码，显存计数扣减与设备同步延后到后端会话实际销毁；若为最后一个副本则模型回到 `IDLE`，下次请求重建），后续请求不再复用该会话。
 - **恢复**：重启后从状态目录恢复：正常模型为 `IDLE`，收到请求时按需加载；终态错误持久化并保持 `ERROR` 直到 `UnloadModel`（模型精度 `precision` 在登记时固化并持久化，终态模型同样保留）；持久化副本损坏恢复为 `ERROR`（`PACKAGE`）。
+- **模型级自愈**：默认关闭（协议要求终态错误保持到 `UnloadModel`）；`VLENY_MODEL_SELF_HEAL=1` 时，仅对 `Backend` 类终态失败（会话创建或预热等确定性后端失败；`Package` 类不重试）在后台自动重载，由服务器启动的后台任务在退避到期时触发：单个模型最多自动重载 `VLENY_MODEL_SELF_HEAL_MAX_RETRIES` 次（默认 `1`，`0` 表示不重试），每次失败按指数退避 `1s`、`2s`、`4s`…上限 `60s`，成功回到 `READY` 后重置计数并清除持久化的 `state_error`（重启后按正常模型恢复），耗尽上限后保持终态 `MODEL_FAILED` 等待人工处理并保留持久化的终态标记。退避期间推理请求仍按协议返回 `MODEL_FAILED`，不影响自动重试计划；`UnloadModel` 清除重试计划与计数，关停期间不再启动新的自愈尝试。
 - `MODEL_STATE_WARMING`：主会话副本加载完成、warmup 执行期间处于该状态（`GetSystemInfo` 可见，并按单副本计入显存占用），warmup 完成后转为 `READY`。
 
 ## 推理
@@ -330,6 +331,8 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_INFERENCE_BUDGET_BYTES` | `1073741824`（1 GiB） | 并发推理输入张量缓冲的进程级预算（字节）；超限时请求排队等待，等待受取消、`grpc-timeout` 与关停宽限约束；单次缓冲申请（分窗时为最大窗口）超过预算返回 `ENGINE_UNAVAILABLE`；`0` 表示不限，解析失败按 1 GiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_DECODE_BUDGET_BYTES` | `536870912`（512 MiB） | 图像解码缓冲的进程级预算（字节）；解码像素在排队、合批期间仍占用额度，释放后归还。超限时解码立即返回 `PAYLOAD_TOO_LARGE`；`0` 表示不限，解析失败按 512 MiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_BATCH_MAX_ITEMS` | `64` | 跨请求动态合批时单批合并的最大项数；`0` 禁用跨请求合批，解析失败按 64；进程启动时（创建引擎时）解析并缓存 |
+| `VLENY_MODEL_SELF_HEAL` | `0` | 设为 `1` 开启模型级自愈（`Backend` 类终态失败后后台自动重载）；未设或其它值按关闭；进程启动时（创建引擎时）解析并缓存 |
+| `VLENY_MODEL_SELF_HEAL_MAX_RETRIES` | `1` | 单个模型最多自动重载次数；`0` 表示不重试，解析失败按 1；进程启动时（创建引擎时）解析并缓存 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
@@ -419,6 +422,10 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 - `dlengine: discarded unhealthy replica for model ...`：推理 panic 后丢弃不可用副本并重建。
 - `dlengine: cross-request batch for model ...`：跨请求动态合批执行，含模型、合并的请求数与项数。
 - `dlengine: recovered poisoned mutex ...` / `dlengine: recovered poisoned rwlock ...` / `dlengine: recovered poisoned residency lock`：panic 导致锁中毒，已记录并恢复。
+- `dlengine: model <model_id> entered terminal backend error (...); self-heal will try reload N of M in D ms`：已开启自愈，模型进入 `Backend` 终态错误，将在 D 毫秒后进行第 N 次自动重载（共 M 次）。
+- `dlengine: model <model_id> self-heal attempt N of M failed: ...; next retry N+1 of M in D ms`：第 N 次自动重载失败，D 毫秒后重试（指数退避，上限 60s）。
+- `dlengine: model <model_id> self-heal succeeded after N attempt(s) (state READY)`：自动重载成功，模型回到 `READY`，持久化终态错误已清除。
+- `dlengine: model <model_id> self-heal exhausted after N attempt(s): ...; giving up (terminal MODEL_FAILED)`：自动重载次数耗尽，模型保持终态 `MODEL_FAILED` 等待人工处理。
 - `dlengine: another dlengine instance is already using state directory ...` / `... already using endpoint ...`：单实例锁被占用（exit 1），消息含现有实例的 pid、端点路径与监听地址。
 - `Failed to load ONNX Runtime from \`{path}\`: ...`：ORT 动态库缺失或不可加载，出现在模型失败原因中（`MODEL_FAILED`）。
 - `model.sha256 mismatch on load`：持久化副本被改动，模型进入终态错误。
