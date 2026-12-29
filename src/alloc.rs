@@ -64,7 +64,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(p) => {
-            eprintln!("dlengine: recovered poisoned mutex `{}`", std::any::type_name::<T>());
+            tracing::warn!(
+                lock = "mutex",
+                type_name = std::any::type_name::<T>(),
+                "recovered poisoned mutex `{}`",
+                std::any::type_name::<T>()
+            );
             p.into_inner()
         }
     }

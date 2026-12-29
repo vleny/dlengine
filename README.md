@@ -348,6 +348,8 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_TENSORRT_CACHE_TTL_MS` | `604800000`（7 天） | 未登记模型（不再使用的摘要）的 TensorRT 缓存目录过期时间（毫秒，按目录 mtime 判定）；`0` 禁用自动清理，解析失败按 7 天（仅 `tensorrt` feature 构建读取） |
 | `VLENY_ORT_CUDA` | `13` | `just build`/`package`/`run` 默认使用的 ORT CUDA 变体，取值 `12` 或 `13` |
 | `VLENY_ORT_CACHE` | `~/.cache/dlengine/ort` | `just` 下载并校验 ORT 包的共享缓存目录 |
+| `VLENY_LOG_FORMAT` | 未设置（文本） | 仅 server 进程运行日志生效；精确值 `json` 时每行输出一个 JSON 对象，未设置、空串或其他值按文本 `dlengine: <message>` 输出；子命令与 exit 2 参数错误始终为纯文本 |
+| `VLENY_RUST_LOG`、`RUST_LOG` | `dlengine=info` | 运行日志级别/过滤（tracing `EnvFilter` 语法）；`VLENY_RUST_LOG` 非空优先，其次 `RUST_LOG`，均为空时用默认 `dlengine=info`；非法指令被忽略并在 stderr 提示 |
 
 ### 网络与访问边界
 
@@ -441,6 +443,20 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 - `dlengine: another dlengine instance is already using state directory ...` / `... already using endpoint ...`：单实例锁被占用（exit 1），消息含现有实例的 pid、端点路径与监听地址。
 - `Failed to load ONNX Runtime from \`{path}\`: ...`：ORT 动态库缺失或不可加载，出现在模型失败原因中（`MODEL_FAILED`）。
 - `model.sha256 mismatch on load`：持久化副本被改动，模型进入终态错误。
+
+### 日志
+
+- 默认（未设置 `VLENY_LOG_FORMAT` 或取值非 `json`）输出保持不变：每行 `dlengine: <message>`，与旧有 stderr 文本逐字一致；结构化字段值不另列在文本中（消息文本已包含关键信息）。`VLENY_LOG_FORMAT=json` 时每行一个 JSON 对象（stderr），外层固定字段为 `timestamp`（UTC RFC3339，微秒精度）、`level`（`INFO`/`WARN`/`ERROR`）、`fields`、`target`；消息位于 `fields.message`，其余结构化字段同层。不适用字段省略；耗时字段为 JSON 数字（纳秒），`outcome`/`error_code` 等为字符串。
+- 过滤器：`VLENY_RUST_LOG` 非空时优先于 `RUST_LOG`，两者皆为空时默认 `dlengine=info`；显式设置后替换默认过滤器（例如 `RUST_LOG=dlengine=debug` 或 `RUST_LOG=warn`）。非法指令被忽略并在 stderr 输出提示；运行时只监听本机回环地址，不新增任何端点。
+- 推理事件：每个被接受的推理请求（`Infer`、`InferStream`、`Submit`/`Collect`）只输出一条终止事件，target 为 `dlengine::inference`。成功（`INFO`，`outcome="ok"`）带 `model_id`、`request_id`、`wait_ns`、`preprocess_ns`、`infer_ns`、`postprocess_ns`、`total_ns`；失败（`WARN`，`outcome="error"`）带 `model_id`、`request_id`、`error_code`（无引擎错误码时省略）；panic（`ERROR`，target 为 `dlengine::panic`）带 `model_id`、`request_id`、`stage`、`outcome="panic"`、`error_code="ENGINE_UNAVAILABLE"`，同一请求不再重复输出终止失败事件。`Infer`/`InferStream` 中模型未登记、空或重复 `request_id`、并发容量不足等拒绝也各输出一条失败事件；`Submit` 在受理前的校验错误与幂等重复提交不记录。
+- 系统事件：模型生命周期 target 为 `dlengine::model`（登记、恢复、加载成功/失败、淘汰、卸载、自愈计划/尝试/成功/耗尽），副本扩容为 `dlengine::replica`，TensorRT 会话创建与 engine cache 判定（`dlengine::runtime`）及缓存清理异常（`dlengine::tensorrt_cache`）同样结构化；既有告警（CUDA/TensorRT 回退、副本扩容失败、锁中毒等）保留原消息文本并附带字段（如 `model_id`、`precision`、`device`、`device_ordinal`、`is_cuda`、`replicas`、`replicas_remaining`、`vram_bytes`、`error`、`sha256`、`retry_ms`、`stage`、`lock`、`type_name`、`reason`、`tensorrt_error`、`driver_error`、`requests`、`items`、`address`、`endpoint`、`engine_cache`、`cache_outcome`、`cache_dir`、`elapsed_ms`、`attempt`、`max_attempts`、`next_attempt`、`attempts` 等，按事件适用）。
+- 示例（成功推理，JSON 模式）：
+
+```json
+{"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","fields":{"message":"inference completed for model `det` (request `req-1`): total_ns=41234567 wait_ns=0 preprocess_ns=1200000 infer_ns=39500000 postprocess_ns=534567","model_id":"det","request_id":"req-1","outcome":"ok","wait_ns":0,"preprocess_ns":1200000,"infer_ns":39500000,"postprocess_ns":534567,"total_ns":41234567},"target":"dlengine::inference"}
+```
+
+- 子命令（`predict`、`inspect`、`doctor`、`status`、`pack`）与 exit 2 参数/端点路径错误仍使用纯文本 stderr 输出；`predict` 不初始化日志订阅器，引擎内部日志不输出到 stderr。server 启动时初始化订阅器，重复调用不会 panic；库函数在未安装订阅器时不输出也不 panic。
 
 ## 部署（Windows）
 

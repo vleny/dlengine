@@ -160,7 +160,7 @@ fn batch_stage<T>(model_id: &str, request_id: &str, stage: u8, f: impl FnOnce() 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage_guard(model_id, request_id, stage, f)))
         .unwrap_or_else(|_| {
             let message = if stage == STAGE_PREPROCESS { "preprocessing panicked" } else { "postprocessing panicked" };
-            Err(CErr::new(Code::EngineUnavailable, message))
+            Err(CErr::new(Code::EngineUnavailable, message).mark_panic_logged())
         });
     Timed { start, end: Instant::now(), result }
 }
@@ -1144,8 +1144,11 @@ impl Engine {
         }
         if active.len() > 1 {
             self.batch_executions.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
-                "dlengine: cross-request batch for model `{}`: {} requests, {} items",
+            tracing::info!(
+                model_id = %slot.model_id,
+                requests = active.len(),
+                items = total_items,
+                "cross-request batch for model `{}`: {} requests, {} items",
                 slot.model_id,
                 active.len(),
                 total_items
@@ -1153,17 +1156,42 @@ impl Engine {
         }
 
         let leader_rid = delivery.leader_entry.request_id.clone();
+        // Attribute a panic during the shared Run to the first member still waiting for its
+        // terminal result; the leader may already have failed during preprocessing.
+        let panic_rid = delivery
+            .members
+            .iter()
+            .find(|m| !m.delivered)
+            .map(|m| m.entry.request_id.clone())
+            .unwrap_or_else(|| leader_rid.clone());
         let t0 = Instant::now();
         let outs = match run_session::<T>(
             guard,
             slot,
-            &leader_rid,
+            &panic_rid,
             &buf[..total_items * per],
             &[total_items, 3, target_h as usize, target_w as usize],
         ) {
             Ok(outs) => outs,
             Err(e) => {
-                delivery.deliver_all_err(&e);
+                // The panic event names only `panic_rid`; every other member still gets its own
+                // terminal failure event instead of being suppressed as already logged.
+                let panicked = e.panic_logged();
+                let targets: Vec<(usize, bool)> = delivery
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| !m.delivered)
+                    .map(|(i, m)| (i, m.entry.request_id != panic_rid))
+                    .collect();
+                for (i, other) in targets {
+                    let member_err = if panicked && other {
+                        e.clone().clear_panic_logged()
+                    } else {
+                        e.clone()
+                    };
+                    delivery.deliver(i, Err(member_err));
+                }
                 return BatchStageOutcome::Finished(wait_entry_result(&delivery.leader_entry));
             }
         };

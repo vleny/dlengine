@@ -102,7 +102,7 @@ pub fn execute_prepared(
                 Ok(r) => r,
                 Err(payload) => {
                     log_request_panic(&lease.slot().model_id, request_id, payload.as_ref());
-                    Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+                    Err(CErr::new(Code::EngineUnavailable, "inference panicked").mark_panic_logged())
                 }
             }
         }
@@ -825,7 +825,7 @@ pub(crate) fn run_session<T: RunElem>(
             }
             log_panic(&slot.model_id, request_id, stage_name(STAGE_INFER), panic_payload_message(payload.as_ref()));
             STAGE_PANIC_LOGGED.with(|f| f.set(true));
-            Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked").mark_panic_logged())
         }
     }
 }
