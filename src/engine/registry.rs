@@ -269,15 +269,15 @@ impl Engine {
             return;
         };
         if !meta.file_type().is_dir() {
-            eprintln!("dlengine: ignoring hidden entry `{fname}`: not a directory");
+            tracing::warn!("ignoring hidden entry `{fname}`: not a directory");
             return;
         }
         if !is_engine_temp_dir_name(fname) || !looks_like_engine_dir(d) {
-            eprintln!("dlengine: ignoring hidden directory `{fname}`: not an engine staging directory");
+            tracing::warn!("ignoring hidden directory `{fname}`: not an engine staging directory");
             return;
         }
         if let Err(err) = std::fs::remove_dir_all(d) {
-            eprintln!("dlengine: cannot remove leftover engine staging dir `{fname}`: {err}");
+            tracing::warn!("cannot remove leftover engine staging dir `{fname}`: {err}");
         }
     }
 
@@ -289,23 +289,23 @@ impl Engine {
             return;
         };
         if !sym.file_type().is_dir() {
-            eprintln!("dlengine: ignoring model store entry `{fname}`: not a directory");
+            tracing::warn!("ignoring model store entry `{fname}`: not a directory");
             return;
         }
         let owns = is_engine_temp_dir_name(fname)
             || (!model_id.is_empty() && is_engine_store_dir_name_for(fname, model_id));
         if !owns {
-            eprintln!("dlengine: ignoring model store dir `{fname}`: directory name is not owned by this engine");
+            tracing::warn!("ignoring model store dir `{fname}`: directory name is not owned by this engine");
             return;
         }
         if !looks_like_engine_dir(d) {
-            eprintln!(
-                "dlengine: ignoring model store dir `{fname}`: contains entries not managed by this engine or cannot be inspected"
+            tracing::warn!(
+                "ignoring model store dir `{fname}`: contains entries not managed by this engine or cannot be inspected"
             );
             return;
         }
         if let Err(err) = std::fs::remove_dir_all(d) {
-            eprintln!("dlengine: cannot remove model store dir `{fname}`: {err}");
+            tracing::warn!("cannot remove model store dir `{fname}`: {err}");
         }
     }
 
@@ -331,7 +331,7 @@ impl Engine {
             let e = match e {
                 Ok(e) => e,
                 Err(err) => {
-                    eprintln!("dlengine: cannot read model store entry: {err}");
+                    tracing::warn!("cannot read model store entry: {err}");
                     continue;
                 }
             };
@@ -348,7 +348,7 @@ impl Engine {
             // Only real directories: never follow symlinks into unrelated locations.
             let Ok(sym) = std::fs::symlink_metadata(&d) else { continue };
             if sym.file_type().is_symlink() {
-                eprintln!("dlengine: ignoring model store entry `{fname}`: symbolic link");
+                tracing::warn!("ignoring model store entry `{fname}`: symbolic link");
                 continue;
             }
             if !sym.file_type().is_dir() {
@@ -356,10 +356,10 @@ impl Engine {
             }
             let meta_path = d.join("meta.json");
             let incomplete = |reason: &str| {
-                eprintln!("dlengine: ignoring model store dir `{fname}`: {reason}");
+                tracing::warn!("ignoring model store dir `{fname}`: {reason}");
                 if is_engine_store_dir_name(&fname) && looks_like_engine_dir(&d) {
                     if let Err(err) = std::fs::remove_dir_all(&d) {
-                        eprintln!("dlengine: cannot remove incomplete model store dir `{fname}`: {err}");
+                        tracing::warn!("cannot remove incomplete model store dir `{fname}`: {err}");
                     }
                 }
             };
@@ -400,8 +400,8 @@ impl Engine {
             dirs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.name.cmp(&a.name)));
             let RestoreDir { dir: d, meta, name: keep_name, .. } = dirs.remove(0);
             for RestoreDir { dir: loser, name: loser_name, meta, .. } in dirs {
-                eprintln!(
-                    "dlengine: duplicate model store dir for model `{model_id}`: \
+                tracing::warn!(
+                    "duplicate model store dir for model `{model_id}`: \
                      keeping `{keep_name}`, removing `{loser_name}`"
                 );
                 #[cfg(feature = "tensorrt")]
@@ -604,6 +604,13 @@ impl Engine {
                 needs_cleanup: AtomicBool::new(false),
                 verified_onnx: Mutex::new(verified),
             });
+            tracing::info!(
+                target: "dlengine::model",
+                model_id = %model_id,
+                precision = slot.precision.as_str(),
+                "restored persisted model `{}`",
+                model_id
+            );
             write_lock(&self.models).insert(model_id, slot);
         }
         #[cfg(feature = "tensorrt")]
@@ -823,6 +830,12 @@ impl Engine {
             // The persisted registration marker is already gone, so a restart cannot resurrect
             // the unloaded model even while in-flight leases still hold the private ONNX copy.
             // The directory itself is deleted once the last lease is released.
+            tracing::info!(
+                target: "dlengine::model",
+                model_id = %slot.model_id,
+                "model `{}` unloaded",
+                slot.model_id
+            );
             slot.notify_waiters();
             self.cleanup_unloaded_if_idle(&slot);
         }
@@ -844,36 +857,36 @@ impl Engine {
             Err(_) => return,
         };
         if !meta.file_type().is_dir() {
-            eprintln!("dlengine: not removing unloaded model store dir `{name}`: not a directory");
+            tracing::warn!("not removing unloaded model store dir `{name}`: not a directory");
             return;
         }
         match std::fs::symlink_metadata(dir.join("meta.json")) {
             Ok(_) => {
-                eprintln!(
-                    "dlengine: not removing unloaded model store dir `{name}` for model `{}`: contains registration metadata",
+                tracing::warn!(
+                    "not removing unloaded model store dir `{name}` for model `{}`: contains registration metadata",
                     slot.model_id
                 );
                 return;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!(
-                    "dlengine: cannot inspect unloaded model store dir `{name}` for model `{}`: {e}",
+                tracing::warn!(
+                    "cannot inspect unloaded model store dir `{name}` for model `{}`: {e}",
                     slot.model_id
                 );
                 return;
             }
         }
         if !is_engine_store_dir_name_for(&name, &slot.model_id) || !looks_like_engine_dir(dir) {
-            eprintln!(
-                "dlengine: not removing unloaded model store dir `{name}` for model `{}`: not recognized as engine-owned",
+            tracing::warn!(
+                "not removing unloaded model store dir `{name}` for model `{}`: not recognized as engine-owned",
                 slot.model_id
             );
             return;
         }
         if let Err(err) = std::fs::remove_dir_all(dir) {
-            eprintln!(
-                "dlengine: cannot remove unloaded model store dir `{name}` for model `{}`: {err}",
+            tracing::warn!(
+                "cannot remove unloaded model store dir `{name}` for model `{}`: {err}",
                 slot.model_id
             );
         }
@@ -1095,6 +1108,16 @@ impl Engine {
             crate::tensorrt_cache::on_model_registered(&self.store_dir, model_id, &sha, &registered);
         }
         drop(_reg);
+        tracing::info!(
+            target: "dlengine::model",
+            model_id = %model_id,
+            sha256 = %sha,
+            precision = slot.precision.as_str(),
+            "model `{}` registered (sha256 {}, precision {})",
+            model_id,
+            sha,
+            slot.precision.as_str()
+        );
         // Kick off background automatic loading/warming; LoadModel returns before warmup completes.
         if !self.is_shutting_down() {
             let engine = self.clone();

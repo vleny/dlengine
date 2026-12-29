@@ -271,6 +271,7 @@ fn main() {
         Some(Command::Pack(args)) => std::process::exit(dlengine::pack::run(args.as_ref())),
         None => {}
     }
+    dlengine::logging::init();
     let endpoint_path = match cli.endpoint.clone() {
         Some(p) => p,
         None => match resolve_endpoint_path() {
@@ -291,7 +292,7 @@ fn main() {
     let _instance_lock = match dlengine::instance::acquire(&engine::default_store_dir(), &endpoint_path) {
         Ok(lock) => lock,
         Err(e) => {
-            eprintln!("dlengine: {e}");
+            tracing::error!("{e}");
             std::process::exit(1);
         }
     };
@@ -301,7 +302,7 @@ fn main() {
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("dlengine: cannot start async runtime: {e}");
+            tracing::error!("cannot start async runtime: {e}");
             std::process::exit(1);
         }
     };
@@ -318,24 +319,24 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     // Same-machine only: refuse non-loopback before binding so no listening socket is ever
     // opened on a non-loopback address, even briefly.
     if !is_exact_loopback(ip) {
-        eprintln!("dlengine: refusing to listen on non-loopback address {addr}");
+        tracing::error!("refusing to listen on non-loopback address {addr}");
         std::process::exit(1);
     }
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("dlengine: cannot bind {addr}: {e}");
+            tracing::error!("cannot bind {addr}: {e}");
             std::process::exit(1);
         }
     };
     let local_addr = listener.local_addr().unwrap_or(addr);
     // Defensive re-check on the actual bound address.
     if !is_exact_loopback(local_addr.ip()) {
-        eprintln!("dlengine: refusing to listen on non-loopback address {local_addr}");
+        tracing::error!("refusing to listen on non-loopback address {local_addr}");
         std::process::exit(1);
     }
     if let Err(e) = publish_endpoint(&endpoint_path, local_addr) {
-        eprintln!("dlengine: cannot publish endpoint descriptor `{}`: {e}", endpoint_path.display());
+        tracing::error!("cannot publish endpoint descriptor `{}`: {e}", endpoint_path.display());
         std::process::exit(1);
     }
     let engine = Engine::new_with_device(cli.device.clone());
@@ -422,7 +423,12 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     });
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
+    tracing::info!(
+        address = %local_addr,
+        endpoint = %endpoint_path.display(),
+        "listening on {local_addr}, endpoint {}",
+        endpoint_path.display()
+    );
     let (stop_accepting, stopped) = tokio::sync::oneshot::channel();
     let server = tonic::transport::Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
@@ -443,7 +449,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         tokio::select! {
             result = &mut server => result,
             _ = wait_for_shutdown_signal() => {
-                eprintln!("dlengine: shutting down");
+                tracing::info!("shutting down");
                 let _ = reclaim_stop.send(true);
                 let _ = self_heal_stop.send(true);
                 engine.begin_shutdown();
@@ -452,7 +458,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
                 match tokio::time::timeout_at(deadline.into(), &mut server).await {
                     Ok(result) => result,
                     Err(_) => {
-                        eprintln!("dlengine: shutdown deadline reached while draining gRPC connections");
+                        tracing::warn!("shutdown deadline reached while draining gRPC connections");
                         Ok(())
                     }
                 }
@@ -473,7 +479,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     let _ = engine.wait_work_idle(remaining).await;
     remove_endpoint(&endpoint_path, local_addr);
     if let Err(e) = result {
-        eprintln!("dlengine: server error: {e}");
+        tracing::error!("server error: {e}");
         std::process::exit(1);
     }
 }

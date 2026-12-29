@@ -94,7 +94,11 @@ fn effective_root_warn(store_dir: &Path) -> PathBuf {
     let (root, warning) = root_and_warning(store_dir);
     if let Some(message) = warning {
         if !WARNED_CACHE_DIR.swap(true, Ordering::Relaxed) {
-            eprintln!("dlengine: {message}; using `{}`", root.display());
+            tracing::warn!(
+                cache_dir = %root.display(),
+                "{message}; using `{}`",
+                root.display()
+            );
         }
     }
     root
@@ -251,12 +255,22 @@ fn remove_cache_dir(root: &Path, path: &Path) {
             return;
         }
         if let Err(e) = std::fs::rename(path, &trash) {
-            eprintln!("dlengine: cannot remove TensorRT engine cache `{}`: {e}", path.display());
+            tracing::warn!(
+                cache_dir = %path.display(),
+                error = %e,
+                "cannot remove TensorRT engine cache `{}`: {e}",
+                path.display()
+            );
             return;
         }
     }
     if let Err(e) = std::fs::remove_dir_all(&trash) {
-        eprintln!("dlengine: cannot delete TensorRT engine cache `{}`: {e}", trash.display());
+        tracing::warn!(
+            cache_dir = %trash.display(),
+            error = %e,
+            "cannot delete TensorRT engine cache `{}`: {e}",
+            trash.display()
+        );
     }
 }
 
@@ -300,7 +314,12 @@ fn write_owners(root: &Path, owners: &Owners) {
         Err(_) => return,
     };
     if let Err(e) = std::fs::create_dir_all(root) {
-        eprintln!("dlengine: cannot create TensorRT engine cache directory `{}`: {e}", root.display());
+        tracing::warn!(
+            cache_dir = %root.display(),
+            error = %e,
+            "cannot create TensorRT engine cache directory `{}`: {e}",
+            root.display()
+        );
         return;
     }
     let tmp = root.join(format!(
@@ -310,7 +329,12 @@ fn write_owners(root: &Path, owners: &Owners) {
     ));
     if let Err(e) = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, &path)) {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!("dlengine: cannot write TensorRT engine cache metadata `{}`: {e}", path.display());
+        tracing::warn!(
+            cache_meta = %path.display(),
+            error = %e,
+            "cannot write TensorRT engine cache metadata `{}`: {e}",
+            path.display()
+        );
     }
 }
 

@@ -70,14 +70,28 @@ pub struct CErr {
     pub message: String,
     pub field_path: Option<String>,
     pub item_index: Option<u32>,
+    /// True when the panic behind this error already emitted its `dlengine::panic` event, so
+    /// the terminal inference log does not emit a second event for the same request.
+    panic_logged: bool,
 }
 
 impl CErr {
     pub fn new(code: Code, msg: impl Into<String>) -> Self {
-        Self { code, message: msg.into(), field_path: None, item_index: None }
+        Self { code, message: msg.into(), field_path: None, item_index: None, panic_logged: false }
     }
     pub fn path(code: Code, field: impl Into<String>, msg: impl Into<String>) -> Self {
-        Self { code, message: msg.into(), field_path: Some(field.into()), item_index: None }
+        Self { code, message: msg.into(), field_path: Some(field.into()), item_index: None, panic_logged: false }
+    }
+    pub(crate) fn mark_panic_logged(mut self) -> Self {
+        self.panic_logged = true;
+        self
+    }
+    pub(crate) fn clear_panic_logged(mut self) -> Self {
+        self.panic_logged = false;
+        self
+    }
+    pub(crate) fn panic_logged(&self) -> bool {
+        self.panic_logged
     }
     pub fn with_item(mut self, idx: u32) -> Self {
         self.item_index = Some(idx);

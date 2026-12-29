@@ -128,7 +128,12 @@ pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.lock() {
         Ok(g) => g,
         Err(p) => {
-            eprintln!("dlengine: recovered poisoned mutex `{}`", std::any::type_name::<T>());
+            tracing::warn!(
+                lock = "mutex",
+                type_name = std::any::type_name::<T>(),
+                "recovered poisoned mutex `{}`",
+                std::any::type_name::<T>()
+            );
             p.into_inner()
         }
     }
@@ -139,7 +144,12 @@ pub fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     match m.read() {
         Ok(g) => g,
         Err(p) => {
-            eprintln!("dlengine: recovered poisoned rwlock `{}` (read)", std::any::type_name::<T>());
+            tracing::warn!(
+                lock = "rwlock_read",
+                type_name = std::any::type_name::<T>(),
+                "recovered poisoned rwlock `{}` (read)",
+                std::any::type_name::<T>()
+            );
             p.into_inner()
         }
     }
@@ -150,7 +160,12 @@ pub fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     match m.write() {
         Ok(g) => g,
         Err(p) => {
-            eprintln!("dlengine: recovered poisoned rwlock `{}` (write)", std::any::type_name::<T>());
+            tracing::warn!(
+                lock = "rwlock_write",
+                type_name = std::any::type_name::<T>(),
+                "recovered poisoned rwlock `{}` (write)",
+                std::any::type_name::<T>()
+            );
             p.into_inner()
         }
     }
@@ -169,7 +184,15 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &st
 
 /// Log a panic with the model, request and pipeline stage so failures are searchable.
 pub(crate) fn log_panic(model_id: &str, request_id: &str, stage: &str, message: &str) {
-    eprintln!("dlengine: panic during {stage} for model `{model_id}` (request `{request_id}`): {message}");
+    tracing::error!(
+        target: "dlengine::panic",
+        model_id = (!model_id.is_empty()).then_some(model_id),
+        request_id = (!request_id.is_empty()).then_some(request_id),
+        stage,
+        outcome = "panic",
+        error_code = "ENGINE_UNAVAILABLE",
+        "panic during {stage} for model `{model_id}` (request `{request_id}`): {message}"
+    );
 }
 
 pub(super) const STAGE_PREPROCESS: u8 = 0;

@@ -10,6 +10,7 @@ pub mod geom;
 pub mod imaging;
 pub mod inspect;
 pub mod instance;
+pub mod logging;
 pub mod manifest;
 pub mod onnx_check;
 pub mod pack;

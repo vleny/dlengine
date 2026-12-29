@@ -430,8 +430,13 @@ fn build_tensorrt_cached_session(
     let _in_use = crate::tensorrt_cache::mark_in_use(dir);
     let started = std::time::Instant::now();
     if let Err(e) = std::fs::create_dir_all(dir) {
-        eprintln!(
-            "dlengine: cannot create TensorRT engine cache directory `{}` for model `{}` (sha256 {}, precision {}): \
+        tracing::warn!(
+            model_id = %cache.model_id,
+            sha256 = %cache.sha256,
+            precision = cache.precision.as_str(),
+            cache_dir = %dir.display(),
+            error = %e,
+            "cannot create TensorRT engine cache directory `{}` for model `{}` (sha256 {}, precision {}): \
              {e}; continuing without engine cache",
             dir.display(),
             cache.model_id,
@@ -440,50 +445,73 @@ fn build_tensorrt_cached_session(
         );
         return match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
             Ok(session) => {
-                eprintln!(
-                    "dlengine: TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, \
-                     {} ms)",
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    model_id = %cache.model_id,
+                    sha256 = %cache.sha256,
+                    precision = cache.precision.as_str(),
+                    engine_cache = false,
+                    elapsed_ms,
+                    "TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, {} ms)",
                     cache.model_id,
                     cache.sha256,
                     cache.precision.as_str(),
-                    started.elapsed().as_millis()
+                    elapsed_ms
                 );
                 Ok(session)
             }
             Err(e) => {
-                eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA");
+                tracing::warn!(
+                    tensorrt_error = %e,
+                    "TensorRT unavailable ({e}); falling back to CUDA"
+                );
                 build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
             }
         };
     }
     let before = crate::tensorrt_cache::snapshot(dir);
-    eprintln!(
-        "dlengine: creating TensorRT session for model `{}` (sha256 {}, precision {}, engine cache `{}`)",
+    tracing::info!(
+        model_id = %cache.model_id,
+        sha256 = %cache.sha256,
+        precision = cache.precision.as_str(),
+        engine_cache = true,
+        cache_dir = %dir.display(),
+        "creating TensorRT session for model `{}` (sha256 {}, precision {}, engine cache `{}`)",
         cache.model_id,
         cache.sha256,
         cache.precision.as_str(),
         dir.display()
     );
     let result = build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, Some(dir));
-    let elapsed_ms = started.elapsed().as_millis();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(session) => {
             let after = crate::tensorrt_cache::snapshot(dir);
             let outcome = crate::tensorrt_cache::classify(&before, &after);
             crate::tensorrt_cache::touch_dir_mtime(dir);
-            eprintln!(
-                "dlengine: TensorRT engine cache {} for model `{}` (sha256 {}, precision {}, engine cache `{}`, \
-                 {elapsed_ms} ms)",
+            tracing::info!(
+                model_id = %cache.model_id,
+                sha256 = %cache.sha256,
+                precision = cache.precision.as_str(),
+                engine_cache = true,
+                cache_outcome = outcome.as_str(),
+                cache_dir = %dir.display(),
+                elapsed_ms,
+                "TensorRT engine cache {} for model `{}` (sha256 {}, precision {}, engine cache `{}`, {} ms)",
                 outcome.as_str(),
                 cache.model_id,
                 cache.sha256,
                 cache.precision.as_str(),
-                dir.display()
+                dir.display(),
+                elapsed_ms
             );
             Ok(session)
         }
         Err(e) => {
-            eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA");
+            tracing::warn!(
+                tensorrt_error = %e,
+                "TensorRT unavailable ({e}); falling back to CUDA"
+            );
             build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
         }
     }
@@ -505,8 +533,12 @@ fn build_cuda_session(
             if let Some(dir) = cache.dir.as_deref().filter(|_| static_shapes) {
                 return build_tensorrt_cached_session(env, path, ordinal, vram_limit, static_shapes, cache, dir);
             }
-            eprintln!(
-                "dlengine: creating TensorRT session for model `{}` (sha256 {}, precision {}, no engine cache)",
+            tracing::info!(
+                model_id = %cache.model_id,
+                sha256 = %cache.sha256,
+                precision = cache.precision.as_str(),
+                engine_cache = false,
+                "creating TensorRT session for model `{}` (sha256 {}, precision {}, no engine cache)",
                 cache.model_id,
                 cache.sha256,
                 cache.precision.as_str()
@@ -514,22 +546,33 @@ fn build_cuda_session(
             let started = std::time::Instant::now();
             match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
                 Ok(session) => {
-                    eprintln!(
-                        "dlengine: TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, \
-                         {} ms)",
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        model_id = %cache.model_id,
+                        sha256 = %cache.sha256,
+                        precision = cache.precision.as_str(),
+                        engine_cache = false,
+                        elapsed_ms,
+                        "TensorRT session created for model `{}` (sha256 {}, precision {}, no engine cache, {} ms)",
                         cache.model_id,
                         cache.sha256,
                         cache.precision.as_str(),
-                        started.elapsed().as_millis()
+                        elapsed_ms
                     );
                     return Ok(session);
                 }
-                Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+                Err(e) => tracing::warn!(
+                    tensorrt_error = %e,
+                    "TensorRT unavailable ({e}); falling back to CUDA"
+                ),
             }
         } else {
             match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
                 Ok(session) => return Ok(session),
-                Err(e) => eprintln!("dlengine: TensorRT unavailable ({e}); falling back to CUDA"),
+                Err(e) => tracing::warn!(
+                    tensorrt_error = %e,
+                    "TensorRT unavailable ({e}); falling back to CUDA"
+                ),
             }
         }
     }
@@ -598,11 +641,11 @@ fn session_uses_gpu_ep(session: &Session) -> Result<bool, String> {
     if let Err(e) = unsafe { ort::Error::result_from_status(status) } {
         // Older runtimes or builds without assignment tracking cannot answer; session creation
         // already succeeded with the GPU EP registered, so assume it is in use.
-        eprintln!("dlengine: {}", unverified_gpu_ep_warning(&e.to_string()));
+        tracing::warn!(reason = %e, "{}", unverified_gpu_ep_warning(&e.to_string()));
         return Ok(true);
     }
     if subgraphs.is_null() || num_subgraphs == 0 {
-        eprintln!("dlengine: {}", unverified_gpu_ep_warning("no subgraph info"));
+        tracing::warn!(reason = "no subgraph info", "{}", unverified_gpu_ep_warning("no subgraph info"));
         return Ok(true);
     }
     // SAFETY: ORT guarantees `subgraphs` points to `num_subgraphs` valid pointers owned by the
@@ -1040,8 +1083,10 @@ pub fn try_set_current_cuda_device(ordinal: usize) {
         }
         if let Err(code) = cuda_driver::try_set_current_device(ordinal) {
             CURRENT_CUDA_DEVICE.with(|c| c.set(None));
-            eprintln!(
-                "dlengine: failed to set current CUDA device {ordinal} (driver error {code}); \
+            tracing::warn!(
+                device_ordinal = ordinal,
+                driver_error = code,
+                "failed to set current CUDA device {ordinal} (driver error {code}); \
                  continuing with the current context"
             );
             return;

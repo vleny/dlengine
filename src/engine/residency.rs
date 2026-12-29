@@ -137,8 +137,11 @@ impl ReplicaExpansion {
                 let delay = replica_backoff_delay(failures);
                 inner.replica_failures = failures;
                 inner.replica_retry_at = Some(Instant::now() + delay);
-                eprintln!(
-                    "dlengine: cannot add replica for model `{}`: {} (retry in {} ms)",
+                tracing::warn!(
+                    model_id = %self.slot.model_id,
+                    error = %message,
+                    retry_ms = delay.as_millis() as u64,
+                    "cannot add replica for model `{}`: {} (retry in {} ms)",
                     self.slot.model_id,
                     message,
                     delay.as_millis()
@@ -161,7 +164,7 @@ impl ReplicaExpansion {
             match engine.residency_lock.try_lock() {
                 Ok(g) => break g,
                 Err(std::sync::TryLockError::Poisoned(p)) => {
-                    eprintln!("dlengine: recovered poisoned residency lock");
+                    tracing::warn!(lock = "residency", "recovered poisoned residency lock");
                     break p.into_inner();
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -240,6 +243,7 @@ impl ReplicaExpansion {
         inner.replica_retry_at = None;
         inner.replicas_loading = inner.replicas_loading.saturating_sub(1);
         inner.replicas.push(replica);
+        let replica_count = inner.replicas.len();
         self.released = true;
         let lease = self.lease.take();
         let work = self.work.take();
@@ -247,6 +251,16 @@ impl ReplicaExpansion {
         drop(residency);
         drop(lease);
         drop(work);
+        tracing::info!(
+            target: "dlengine::replica",
+            model_id = %self.slot.model_id,
+            replicas = replica_count,
+            device = %self.device.name,
+            device_ordinal = self.device.ordinal,
+            "replica expanded for model `{}` ({} replica(s) total)",
+            self.slot.model_id,
+            replica_count
+        );
         self.engine.cleanup_unloaded_if_idle(&self.slot);
         notify_queue_head(&self.slot);
     }
@@ -436,7 +450,7 @@ impl Engine {
         let _residency = match self.residency_lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => {
-                eprintln!("dlengine: recovered poisoned residency lock");
+                tracing::warn!(lock = "residency", "recovered poisoned residency lock");
                 p.into_inner()
             }
             Err(std::sync::TryLockError::WouldBlock) => return,
@@ -480,8 +494,10 @@ impl Engine {
             }
             crate::runtime::cuda_synchronize(ord);
         }
-        eprintln!(
-            "dlengine: reclaimed {count} idle replica(s) for model `{}`",
+        tracing::info!(
+            model_id = %slot.model_id,
+            replicas = count,
+            "reclaimed {count} idle replica(s) for model `{}`",
             slot.model_id
         );
         slot.notify_waiters();
@@ -544,8 +560,14 @@ impl Engine {
         );
         drop(plans);
         drop(inner);
-        eprintln!(
-            "dlengine: model `{}` entered terminal backend error ({message}); self-heal will try reload {attempt} of {max} in {} ms",
+        tracing::info!(
+            target: "dlengine::model",
+            model_id = %slot.model_id,
+            error = %message,
+            attempt,
+            max_attempts = max,
+            retry_ms = delay.as_millis() as u64,
+            "model `{}` entered terminal backend error ({message}); self-heal will try reload {attempt} of {max} in {} ms",
             slot.model_id,
             delay.as_millis()
         );
@@ -657,8 +679,8 @@ impl Engine {
             /// Not ours, unloaded, shutdown, or not retryable (`Package`): nothing to report.
             Stale,
             Ready { attempts: u32 },
-            Retry { log: String },
-            Exhausted { log: String },
+            Retry { attempt: u32, max: u32, message: String, next: u32, delay_ms: u64 },
+            Exhausted { attempts: u32, message: String },
         }
         let mut restore_error = false;
         let outcome = {
@@ -710,12 +732,7 @@ impl Engine {
                             Outcome::Stale
                         } else if done >= max {
                             Self::remove_plan_for_locked(&mut plans, slot);
-                            Outcome::Exhausted {
-                                log: format!(
-                                    "dlengine: model `{}` self-heal exhausted after {done} attempt(s): {message}; giving up (terminal MODEL_FAILED)",
-                                    slot.model_id
-                                ),
-                            }
+                            Outcome::Exhausted { attempts: done, message }
                         } else {
                             let next = done.saturating_add(1);
                             let delay = model_self_heal_backoff_delay(next);
@@ -725,11 +742,11 @@ impl Engine {
                                 plan.message = message.clone();
                             }
                             Outcome::Retry {
-                                log: format!(
-                                    "dlengine: model `{}` self-heal attempt {done} of {max} failed: {message}; next retry {next} of {max} in {} ms",
-                                    slot.model_id,
-                                    delay.as_millis()
-                                ),
+                                attempt: done,
+                                max,
+                                message,
+                                next,
+                                delay_ms: delay.as_millis() as u64,
                             }
                         }
                     }
@@ -750,12 +767,37 @@ impl Engine {
                 // Clear the persisted terminal marker so a restart restores this model as normal
                 // (`IDLE`) instead of `ERROR`.
                 Self::clear_error_state(self, slot);
-                eprintln!(
-                    "dlengine: model `{}` self-heal succeeded after {attempts} attempt(s) (state READY)",
+                tracing::info!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    attempts,
+                    "model `{}` self-heal succeeded after {attempts} attempt(s) (state READY)",
                     slot.model_id
                 );
             }
-            Outcome::Retry { log } | Outcome::Exhausted { log } => eprintln!("{log}"),
+            Outcome::Retry { attempt, max, message, next, delay_ms } => {
+                tracing::warn!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    error = %message,
+                    attempt,
+                    max_attempts = max,
+                    next_attempt = next,
+                    retry_ms = delay_ms,
+                    "model `{}` self-heal attempt {attempt} of {max} failed: {message}; next retry {next} of {max} in {delay_ms} ms",
+                    slot.model_id
+                );
+            }
+            Outcome::Exhausted { attempts, message } => {
+                tracing::error!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    error = %message,
+                    attempts,
+                    "model `{}` self-heal exhausted after {attempts} attempt(s): {message}; giving up (terminal MODEL_FAILED)",
+                    slot.model_id
+                );
+            }
         }
     }
 
@@ -785,8 +827,10 @@ impl Engine {
         // of Replica drops before ReplicaRetire).
         replica.defer_vram_release(self, vram, ordinal);
         drop(replica);
-        eprintln!(
-            "dlengine: discarded unhealthy replica for model `{}` ({remaining} replica(s) remaining)",
+        tracing::warn!(
+            model_id = %slot.model_id,
+            replicas_remaining = remaining,
+            "discarded unhealthy replica for model `{}` ({remaining} replica(s) remaining)",
             slot.model_id
         );
         slot.notify_waiters();
@@ -884,7 +928,7 @@ impl Engine {
                         tx
                     }
                     Err(e) => {
-                        eprintln!("dlengine: cannot start replica expansion worker: {e}");
+                        tracing::error!(error = %e, "cannot start replica expansion worker: {e}");
                         drop(guard);
                         expansion.finish_failure(format!("cannot start replica expansion worker: {e}"));
                         return;
@@ -912,7 +956,7 @@ impl Engine {
             match self.residency_lock.try_lock() {
                 Ok(g) => return Ok(g),
                 Err(std::sync::TryLockError::Poisoned(p)) => {
-                    eprintln!("dlengine: recovered poisoned residency lock");
+                    tracing::warn!(lock = "residency", "recovered poisoned residency lock");
                     return Ok(p.into_inner());
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -1004,12 +1048,27 @@ impl Engine {
                 inner.load_error = None;
                 inner.replica_failures = 0;
                 inner.replica_retry_at = None;
+                let replica_count = inner.replicas.len();
                 {
                     let mut active = lock(&self.active_device);
                     if self.device_request != DeviceRequest::Cpu || !device.is_cuda {
-                        *active = Some(device);
+                        *active = Some(device.clone());
                     }
                 }
+                tracing::info!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    precision = slot.precision.as_str(),
+                    device = %device.name,
+                    device_ordinal = device.ordinal,
+                    is_cuda = device.is_cuda,
+                    replicas = replica_count,
+                    vram_bytes = vram,
+                    "model `{}` loaded on {} (precision {})",
+                    slot.model_id,
+                    device.name,
+                    slot.precision.as_str()
+                );
                 slot.notify_waiters();
             }
             Err(LoadFail::Terminal(reason, msg)) => {
@@ -1019,6 +1078,13 @@ impl Engine {
                 inner.device = None;
                 inner.load_error = None;
                 drop(inner);
+                tracing::error!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    error = %msg,
+                    "model `{}` failed to load: {msg}",
+                    slot.model_id
+                );
                 Self::persist_error_state(self, slot, reason, &msg);
                 slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
@@ -1032,6 +1098,13 @@ impl Engine {
                 inner.device = None;
                 inner.load_error = None;
                 drop(inner);
+                tracing::error!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    error = %msg,
+                    "model `{}` failed to load: {msg}",
+                    slot.model_id
+                );
                 Self::persist_error_state(self, slot, pb::ModelFailureReason::Backend, &msg);
                 slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
@@ -1049,7 +1122,13 @@ impl Engine {
                 inner.generation = generation;
                 slot.notify_waiters();
                 drop(inner);
-                eprintln!("dlengine: model `{}` failed to load: {msg}", slot.model_id);
+                tracing::error!(
+                    target: "dlengine::model",
+                    model_id = %slot.model_id,
+                    error = %msg,
+                    "model `{}` failed to load: {msg}",
+                    slot.model_id
+                );
                 self.cleanup_unloaded_if_idle(slot);
                 return;
             }
@@ -1133,8 +1212,11 @@ impl Engine {
                     if remaining_candidates.is_empty() {
                         break;
                     }
-                    eprintln!(
-                        "dlengine: CUDA device cuda:{ordinal} failed ({}); trying another device",
+                    tracing::warn!(
+                        model_id = %slot.model_id,
+                        device_ordinal = ordinal,
+                        error = last_cuda_error.as_ref().map(|x| x.1.as_str()).unwrap_or(""),
+                        "CUDA device cuda:{ordinal} failed ({}); trying another device",
                         last_cuda_error.as_ref().map(|x| x.1.as_str()).unwrap_or("")
                     );
                     continue;
@@ -1145,23 +1227,33 @@ impl Engine {
 
         if let Some((ordinal, cuda_err)) = last_cuda_error {
             if matches!(self.device_request, DeviceRequest::Auto) {
-                eprintln!(
-                    "dlengine: CUDA unavailable ({cuda_err}); model `{}` (precision {}) falling back to CPU \
+                tracing::warn!(
+                    model_id = %slot.model_id,
+                    precision = slot.precision.as_str(),
+                    error = %cuda_err,
+                    "CUDA unavailable ({cuda_err}); model `{}` (precision {}) falling back to CPU \
                      (actual device: CPU)",
                     slot.model_id,
                     slot.precision.as_str()
                 );
             } else {
-                eprintln!(
-                    "dlengine: CUDA device cuda:{ordinal} failed ({cuda_err}); model `{}` (precision {}) \
+                tracing::warn!(
+                    model_id = %slot.model_id,
+                    precision = slot.precision.as_str(),
+                    device_ordinal = ordinal,
+                    error = %cuda_err,
+                    "CUDA device cuda:{ordinal} failed ({cuda_err}); model `{}` (precision {}) \
                      falling back to CPU (actual device: CPU)",
                     slot.model_id,
                     slot.precision.as_str()
                 );
             }
         } else if !errors.is_empty() {
-            eprintln!(
-                "dlengine: no CUDA device can hold model `{}` (precision {}) ({}); falling back to CPU \
+            tracing::warn!(
+                model_id = %slot.model_id,
+                precision = slot.precision.as_str(),
+                error = %errors.join("; "),
+                "no CUDA device can hold model `{}` (precision {}) ({}); falling back to CPU \
                  (actual device: CPU)",
                 slot.model_id,
                 slot.precision.as_str(),
@@ -1376,6 +1468,7 @@ impl Engine {
             inner.device = None;
             (vram, replicas)
         };
+        let replica_count = replicas.len();
         drop(replicas);
         if ordinal != usize::MAX {
             if vram > 0 {
@@ -1389,6 +1482,17 @@ impl Engine {
                 crate::runtime::cuda_synchronize(ordinal);
             }
         }
+        tracing::info!(
+            target: "dlengine::model",
+            model_id = %victim.model_id,
+            replicas = replica_count,
+            vram_bytes = vram,
+            device_ordinal = (ordinal != usize::MAX).then_some(ordinal),
+            "evicted idle model `{}` ({} replica(s), {} VRAM bytes)",
+            victim.model_id,
+            replica_count,
+            vram
+        );
         victim.notify_waiters();
         true
     }

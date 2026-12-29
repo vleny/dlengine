@@ -426,7 +426,7 @@ fn execute_guarded_bound(
         Ok(r) => r,
         Err(payload) => {
             engine::log_request_panic(&lease.slot().model_id, request_id, payload.as_ref());
-            Err(CErr::new(Code::EngineUnavailable, "inference panicked"))
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked").mark_panic_logged())
         }
     }
 }
@@ -443,16 +443,24 @@ struct DoneFrame {
     _work: Option<WorkGuard>,
 }
 
-fn request_response(rid: &str, res: CResult<(pb::InferResult, engine::ShmLease)>) -> pb::InferResponse {
+fn request_response(
+    model_id: &str,
+    rid: &str,
+    res: CResult<(pb::InferResult, engine::ShmLease)>,
+) -> pb::InferResponse {
     match res {
         Ok((success, lease)) => {
             drop(lease);
+            crate::logging::inference_ok(model_id, rid, &success);
             pb::InferResponse {
                 request_id: rid.to_string(),
                 result: Some(pb::infer_response::Result::Success(success)),
             }
         }
-        Err(e) => stream_error_response(&e, rid),
+        Err(e) => {
+            crate::logging::inference_error(model_id, rid, &e);
+            stream_error_response(&e, rid)
+        }
     }
 }
 
@@ -501,8 +509,10 @@ impl Drop for SubmitBudgetGuard {
 fn finalize_collection_result(
     engine: &Arc<Engine>,
     coll_slot: &Arc<engine::CollectionSlot>,
+    model_id: &str,
     rid: String,
     mut resp: pb::InferResponse,
+    log_result: bool,
 ) {
     let mut size = prost::Message::encoded_len(&resp);
     if !engine::reserve_budget(&engine.collection_bytes, size, engine::MAX_GLOBAL_COLLECTION_BYTES) {
@@ -514,6 +524,9 @@ fn finalize_collection_result(
         if !engine::reserve_budget(&engine.collection_bytes, size, engine::MAX_GLOBAL_COLLECTION_BYTES) {
             size = 0;
         }
+    }
+    if log_result {
+        crate::logging::inference_response(model_id, &resp);
     }
     let mut c = engine::lock(&coll_slot.inner);
     c.results.insert(rid, resp);
@@ -857,16 +870,21 @@ impl InferenceService for DlService {
         let sm = same_machine(&request);
         let req = request.into_inner();
         let request_id = echo_request_id(&req);
+        let model_id = req.model_id.clone();
         let start = Instant::now();
         // Bind the registration snapshot at receipt so a later UnloadModel does not affect this
         // request and the model stays in-flight until the terminal response is produced.
         let lease = match engine::bind_model(&self.engine, &req.model_id) {
             ModelBinding::Lease(l) => l,
-            ModelBinding::Rejected(e) => return Err(map_err(e, &request_id)),
+            ModelBinding::Rejected(e) => {
+                crate::logging::inference_error(&model_id, &request_id, &e);
+                return Err(map_err(e, &request_id));
+            }
         };
         if !engine::reserve_budget(&self.engine.infer_inflight, 1, engine::MAX_CONCURRENT_INFER) {
-            return Err(CErr::new(Code::EngineUnavailable, "infer concurrency capacity reached")
-                .to_status(&request_id));
+            let e = CErr::new(Code::EngineUnavailable, "infer concurrency capacity reached");
+            crate::logging::inference_error(&model_id, &request_id, &e);
+            return Err(e.to_status(&request_id));
         }
         let inflight = InferInflightGuard(self.engine.clone());
         let cancel = CancelToken::new();
@@ -885,18 +903,24 @@ impl InferenceService for DlService {
             Ok(r) => r,
             Err(e) => {
                 cancel.cancel();
-                return Err(Status::internal(format!("task join error: {e}")));
+                let detail = format!("task join error: {e}");
+                crate::logging::inference_failed(&model_id, &request_id, None, &detail);
+                return Err(Status::internal(detail));
             }
         };
         match res {
             Ok((result, shm_lease)) => {
                 drop(shm_lease);
+                crate::logging::inference_ok(&model_id, &request_id, &result);
                 Ok(Response::new(pb::InferResponse {
                     request_id,
                     result: Some(pb::infer_response::Result::Success(result)),
                 }))
             }
-            Err(e) => Err(map_err(e, &request_id)),
+            Err(e) => {
+                crate::logging::inference_error(&model_id, &request_id, &e);
+                Err(map_err(e, &request_id))
+            }
         }
     }
 
@@ -1033,6 +1057,7 @@ impl InferenceService for DlService {
                             }
                         };
                         if let Some(e) = pre_err {
+                            crate::logging::inference_error(&frame.model_id, &rid, &e);
                             let resp = stream_error_response(&e, &rid);
                             let frame = DoneFrame {
                                 out: Ok(resp),
@@ -1049,6 +1074,7 @@ impl InferenceService for DlService {
                         }
                         match engine::bind_model(&engine, &frame.model_id) {
                             ModelBinding::Rejected(e) => {
+                                crate::logging::inference_error(&frame.model_id, &rid, &e);
                                 let resp = stream_error_response(&e, &rid);
                                 let done_frame = DoneFrame {
                                     out: Ok(resp),
@@ -1082,7 +1108,7 @@ impl InferenceService for DlService {
                                         deadline,
                                         start,
                                     );
-                                    let resp = request_response(&rid_for_task, result);
+                                    let resp = request_response(&frame.model_id, &rid_for_task, result);
                                     // Hold lease, permits and drain guard until the terminal response is written.
                                     let done_frame = DoneFrame {
                                         out: Ok(resp),
@@ -1308,21 +1334,30 @@ impl InferenceService for DlService {
                     engine::snapshot_to_request(&model_id, sha256, params, snapshot);
                 run_collected_request(&engine, binding, &rebuilt, &rid, rejections, sm)
             }));
-            let resp = match res {
-                Ok(Ok(success)) => pb::InferResponse {
-                    request_id: rid.clone(),
-                    result: Some(pb::infer_response::Result::Success(success)),
-                },
-                Ok(Err(e)) => stream_error_response(&e, &rid),
+            let (resp, log_result) = match res {
+                Ok(Ok(success)) => (
+                    pb::InferResponse {
+                        request_id: rid.clone(),
+                        result: Some(pb::infer_response::Result::Success(success)),
+                    },
+                    true,
+                ),
+                Ok(Err(e)) => {
+                    let log_result = !e.panic_logged();
+                    (stream_error_response(&e, &rid), log_result)
+                }
                 Err(payload) => {
                     engine::log_request_panic(&model_id, &rid, payload.as_ref());
-                    stream_error_response(
-                        &CErr::new(Code::EngineUnavailable, "inference panicked"),
-                        &rid,
+                    (
+                        stream_error_response(
+                            &CErr::new(Code::EngineUnavailable, "inference panicked"),
+                            &rid,
+                        ),
+                        false,
                     )
                 }
             };
-            finalize_collection_result(&engine, &coll_slot, rid, resp);
+            finalize_collection_result(&engine, &coll_slot, &model_id, rid, resp, log_result);
         });
         Ok(Response::new(pb::SubmitResponse { collection_id, request_id }))
     }
