@@ -57,6 +57,36 @@ pub const BASE_REPLICA_BACKOFF_MS: u64 = 1_000;
 /// Upper bound of the replica expansion backoff delay.
 pub const MAX_REPLICA_BACKOFF_MS: u64 = 30_000;
 
+/// Default maximum number of automatic reloads per model (`VLENY_MODEL_SELF_HEAL_MAX_RETRIES`).
+pub const DEFAULT_MODEL_SELF_HEAL_MAX_RETRIES: u32 = 1;
+/// First automatic reload delay after a terminal backend failure; doubles per attempt up to
+/// [`MAX_MODEL_SELF_HEAL_BACKOFF_MS`].
+pub const BASE_MODEL_SELF_HEAL_BACKOFF_MS: u64 = 1_000;
+/// Upper bound of the model self-heal backoff delay.
+pub const MAX_MODEL_SELF_HEAL_BACKOFF_MS: u64 = 60_000;
+
+/// Parse `VLENY_MODEL_SELF_HEAL`: only `1` enables self-heal; unset or any other value keeps it
+/// disabled.
+pub fn parse_model_self_heal(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+}
+
+/// Parse `VLENY_MODEL_SELF_HEAL_MAX_RETRIES`: unset/invalid uses the default (1); `0` disables
+/// automatic reloads.
+pub fn parse_model_self_heal_max_retries(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(DEFAULT_MODEL_SELF_HEAL_MAX_RETRIES)
+}
+
+/// Exponential backoff before self-heal `attempt` (1-based): 1 s, 2 s, 4 s, ... capped at 60 s.
+pub fn model_self_heal_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let ms = BASE_MODEL_SELF_HEAL_BACKOFF_MS.saturating_mul(1u64 << shift).min(MAX_MODEL_SELF_HEAL_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+/// Poll interval of the server's background self-heal task.
+pub const SELF_HEAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Default maximum merged items in one cross-request dynamic batch (`VLENY_BATCH_MAX_ITEMS`).
 pub const DEFAULT_BATCH_MAX_ITEMS: usize = 64;
 
@@ -465,6 +495,12 @@ pub struct ResidencyPolicy {
     /// Idle lifetime of non-primary replicas before release (`VLENY_REPLICA_IDLE_TTL_MS`,
     /// default 60 s, 0 = disabled).
     pub replica_idle_ttl: Option<Duration>,
+    /// Automatically reload a model after a terminal `Backend` failure
+    /// (`VLENY_MODEL_SELF_HEAL=1`, default disabled).
+    pub model_self_heal: bool,
+    /// Maximum automatic reload attempts per model (`VLENY_MODEL_SELF_HEAL_MAX_RETRIES`,
+    /// default 1, 0 = no automatic reloads).
+    pub model_self_heal_max_retries: u32,
 }
 
 impl ResidencyPolicy {
@@ -484,7 +520,19 @@ impl ResidencyPolicy {
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
             .unwrap_or(0.85);
         let replica_idle_ttl = parse_replica_idle_ttl(std::env::var("VLENY_REPLICA_IDLE_TTL_MS").ok().as_deref());
-        Self { max_resident_models, max_replicas, vram_budget_fraction, replica_idle_ttl }
+        let model_self_heal =
+            parse_model_self_heal(std::env::var("VLENY_MODEL_SELF_HEAL").ok().as_deref());
+        let model_self_heal_max_retries = parse_model_self_heal_max_retries(
+            std::env::var("VLENY_MODEL_SELF_HEAL_MAX_RETRIES").ok().as_deref(),
+        );
+        Self {
+            max_resident_models,
+            max_replicas,
+            vram_budget_fraction,
+            replica_idle_ttl,
+            model_self_heal,
+            model_self_heal_max_retries,
+        }
     }
 
     /// VRAM budget for a device with `total` bytes.
@@ -494,6 +542,27 @@ impl ResidencyPolicy {
         }
         let scaled = (total as f64 * self.vram_budget_fraction) as u64;
         scaled.saturating_sub(CUDA_VRAM_RESERVE_BYTES)
+    }
+}
+
+/// Pending automatic reload of a model that entered a terminal `Backend` error while
+/// `VLENY_MODEL_SELF_HEAL=1`.
+pub(crate) struct SelfHealPlan {
+    slot: std::sync::Weak<ModelSlot>,
+    /// Number of automatic reloads scheduled for this terminal episode; the pending reload is
+    /// the `attempts`-th one.
+    attempts: u32,
+    /// Earliest time the pending automatic reload may start.
+    retry_at: Instant,
+    /// Last terminal backend error message of this episode; restored if a claimed reload has
+    /// to be rolled back before it could run.
+    message: String,
+}
+
+impl SelfHealPlan {
+    /// True when this plan belongs to the live `slot` instance (not a stale or removed one).
+    fn is_for(&self, slot: &Arc<ModelSlot>) -> bool {
+        self.slot.upgrade().is_some_and(|s| Arc::ptr_eq(&s, slot))
     }
 }
 
@@ -547,6 +616,13 @@ pub struct Engine {
     /// Monotonic milliseconds since process start at which the next collection expiry scan is
     /// due (`0` = scan on the next call). Throttles full scans of `collections`.
     pub collection_expire_next_ms: AtomicU64,
+    /// Pending self-heal reload plans keyed by model_id (`VLENY_MODEL_SELF_HEAL=1`). Mutated
+    /// only while the target slot's `inner` lock is held (slot lock → plans lock). Each plan
+    /// holds a weak reference so a stale plan never applies to a later registration of the
+    /// same model_id.
+    self_heal_plans: Mutex<BTreeMap<String, SelfHealPlan>>,
+    /// Serializes [`Engine::run_self_heal_tick`] calls so a plan is never claimed twice.
+    self_heal_tick: Mutex<()>,
 }
 
 /// Counts one accepted blocking task until dropped; brackets shutdown drain waits.

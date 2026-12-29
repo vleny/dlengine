@@ -361,6 +361,34 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
             .await;
         }
     });
+    // Optional background model self-heal (`VLENY_MODEL_SELF_HEAL=1`): poll due automatic
+    // reloads of models in terminal `Backend` error and run them on a blocking task holding a
+    // work guard, matching the reclaimer's shutdown behavior.
+    let self_heal_engine = engine.clone();
+    let (self_heal_stop, mut self_heal_stop_rx) = tokio::sync::watch::channel(false);
+    let self_heal = tokio::spawn(async move {
+        if !self_heal_engine.policy.model_self_heal
+            || self_heal_engine.policy.model_self_heal_max_retries == 0
+        {
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(engine::SELF_HEAL_POLL_INTERVAL) => {}
+                _ = self_heal_stop_rx.changed() => return,
+            }
+            if self_heal_engine.is_shutting_down() {
+                return;
+            }
+            let engine = self_heal_engine.clone();
+            let work = engine.begin_work();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _work = work;
+                engine.run_self_heal_tick();
+            })
+            .await;
+        }
+    });
     let service = dlengine::service::server(engine.clone());
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     eprintln!("dlengine: listening on {local_addr}, endpoint {}", endpoint_path.display());
@@ -386,6 +414,7 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
             _ = wait_for_shutdown_signal() => {
                 eprintln!("dlengine: shutting down");
                 let _ = reclaim_stop.send(true);
+                let _ = self_heal_stop.send(true);
                 engine.begin_shutdown();
                 let _ = stop_accepting.send(());
                 let deadline = engine.shutdown_deadline().unwrap_or_else(Instant::now);
@@ -399,8 +428,10 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
             }
         }
     };
-    // An in-flight reclaim tick holds a WorkGuard and is covered by the bounded wait below.
+    // An in-flight reclaim or self-heal tick holds a WorkGuard and is covered by the bounded
+    // wait below.
     reclaimer.abort();
+    self_heal.abort();
     // Bounded drain: wait for accepted blocking tasks until the shutdown grace deadline.
     let remaining = engine
         .shutdown_deadline()

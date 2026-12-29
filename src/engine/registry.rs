@@ -253,6 +253,8 @@ impl Engine {
             )),
             batch_executions: AtomicU64::new(0),
             collection_expire_next_ms: AtomicU64::new(0),
+            self_heal_plans: Mutex::new(BTreeMap::new()),
+            self_heal_tick: Mutex::new(()),
         });
         engine.restore_persisted();
         engine
@@ -634,6 +636,36 @@ impl Engine {
         let _ = write_atomic(&slot.persist_dir.join("meta.json"), meta.to_string().as_bytes());
     }
 
+    /// Rewrite `meta.json` without `state_error` after a model recovered from a terminal error
+    /// (`Ready`), so a restart restores it as a normal (`IDLE`) model instead of `ERROR`. Like
+    /// [`Engine::persist_error_state`], holds the `models` read lock (and `slot.inner`) across
+    /// the check and write so a concurrent unload or a new terminal failure cannot interleave,
+    /// and only touches the currently registered instance of `slot.model_id`.
+    pub(crate) fn clear_error_state(engine: &Engine, slot: &ModelSlot) {
+        let models = read_lock(&engine.models);
+        match models.get(&slot.model_id) {
+            Some(cur) if std::ptr::eq(Arc::as_ptr(cur), slot) => {}
+            _ => return,
+        }
+        let inner = lock(&slot.inner);
+        if inner.unloaded || matches!(inner.state, ModelState::Error { .. }) {
+            return;
+        }
+        if slot.persist_dir.as_os_str().is_empty() {
+            return;
+        }
+        // A missing registration marker means the model was unloaded (or never persisted);
+        // never recreate it. Read the current document and drop only the terminal marker.
+        let meta_path = slot.persist_dir.join("meta.json");
+        let Ok(txt) = std::fs::read_to_string(&meta_path) else { return };
+        let Ok(mut meta) = serde_json::from_str::<Value>(&txt) else { return };
+        let Some(obj) = meta.as_object_mut() else { return };
+        if obj.remove("state_error").is_none() {
+            return;
+        }
+        let _ = write_atomic(&meta_path, meta.to_string().as_bytes());
+    }
+
     // ---------------- shutdown ----------------
 
     pub fn is_shutting_down(&self) -> bool {
@@ -763,6 +795,7 @@ impl Engine {
             if let Some(slot) = &removed {
                 let mut inner = lock(&slot.inner);
                 inner.unloaded = true;
+                self.clear_self_heal_for_slot(slot);
                 slot.needs_cleanup.store(true, Ordering::SeqCst);
                 slot.notify_waiters();
             }

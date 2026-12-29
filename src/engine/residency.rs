@@ -17,8 +17,9 @@ use super::{
     MAX_EVENT_WAIT, MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
     ModelSlot, ModelState,
-    Replica, SlotInner, SlotLease, VerifiedOnnx, WorkGuard,
-    check_wait_abort, lock, process_start, read_lock, scheduler::queue_head_seq,
+    Replica, SelfHealPlan, SlotInner, SlotLease, VerifiedOnnx, WorkGuard,
+    check_wait_abort, lock, model_self_heal_backoff_delay, process_start, read_lock,
+    scheduler::queue_head_seq,
     replica_backoff_delay, replica_idle_expired, wait_budget,
 };
 
@@ -114,6 +115,9 @@ impl ReplicaExpansion {
         drop(self.lease.take());
         drop(self.work.take());
         self.engine.cleanup_unloaded_if_idle(&self.slot);
+        if valid {
+            self.engine.schedule_self_heal(&self.slot, reason, &message);
+        }
         notify_queue_head(&self.slot);
     }
 
@@ -464,6 +468,267 @@ impl Engine {
         }
     }
 
+    // ---------------- model self-heal ----------------
+
+    /// Schedule an automatic reload of `slot` after it entered a terminal error. Only enabled
+    /// with `VLENY_MODEL_SELF_HEAL=1`, only for `Backend` failures and never during shutdown; a
+    /// `Package` failure, an exhausted retry budget, or an already pending plan schedules nothing.
+    /// The queued plan is picked up by [`Engine::run_self_heal_tick`].
+    pub(crate) fn schedule_self_heal(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        reason: pb::ModelFailureReason,
+        message: &str,
+    ) {
+        if !self.policy.model_self_heal
+            || reason != pb::ModelFailureReason::Backend
+            || self.is_shutting_down()
+        {
+            return;
+        }
+        let max = self.policy.model_self_heal_max_retries;
+        let attempt = 1;
+        let delay = model_self_heal_backoff_delay(attempt);
+        // Lock order: `slot.inner` -> `self_heal_plans`.
+        let inner = lock(&slot.inner);
+        let mut plans = lock(&self.self_heal_plans);
+        if inner.unloaded || !matches!(inner.state, ModelState::Error { .. }) {
+            Self::remove_plan_for_locked(&mut plans, slot);
+            return;
+        }
+        // The terminal episode already has a pending reload: keep its count and backoff.
+        if plans.get(&slot.model_id).is_some_and(|p| p.is_for(slot)) {
+            return;
+        }
+        if max == 0 {
+            return;
+        }
+        plans.insert(
+            slot.model_id.clone(),
+            SelfHealPlan {
+                slot: Arc::downgrade(slot),
+                attempts: attempt,
+                retry_at: Instant::now() + delay,
+                message: message.to_string(),
+            },
+        );
+        drop(plans);
+        drop(inner);
+        eprintln!(
+            "dlengine: model `{}` entered terminal backend error ({message}); self-heal will try reload {attempt} of {max} in {} ms",
+            slot.model_id,
+            delay.as_millis()
+        );
+    }
+
+    /// Remove the pending self-heal plan of `slot` only if it belongs to `slot` itself (never a
+    /// plan of a newer registration of the same model_id).
+    fn remove_plan_for_locked(plans: &mut BTreeMap<String, SelfHealPlan>, slot: &Arc<ModelSlot>) {
+        if plans.get(&slot.model_id).is_some_and(|p| p.is_for(slot)) {
+            plans.remove(&slot.model_id);
+        }
+    }
+
+    /// Drop the pending self-heal plan of `slot` (e.g. on `UnloadModel`). Called with the slot's
+    /// `inner` lock held, keeping the `slot.inner` -> `self_heal_plans` lock order.
+    pub(crate) fn clear_self_heal_for_slot(&self, slot: &Arc<ModelSlot>) {
+        Self::remove_plan_for_locked(&mut lock(&self.self_heal_plans), slot);
+    }
+
+    /// Run one background tick of the self-heal scheduler: start due automatic reloads and drop
+    /// plans whose model was unloaded, replaced or no longer sits in a terminal backend error.
+    /// Runs each due reload synchronously on the calling thread; the server calls it periodically
+    /// from a blocking task holding a work guard. No-op unless `VLENY_MODEL_SELF_HEAL=1` and not
+    /// shutting down. Never called from `Engine` construction.
+    pub fn run_self_heal_tick(self: &Arc<Self>) {
+        if !self.policy.model_self_heal || self.policy.model_self_heal_max_retries == 0
+            || self.is_shutting_down()
+        {
+            return;
+        }
+        // Serialize ticks (and recover from a poisoned lock): a plan is claimed, executed and
+        // rescheduled by one tick at a time.
+        let _tick = lock(&self.self_heal_tick);
+        let candidates: Vec<(String, Arc<ModelSlot>)> = {
+            let plans = lock(&self.self_heal_plans);
+            plans
+                .iter()
+                .filter(|(_, plan)| plan.retry_at <= Instant::now())
+                .filter_map(|(id, plan)| plan.slot.upgrade().map(|slot| (id.clone(), slot)))
+                .collect()
+        };
+        for (model_id, slot) in candidates {
+            if self.is_shutting_down() {
+                return;
+            }
+            // Claim the due reload: return the slot to `Loading` and bump its generation exactly
+            // like a fresh request-driven attempt, so `load_primary` runs again.
+            let claimed_gen = {
+                let mut inner = lock(&slot.inner);
+                let mut plans = lock(&self.self_heal_plans);
+                let current = plans.get(&model_id).is_some_and(|p| p.is_for(&slot));
+                if !current {
+                    None
+                } else if inner.unloaded || !matches!(inner.state, ModelState::Error { .. }) {
+                    Self::remove_plan_for_locked(&mut plans, &slot);
+                    None
+                } else if plans.get(&model_id).is_some_and(|p| p.retry_at <= Instant::now()) {
+                    inner.state = ModelState::Loading;
+                    inner.generation = inner.generation.wrapping_add(1);
+                    inner.load_error = None;
+                    inner.replica_failures = 0;
+                    inner.replica_retry_at = None;
+                    slot.notify_waiters();
+                    Some(inner.generation)
+                } else {
+                    None
+                }
+            };
+            if let Some(generation) = claimed_gen {
+                self.run_self_heal_attempt(&slot, generation);
+            }
+        }
+    }
+
+    /// Restore the terminal error of a claimed self-heal attempt that could not run (shutdown
+    /// began first) and drop its plan.
+    fn cancel_claimed_self_heal(&self, slot: &Arc<ModelSlot>, message: String) {
+        let mut inner = lock(&slot.inner);
+        let mut plans = lock(&self.self_heal_plans);
+        Self::remove_plan_for_locked(&mut plans, slot);
+        if matches!(inner.state, ModelState::Loading) && !inner.unloaded {
+            inner.state = ModelState::Error { reason: pb::ModelFailureReason::Backend, message };
+            inner.vram_bytes = 0;
+            inner.replicas.clear();
+            inner.device = None;
+            inner.load_error = None;
+            drop(plans);
+            drop(inner);
+            slot.notify_waiters();
+        }
+    }
+
+    /// Execute one claimed automatic reload. `load_primary` reports success by moving the slot to
+    /// `Ready` and a repeated terminal failure by moving it back to `Error`; the retry budget and
+    /// backoff are advanced here, and the persisted `state_error` is cleared on success.
+    fn run_self_heal_attempt(self: &Arc<Self>, slot: &Arc<ModelSlot>, claimed_gen: u64) {
+        if self.is_shutting_down() {
+            let message = lock(&self.self_heal_plans)
+                .get(&slot.model_id)
+                .filter(|p| p.is_for(slot))
+                .map(|p| p.message.clone())
+                .unwrap_or_default();
+            self.cancel_claimed_self_heal(slot, message);
+            return;
+        }
+        self.load_primary(slot, None, None);
+
+        enum Outcome {
+            /// Not ours, unloaded, shutdown, or not retryable (`Package`): nothing to report.
+            Stale,
+            Ready { attempts: u32 },
+            Retry { log: String },
+            Exhausted { log: String },
+        }
+        let mut restore_error = false;
+        let outcome = {
+            let mut inner = lock(&slot.inner);
+            let mut plans = lock(&self.self_heal_plans);
+            if !plans.get(&slot.model_id).is_some_and(|p| p.is_for(slot)) {
+                Outcome::Stale
+            } else if inner.unloaded {
+                Self::remove_plan_for_locked(&mut plans, slot);
+                Outcome::Stale
+            } else if inner.generation != claimed_gen {
+                // A newer generation means another load (request-driven) took over the slot
+                // after our load returned `Idle`: leave that load alone and end this self-heal
+                // episode (a later terminal failure schedules a fresh one).
+                Self::remove_plan_for_locked(&mut plans, slot);
+                Outcome::Stale
+            } else {
+                // A transient failure (or a load aborted before it started) leaves the slot
+                // `Idle`; keep the terminal error through the backoff period and count the
+                // attempt as failed.
+                if !matches!(inner.state, ModelState::Error { .. } | ModelState::Ready) {
+                    if let Some(plan) = plans.get(&slot.model_id) {
+                        inner.state = ModelState::Error {
+                            reason: pb::ModelFailureReason::Backend,
+                            message: plan.message.clone(),
+                        };
+                        inner.vram_bytes = 0;
+                        inner.replicas.clear();
+                        inner.device = None;
+                        inner.load_error = None;
+                        restore_error = true;
+                    }
+                }
+                match &inner.state {
+                    ModelState::Ready => {
+                        let attempts = plans.remove(&slot.model_id).map(|p| p.attempts).unwrap_or(0);
+                        Outcome::Ready { attempts }
+                    }
+                    ModelState::Error { reason, message } if *reason == pb::ModelFailureReason::Backend => {
+                        let message = message.clone();
+                        let done = match plans.get(&slot.model_id) {
+                            Some(p) => p.attempts,
+                            None => return,
+                        };
+                        let max = self.policy.model_self_heal_max_retries;
+                        if self.is_shutting_down() {
+                            // Shutdown in progress: never schedule another attempt.
+                            Self::remove_plan_for_locked(&mut plans, slot);
+                            Outcome::Stale
+                        } else if done >= max {
+                            Self::remove_plan_for_locked(&mut plans, slot);
+                            Outcome::Exhausted {
+                                log: format!(
+                                    "dlengine: model `{}` self-heal exhausted after {done} attempt(s): {message}; giving up (terminal MODEL_FAILED)",
+                                    slot.model_id
+                                ),
+                            }
+                        } else {
+                            let next = done.saturating_add(1);
+                            let delay = model_self_heal_backoff_delay(next);
+                            if let Some(plan) = plans.get_mut(&slot.model_id) {
+                                plan.attempts = next;
+                                plan.retry_at = Instant::now() + delay;
+                                plan.message = message.clone();
+                            }
+                            Outcome::Retry {
+                                log: format!(
+                                    "dlengine: model `{}` self-heal attempt {done} of {max} failed: {message}; next retry {next} of {max} in {} ms",
+                                    slot.model_id,
+                                    delay.as_millis()
+                                ),
+                            }
+                        }
+                    }
+                    // `Package` failures are not retried; the slot keeps its terminal state.
+                    _ => {
+                        Self::remove_plan_for_locked(&mut plans, slot);
+                        Outcome::Stale
+                    }
+                }
+            }
+        };
+        if restore_error {
+            slot.notify_waiters();
+        }
+        match outcome {
+            Outcome::Stale => {}
+            Outcome::Ready { attempts } => {
+                // Clear the persisted terminal marker so a restart restores this model as normal
+                // (`IDLE`) instead of `ERROR`.
+                Self::clear_error_state(self, slot);
+                eprintln!(
+                    "dlengine: model `{}` self-heal succeeded after {attempts} attempt(s) (state READY)",
+                    slot.model_id
+                );
+            }
+            Outcome::Retry { log } | Outcome::Exhausted { log } => eprintln!("{log}"),
+        }
+    }
+
     /// Retire a failed or invalidated session without clearing a terminal model error.
     pub(crate) fn discard_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>, replica: Arc<Replica>) {
         let (vram, ordinal, remaining) = {
@@ -727,6 +992,7 @@ impl Engine {
                 Self::persist_error_state(self, slot, reason, &msg);
                 slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
+                self.schedule_self_heal(slot, reason, &msg);
                 return;
             }
             Err(LoadFail::CudaInit(msg)) => {
@@ -739,6 +1005,7 @@ impl Engine {
                 Self::persist_error_state(self, slot, pb::ModelFailureReason::Backend, &msg);
                 slot.notify_waiters();
                 self.cleanup_unloaded_if_idle(slot);
+                self.schedule_self_heal(slot, pb::ModelFailureReason::Backend, &msg);
                 return;
             }
             Err(LoadFail::Transient(msg)) => {
