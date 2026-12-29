@@ -341,6 +341,37 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     let engine = Engine::new_with_device(cli.device.clone());
     let reclaimer_engine = engine.clone();
     let (reclaim_stop, mut reclaim_stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(feature = "tensorrt")]
+    let mut trt_cache_stop_rx = reclaim_stop.subscribe();
+    #[cfg(feature = "tensorrt")]
+    let trt_cache_engine = engine.clone();
+    #[cfg(feature = "tensorrt")]
+    let trt_cache_task = tokio::spawn(async move {
+        if !dlengine::tensorrt_cache::cleanup_scheduled() {
+            return;
+        }
+        // Scan once after startup restore completes, then every 24 hours.
+        let mut first = true;
+        loop {
+            if !first {
+                tokio::select! {
+                    _ = tokio::time::sleep(dlengine::tensorrt_cache::CLEANUP_INTERVAL) => {}
+                    _ = trt_cache_stop_rx.changed() => return,
+                }
+            }
+            first = false;
+            if trt_cache_engine.is_shutting_down() {
+                return;
+            }
+            let engine = trt_cache_engine.clone();
+            let work = engine.begin_work();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _work = work;
+                engine.cleanup_expired_tensorrt_cache();
+            })
+            .await;
+        }
+    });
     let reclaimer = tokio::spawn(async move {
         let Some(ttl) = reclaimer_engine.policy.replica_idle_ttl else { return };
         let period = (ttl / 2).clamp(Duration::from_millis(200), Duration::from_secs(10));
@@ -432,6 +463,8 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
     // wait below.
     reclaimer.abort();
     self_heal.abort();
+    #[cfg(feature = "tensorrt")]
+    trt_cache_task.abort();
     // Bounded drain: wait for accepted blocking tasks until the shutdown grace deadline.
     let remaining = engine
         .shutdown_deadline()

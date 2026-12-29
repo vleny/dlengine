@@ -239,6 +239,33 @@ fn check_env() -> Vec<Check> {
     checks
 }
 
+/// Display the effective TensorRT engine cache configuration (only built with the `tensorrt`
+/// feature). Read-only: does not create directories or files.
+#[cfg(feature = "tensorrt")]
+fn check_tensorrt_cache(state_dir: &Path) -> Check {
+    let enabled = crate::tensorrt_cache::enabled();
+    let root = crate::tensorrt_cache::effective_root(state_dir);
+    if let Err(message) = crate::tensorrt_cache::root_override() {
+        return Check::warn(
+            "tensorrt_cache",
+            format!("{message}; using `{}`", root.display()),
+            "set VLENY_TENSORRT_CACHE_DIR to an absolute directory path, or unset it to use \
+             `<state_dir>/tensorrt-cache`",
+        );
+    }
+    if !enabled {
+        return Check::ok("tensorrt_cache", "disabled (VLENY_TENSORRT_CACHE=0)");
+    }
+    let ttl = match crate::tensorrt_cache::ttl() {
+        Some(ttl) => format!("{} ms", ttl.as_millis()),
+        None => "disabled (VLENY_TENSORRT_CACHE_TTL_MS=0)".to_string(),
+    };
+    Check::ok(
+        "tensorrt_cache",
+        format!("enabled; root `{}`; expiry TTL {ttl}", root.display()),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // ONNX Runtime
 // ---------------------------------------------------------------------------
@@ -532,6 +559,8 @@ fn collect(args: &DoctorArgs) -> Vec<Check> {
 
     let state_dir = engine::default_store_dir();
     checks.push(check_state_dir(&state_dir));
+    #[cfg(feature = "tensorrt")]
+    checks.push(check_tensorrt_cache(&state_dir));
 
     let endpoint_path = match resolve_endpoint() {
         Ok(p) => {

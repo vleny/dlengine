@@ -193,7 +193,11 @@ impl ReplicaExpansion {
                     self.release_reservation();
                     return;
                 }
-                LoadTarget::Cuda { ordinal: ord, vram_limit: Some(remaining) }
+                LoadTarget::Cuda {
+                    ordinal: ord,
+                    vram_limit: Some(remaining),
+                    cache: self.engine.tensorrt_cache_info(&self.slot),
+                }
             } else {
                 LoadTarget::Cpu
             }
@@ -257,6 +261,32 @@ impl Drop for ReplicaExpansion {
 }
 
 impl Engine {
+    /// TensorRT engine cache identity/directory for `slot`. `None` in builds without the
+    /// `tensorrt` feature, so GPU sessions keep the existing behavior.
+    pub(crate) fn tensorrt_cache_info(&self, slot: &ModelSlot) -> Option<crate::runtime::TensorRtCacheInfo> {
+        #[cfg(feature = "tensorrt")]
+        {
+            Some(crate::runtime::TensorRtCacheInfo {
+                model_id: slot.model_id.clone(),
+                sha256: slot.sha256.clone(),
+                precision: slot.precision,
+                dir: crate::tensorrt_cache::session_dir(&self.store_dir, &slot.sha256),
+            })
+        }
+        #[cfg(not(feature = "tensorrt"))]
+        {
+            let _ = slot;
+            None
+        }
+    }
+
+    /// Delete expired TensorRT engine cache directories of models that are no longer registered.
+    #[cfg(feature = "tensorrt")]
+    pub fn cleanup_expired_tensorrt_cache(self: &Arc<Self>) {
+        let protected: BTreeSet<String> = read_lock(&self.models).values().map(|slot| slot.sha256.clone()).collect();
+        crate::tensorrt_cache::cleanup_expired(&self.store_dir, &protected);
+    }
+
     /// Lease the registered slot for `model_id`: the registration snapshot a request executes
     /// against. Returns `MODEL_FAILED` for a terminal error state and `MODEL_NOT_LOADED` when the
     /// model is not registered. The lease must be released at terminal response.
@@ -1090,7 +1120,11 @@ impl Engine {
                 break;
             };
             self.evict_for_model_limit(slot).map_err(LoadFail::Transient)?;
-            let target = LoadTarget::Cuda { ordinal, vram_limit: Some(remaining.max(estimate)) };
+            let target = LoadTarget::Cuda {
+                ordinal,
+                vram_limit: Some(remaining.max(estimate)),
+                cache: self.tensorrt_cache_info(slot),
+            };
             match self.build_primary(slot, &target) {
                 Ok(backends) => return Ok(backends),
                 Err(LoadFail::CudaInit(msg)) => {
