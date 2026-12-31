@@ -15,12 +15,14 @@
 //! with a visible `dlengine: CUDA preprocessing unavailable (...); falling back to CPU` warning.
 //!
 //! Result tolerance relative to the CPU path (`src/geom.rs`):
-//! - letterbox: the kernel mirrors the CPU half-pixel bilinear + u8 rounding + `/255`
-//!   arithmetic, so elements differ by at most one 8-bit step (`1/255`) and only where f32
-//!   weights land on the opposite side of a rounding boundary from the CPU's f64 weights.
+//! - letterbox: sample coordinates are computed in f64 from host-precomputed axis scales (the
+//!   CPU sample tables are f64 too), the bilinear weights are applied in f32 and normalization
+//!   uses a host-uploaded 256-entry table bit-identical to `q as f32 / 255.0`, so elements
+//!   differ by at most one 8-bit step (`1/255`) and only where the f32 interpolation lands on
+//!   the opposite side of a `.5` rounding boundary from the CPU's f64 weights.
 //! - classification (PIL two-pass resize + center crop): the host computes the same fixed-point
-//!   sample plans and the kernel performs the identical i64 accumulation, so the output is
-//!   bit-identical to the CPU path.
+//!   sample plans and the kernel performs the identical accumulation in i32 (the worst-case sum
+//!   stays below 2^31), so the output is bit-identical to the CPU path.
 //!
 //! Setting `VLENY_CUDA_PREPROCESS=0` disables the GPU path; `VLENY_TENSOR_SCRATCH_MAX_BYTES`
 //! bounds the reusable per-replica device scratch (source upload + PIL intermediate + plans)
@@ -33,6 +35,24 @@ use std::ffi::c_void;
 /// Precompiled PTX (NUL-terminated for `cuModuleLoadData`).
 #[cfg(windows)]
 const PREPROCESS_PTX: &[u8] = concat!(include_str!("cuda/preprocess.ptx"), "\0").as_bytes();
+
+/// Bytes of the 256-entry f32 normalization table uploaded to each preprocessor.
+const NORM_LUT_BYTES: usize = 256 * std::mem::size_of::<f32>();
+
+/// Upper bound of device memory held outside ONNX Runtime by one replica's CUDA preprocessing
+/// scratch (normalization table plus the configurable scratch cap), for VRAM accounting.
+/// Zero when CUDA preprocessing is disabled or not implemented on this platform.
+pub(crate) fn device_scratch_reserve_bytes() -> u64 {
+    if cfg!(windows) && cuda_preprocess_enabled() {
+        let cap = crate::engine::scheduler::tensor_scratch_max_bytes();
+        if cap == 0 {
+            return 0;
+        }
+        (cap as u64).saturating_add(NORM_LUT_BYTES as u64)
+    } else {
+        0
+    }
+}
 
 /// Environment variable toggling CUDA preprocessing (disabled only when set to `0`).
 pub(crate) const ENV_CUDA_PREPROCESS: &str = "VLENY_CUDA_PREPROCESS";
@@ -169,7 +189,7 @@ impl CudaPreprocessor {
 
 #[cfg(windows)]
 mod win {
-    use super::{CudaImage, CudaPreprocessParams, PREPROCESS_PTX};
+    use super::{CudaImage, CudaPreprocessParams, NORM_LUT_BYTES, PREPROCESS_PTX};
     use crate::geom::{self, PilPlan};
     use crate::manifest::Task;
     use crate::runtime::cuda_driver::{self, Function, Module, Stream};
@@ -181,9 +201,13 @@ mod win {
         _module: Module,
         pub(super) stream: Stream,
         funcs: Funcs,
+        lut: DeviceBuf,
         src: DeviceBuf,
         inter: DeviceBuf,
         plan: DeviceBuf,
+        /// Host copy of the plan data currently resident in `plan`; reused when the next request
+        /// produces the same plan (same task, target and image sizes) to skip the H2D copy.
+        plan_cached: Vec<i64>,
         max_bytes: usize,
         pub(super) disabled: bool,
         #[cfg(test)]
@@ -200,6 +224,16 @@ mod win {
         pil_crop_f16: Function,
     }
 
+    /// Maximum host-side plan copy kept for reuse across requests.
+    const PLAN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    enum EnsureError {
+        /// Stream synchronization before reallocating failed (fatal; disables the GPU path).
+        Sync(String),
+        /// Device allocation failed (transient; only declines this request).
+        Alloc(String),
+    }
+
     #[derive(Default)]
     struct DeviceBuf {
         ptr: u64,
@@ -207,17 +241,13 @@ mod win {
     }
 
     impl DeviceBuf {
-        fn ensure(&mut self, bytes: usize) -> Result<(), String> {
-            if bytes <= self.cap {
-                return Ok(());
-            }
-            self.free();
+        /// Allocate a fresh buffer of exactly `bytes` (empty buffer for zero bytes).
+        fn alloc(bytes: usize) -> Result<Self, String> {
             if bytes == 0 {
-                return Ok(());
+                return Ok(Self::default());
             }
-            self.ptr = cuda_driver::mem_alloc(bytes)?;
-            self.cap = bytes;
-            Ok(())
+            let ptr = cuda_driver::mem_alloc(bytes)?;
+            Ok(Self { ptr, cap: bytes })
         }
 
         fn free(&mut self) {
@@ -233,6 +263,7 @@ mod win {
         fn drop(&mut self) {
             let _ = cuda_driver::try_set_current_device(self.ordinal);
             let _ = self.stream.synchronize();
+            self.lut.free();
             self.src.free();
             self.inter.free();
             self.plan.free();
@@ -278,15 +309,29 @@ mod win {
                 pil_crop_f16: module.function(b"pil_crop_f16\0")?,
             };
             let stream = Stream::create(ordinal)?;
+            let mut lut = DeviceBuf::alloc(NORM_LUT_BYTES)?;
+            let upload = cuda_driver::memcpy_htod_async(
+                lut.ptr,
+                geom::norm_lut().as_ptr().cast(),
+                NORM_LUT_BYTES,
+                stream.raw(),
+            )
+            .and_then(|()| stream.synchronize());
+            if let Err(e) = upload {
+                lut.free();
+                return Err(e);
+            }
             Ok(Self {
                 ordinal,
                 device_id: ordinal as i32,
                 _module: module,
                 stream,
                 funcs,
+                lut,
                 src: DeviceBuf::default(),
                 inter: DeviceBuf::default(),
                 plan: DeviceBuf::default(),
+                plan_cached: Vec::new(),
                 max_bytes,
                 disabled: false,
                 #[cfg(test)]
@@ -321,10 +366,13 @@ mod win {
             if let Err(code) = cuda_driver::try_set_current_device(self.ordinal) {
                 return self.fail(format!("failed to set current CUDA device (driver error {code})"));
             }
-            // Validation failures (color reduction, >512 MiB tensor, mismatched pixel buffer)
-            // are left to the CPU path so it produces the exact error and item index.
+            // Validation failures (color reduction, >512 MiB tensor, zero-sized image, mismatched
+            // pixel buffer) are left to the CPU path so it produces the exact error and item index.
             for img in images {
                 if !geom::color_fallback_allowed(img.color, params.dst_color) {
+                    return false;
+                }
+                if img.width == 0 || img.height == 0 {
                     return false;
                 }
                 let canvas = (params.target_w as u64)
@@ -464,6 +512,7 @@ mod win {
                 .checked_add(tensor_bytes)
                 .and_then(|v| v.checked_add(inter_total))
                 .and_then(|v| v.checked_add(plan_bytes))
+                .and_then(|v| v.checked_add(NORM_LUT_BYTES))
             {
                 Some(v) => v,
                 None => return false,
@@ -477,7 +526,18 @@ mod win {
                 return false;
             }
             if let Err(e) = self.ensure_buffers(src_total, inter_total, plan_bytes) {
-                return self.fail(e);
+                return match e {
+                    EnsureError::Alloc(e) => {
+                        // Transient allocation failure: decline this request only and keep the
+                        // existing buffers so later requests can retry the GPU path.
+                        tracing::debug!(
+                            error = %e,
+                            "CUDA preprocessing declined request: device scratch allocation failed"
+                        );
+                        false
+                    }
+                    EnsureError::Sync(e) => self.fail(e),
+                };
             }
 
             let stream = self.stream.raw();
@@ -502,49 +562,87 @@ mod win {
             true
         }
 
-        fn ensure_buffers(&mut self, src: usize, inter: usize, plan: usize) -> Result<(), String> {
-            let want = [src, inter, plan];
-            let caps = [&self.src, &self.inter, &self.plan];
-            let mut needed = false;
-            let mut new_total = 0usize;
-            for (cap, req) in caps.iter().zip(want) {
-                let c = cap.cap.max(req);
-                new_total = new_total.saturating_add(c);
-                needed |= req > cap.cap;
-            }
-            if !needed {
+        fn ensure_buffers(&mut self, src: usize, inter: usize, plan: usize) -> Result<(), EnsureError> {
+            let wants = [src, inter, plan];
+            let old_caps = [self.src.cap, self.inter.cap, self.plan.cap];
+            if wants.iter().zip(old_caps).all(|(want, cap)| *want <= cap) {
                 return Ok(());
             }
             // Growing must not leave in-flight kernels pointing at freed memory.
-            self.stream.synchronize()?;
-            if new_total > self.max_bytes {
-                // Release everything and reallocate only what this request needs, keeping the
-                // sum of retained capacities within the cap.
-                self.src.free();
-                self.inter.free();
-                self.plan.free();
+            self.stream.synchronize().map_err(EnsureError::Sync)?;
+            let mut retained = 0usize;
+            for (want, cap) in wants.iter().zip(old_caps) {
+                retained = retained.saturating_add((*want).max(cap));
             }
-            self.src.ensure(src)?;
-            self.inter.ensure(inter)?;
-            self.plan.ensure(plan)?;
+            // Retaining every capacity is fine within the cap; otherwise shrink to exactly what
+            // this request needs so the sum of retained capacities stays within the cap.
+            let budget = self.max_bytes.saturating_sub(NORM_LUT_BYTES);
+            let targets = if retained > budget {
+                wants
+            } else {
+                [
+                    wants[0].max(old_caps[0]),
+                    wants[1].max(old_caps[1]),
+                    wants[2].max(old_caps[2]),
+                ]
+            };
+            // Allocate the replacement buffers before releasing the old ones so a failed
+            // allocation leaves the preprocessor's buffers intact for the next request.
+            let replace = [
+                targets[0] != old_caps[0],
+                targets[1] != old_caps[1],
+                targets[2] != old_caps[2],
+            ];
+            let mut staged = [DeviceBuf::default(), DeviceBuf::default(), DeviceBuf::default()];
+            for i in 0..3 {
+                if replace[i] {
+                    match DeviceBuf::alloc(targets[i]) {
+                        Ok(buf) => staged[i] = buf,
+                        Err(e) => {
+                            for buf in &mut staged {
+                                buf.free();
+                            }
+                            return Err(EnsureError::Alloc(e));
+                        }
+                    }
+                }
+            }
+            let [new_src, new_inter, new_plan] = staged;
+            if replace[0] {
+                self.src.free();
+                self.src = new_src;
+            }
+            if replace[1] {
+                self.inter.free();
+                self.inter = new_inter;
+            }
+            if replace[2] {
+                self.plan.free();
+                self.plan = new_plan;
+                self.plan_cached.clear();
+            }
             Ok(())
         }
 
         fn upload(
-            &self,
+            &mut self,
             common: &[CommonPlan],
             images: &[CudaImage<'_>],
             plan_data: &[i64],
             plan_bytes: usize,
             stream: *mut c_void,
         ) -> Result<(), String> {
-            if plan_bytes > 0 {
+            if plan_bytes > 0 && self.plan_cached.as_slice() != plan_data {
                 cuda_driver::memcpy_htod_async(
                     self.plan.ptr,
                     plan_data.as_ptr().cast(),
                     plan_bytes,
                     stream,
                 )?;
+                self.plan_cached.clear();
+                if plan_bytes <= PLAN_CACHE_MAX_BYTES {
+                    self.plan_cached.extend_from_slice(plan_data);
+                }
             }
             for (cm, img) in common.iter().zip(images) {
                 if cm.src_bytes == 0 {
@@ -607,7 +705,12 @@ mod win {
                 let mut a_ch = geom.content_h as i32;
                 let mut a_left = geom.left as i32;
                 let mut a_top = geom.top as i32;
-                let mut args: [*mut c_void; 14] = [
+                // CPU OpenCV sampling uses `(i + 0.5) * src_len / dst_len - 0.5`; the kernel
+                // evaluates the same expression in f64 from these host-precomputed scales.
+                let mut a_scale_x = img.width as f64 / geom.content_w as f64;
+                let mut a_scale_y = img.height as f64 / geom.content_h as f64;
+                let mut a_lut = self.lut.ptr as *mut c_void;
+                let mut args: [*mut c_void; 17] = [
                     std::ptr::addr_of_mut!(a_src).cast(),
                     std::ptr::addr_of_mut!(a_dst).cast(),
                     std::ptr::addr_of_mut!(a_src_w).cast(),
@@ -622,6 +725,9 @@ mod win {
                     std::ptr::addr_of_mut!(a_ch).cast(),
                     std::ptr::addr_of_mut!(a_left).cast(),
                     std::ptr::addr_of_mut!(a_top).cast(),
+                    std::ptr::addr_of_mut!(a_scale_x).cast(),
+                    std::ptr::addr_of_mut!(a_scale_y).cast(),
+                    std::ptr::addr_of_mut!(a_lut).cast(),
                 ];
                 cuda_driver::launch_kernel(func, grid, block, stream, &mut args)?;
             }
@@ -723,7 +829,8 @@ mod win {
                     let mut a_dh = plan.dst_h_resized as i32;
                     let mut a_offs = v_offs as *mut c_void;
                     let mut a_taps = v_taps as *mut c_void;
-                    let mut args: [*mut c_void; 15] = [
+                    let mut a_lut = self.lut.ptr as *mut c_void;
+                    let mut args: [*mut c_void; 16] = [
                         std::ptr::addr_of_mut!(a_base).cast(),
                         std::ptr::addr_of_mut!(a_base_w).cast(),
                         std::ptr::addr_of_mut!(a_base_ch).cast(),
@@ -739,6 +846,7 @@ mod win {
                         std::ptr::addr_of_mut!(a_dh).cast(),
                         std::ptr::addr_of_mut!(a_offs).cast(),
                         std::ptr::addr_of_mut!(a_taps).cast(),
+                        std::ptr::addr_of_mut!(a_lut).cast(),
                     ];
                     let func = if params.f16 { self.funcs.pil_v_f16 } else { self.funcs.pil_v_f32 };
                     let grid = (
@@ -775,7 +883,8 @@ mod win {
                     let mut a_th = params.target_h as i32;
                     let mut a_xoff = x_off;
                     let mut a_yoff = y_off;
-                    let mut args: [*mut c_void; 13] = [
+                    let mut a_lut = self.lut.ptr as *mut c_void;
+                    let mut args: [*mut c_void; 14] = [
                         std::ptr::addr_of_mut!(a_base).cast(),
                         std::ptr::addr_of_mut!(a_base_w).cast(),
                         std::ptr::addr_of_mut!(a_base_h).cast(),
@@ -789,6 +898,7 @@ mod win {
                         std::ptr::addr_of_mut!(a_th).cast(),
                         std::ptr::addr_of_mut!(a_xoff).cast(),
                         std::ptr::addr_of_mut!(a_yoff).cast(),
+                        std::ptr::addr_of_mut!(a_lut).cast(),
                     ];
                     let func = if params.f16 { self.funcs.pil_crop_f16 } else { self.funcs.pil_crop_f32 };
                     let grid = (
@@ -811,6 +921,9 @@ mod win {
         }
     }
 
+    /// Append `plan` to the flat plan buffer uploaded to the device. Each tap is stored as two
+    /// i64 slots (`off as i64`, `w as i64`); the kernels read them as `PlanTap { off, w: i32 }`
+    /// (little-endian low half of the second slot, high half zero since weights are >= 0).
     fn append_plan(data: &mut Vec<i64>, plan: &PilPlan) -> PlanRef {
         let offs = data.len();
         for &o in &plan.offsets {
@@ -828,10 +941,11 @@ mod win {
 /// GPU-vs-CPU conformance for the fused preprocessing kernels. These tests drive the CUDA
 /// kernels directly (no ONNX Runtime session or model package needed) and are skipped when no
 /// CUDA device/driver is available. Tolerance contract:
-/// - letterbox: OpenCV half-pixel bilinear is computed in f32 on the GPU versus f64 on the CPU,
-///   so a sample landing within f32 rounding error of a `.5` quantization boundary may round to
-///   the adjacent `u8` step; each output element is within `1/255` (plus one FP16 ulp when the
-///   output is rounded to FP16) of the CPU result.
+/// - letterbox: sample positions are computed in f64 on both sides; the GPU applies the
+///   bilinear weights in f32 versus f64 on the CPU and normalizes through the host-uploaded
+///   `/255` table, so a sample landing within f32 rounding error of a `.5` quantization boundary
+///   may round to the adjacent `u8` step; each output element is within `1/255` (plus one FP16
+///   ulp when the output is rounded to FP16) of the CPU result.
 /// - classification: PIL resize/center-crop fixed-point taps are computed identically on the
 ///   host and applied with exact integer arithmetic on the GPU, so results are bit-identical.
 #[cfg(all(test, windows))]
@@ -977,10 +1091,24 @@ mod tests {
             (13u32, 7u32, ColorFormat::Rgb, ColorFormat::Bgr),
             (32, 24, ColorFormat::Gray, ColorFormat::Rgb),
             (24, 20, ColorFormat::Bgr, ColorFormat::Rgb),
+            // Single-axis changes against a non-square target: height only (vertical pass reads
+            // the source with the channel map) and width only (horizontal pass + crop kernel).
+            (24, 30, ColorFormat::Rgb, ColorFormat::Bgr),
+            (24, 30, ColorFormat::Gray, ColorFormat::Rgb),
+            (30, 20, ColorFormat::Rgb, ColorFormat::Bgr),
+            (30, 20, ColorFormat::Gray, ColorFormat::Bgr),
+            (30, 20, ColorFormat::Bgr, ColorFormat::Rgb),
         ] {
             cases.push(Case { w, h, src_color, dst_color, target_w: 24, target_h: 20, seed: 99 });
         }
         cases
+    }
+
+    /// Alternating 0/255 byte pattern: maximizes the bilinear difference between f32 and f64
+    /// sample positions on extreme downscales.
+    fn alternating_pixels(w: u32, h: u32, color: ColorFormat) -> Vec<u8> {
+        let n = w as usize * h as usize * color.channels();
+        (0..n).map(|i| if i % 2 == 0 { 0 } else { 255 }).collect()
     }
 
     #[test]
@@ -1016,6 +1144,50 @@ mod tests {
                         case.h,
                         case.src_color.as_str(),
                         case.dst_color.as_str(),
+                        case.target_w,
+                        case.target_h
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letterbox_large_downscale_keeps_one_step_tolerance() {
+        // A 65536-pixel source axis downscaled to 1000: a f32 sample scale drifts by ~5.6e-3 px,
+        // enough for the alternating 0/255 pattern to differ by two u8 steps; the f64 scale only
+        // leaves f32 interpolation rounding (at most one u8 step).
+        let Some(mut pre) = available() else { return };
+        let cases = [
+            Case { w: 65536, h: 1, src_color: ColorFormat::Rgb, dst_color: ColorFormat::Bgr, target_w: 1000, target_h: 1, seed: 5 },
+            Case { w: 1, h: 65536, src_color: ColorFormat::Rgb, dst_color: ColorFormat::Bgr, target_w: 1, target_h: 1000, seed: 5 },
+        ];
+        for case in cases {
+            let pixels = alternating_pixels(case.w, case.h, case.src_color);
+            let image = CudaImage { width: case.w, height: case.h, color: case.src_color, pixels: &pixels };
+            for f16 in [false, true] {
+                let params = CudaPreprocessParams {
+                    target_w: case.target_w,
+                    target_h: case.target_h,
+                    dst_color: case.dst_color,
+                    task: Task::Detection,
+                    f16,
+                };
+                let raw = preprocess_gpu(&mut pre, std::slice::from_ref(&image), &params);
+                let (gpu, cpu): (Vec<f32>, Vec<f32>) = if f16 {
+                    let cpu_f16 = cpu_f16_bits(&case, &pixels, Task::Detection);
+                    let cpu = cpu_f16.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect();
+                    (raw_f32_from_f16(&raw), cpu)
+                } else {
+                    (raw_f32(&raw), cpu_f32(&case, &pixels, Task::Detection))
+                };
+                let tol = 1.0 / 255.0 + if f16 { 1.0 / 1024.0 } else { 1e-6 };
+                for (i, (&g, &c)) in gpu.iter().zip(&cpu).enumerate() {
+                    assert!(
+                        (g - c).abs() <= tol,
+                        "large letterbox {}x{} -> {}x{} f16={f16}: element {i} GPU {g} vs CPU {c} exceeds {tol}",
+                        case.w,
+                        case.h,
                         case.target_w,
                         case.target_h
                     );
@@ -1129,6 +1301,12 @@ mod tests {
         // Color reduction is validated by the CPU path (exact error and item index).
         let params = CudaPreprocessParams { dst_color: ColorFormat::Gray, ..params };
         assert!(!pre.preprocess(std::slice::from_ref(&image), &params, ptr as *mut c_void, bytes));
+        assert!(pre.is_available());
+        // Zero-sized images are rejected by the CPU path as well.
+        let params = CudaPreprocessParams { dst_color: ColorFormat::Rgb, ..params };
+        let empty: [u8; 0] = [];
+        let zero = CudaImage { width: 0, height: 8, color: ColorFormat::Rgb, pixels: &empty };
+        assert!(!pre.preprocess(std::slice::from_ref(&zero), &params, ptr as *mut c_void, bytes));
         assert!(pre.is_available());
         cuda_driver::mem_free(ptr);
     }

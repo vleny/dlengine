@@ -1155,7 +1155,7 @@ impl Engine {
         // Pick the allowed CUDA device with the most remaining budget that can hold one replica.
         // If session creation fails on that device, retry the remaining allowed devices before
         // falling back to CPU.
-        let estimate = estimate_model_vram(slot);
+        let estimate = cuda_replica_vram_estimate(slot);
         let mut remaining_candidates = candidates;
         let mut errors: Vec<String> = Vec::new();
         let mut last_cuda_error: Option<(usize, String)> = None;
@@ -1630,10 +1630,16 @@ pub fn estimate_model_vram(slot: &ModelSlot) -> u64 {
     file.saturating_add(CUDA_SESSION_OVERHEAD_BYTES)
 }
 
+/// VRAM booked for one CUDA replica: the model estimate plus the CUDA preprocessing scratch
+/// reserve (normalization table and the configurable scratch cap, when enabled).
+fn cuda_replica_vram_estimate(slot: &ModelSlot) -> u64 {
+    estimate_model_vram(slot).saturating_add(crate::cuda_preprocess::device_scratch_reserve_bytes())
+}
+
 /// Estimated VRAM occupied by one resident replica on `device` (0 on CPU).
 pub(crate) fn backend_vram_estimate(slot: &ModelSlot, device: &crate::runtime::BackendDevice) -> u64 {
     if device.is_cuda {
-        estimate_model_vram(slot)
+        cuda_replica_vram_estimate(slot)
     } else {
         0
     }

@@ -1708,7 +1708,7 @@ pub struct Prepared {
 }
 
 /// 256-entry lookup table for `v as f32 / 255.0`; bit-identical to the division.
-fn norm_lut() -> &'static [f32; 256] {
+pub(crate) fn norm_lut() -> &'static [f32; 256] {
     static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     LUT.get_or_init(|| {
         let mut lut = [0f32; 256];
