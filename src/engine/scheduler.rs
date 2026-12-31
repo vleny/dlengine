@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use super::execute::{cuda_run_session, decode_item, parallel_map_slots, preprocess_item};
+use super::execute::{CudaRunAttempt, cuda_run_session, decode_item, parallel_map_slots, preprocess_item};
 use super::{
     Backend, CancelToken, Engine, MAX_EVENT_WAIT, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot,
     PreparedRequest, RawSessionOutputs, RunOutput, WaiterEvent,
@@ -241,9 +241,21 @@ enum BatchStageOutcome {
     },
 }
 
-/// Result of the GPU preprocessing attempt for a cross-request batch.
+/// Result of the GPU preprocessing attempt for a cross-request batch. `Run` carries the outputs
+/// so the caller can release the budget permit and input tensor before decoding, matching the
+/// CPU path.
 enum BatchGpuAttempt {
     Done(CResult<pb::InferResult>),
+    Run {
+        guard: ReplicaGuard,
+        delivery: BatchDelivery,
+        outs: RawSessionOutputs,
+        active: Vec<usize>,
+        work: Vec<BatchItem>,
+        infer_ns: u64,
+        workers: usize,
+        batch_size: InputSize,
+    },
     Fallback(ReplicaGuard, BatchDelivery),
 }
 
@@ -941,7 +953,6 @@ impl Engine {
         slot: &Arc<ModelSlot>,
         guard: ReplicaGuard,
         mut delivery: BatchDelivery,
-        batch_start: Instant,
     ) -> BatchGpuAttempt {
         if !guard.backend().is_some_and(|b| lock(b).has_cuda_preprocess()) {
             return BatchGpuAttempt::Fallback(guard, delivery);
@@ -991,45 +1002,57 @@ impl Engine {
             }
         }
         let params = CudaPreprocessParams { target_w, target_h, dst_color, task, f16: T::SIZE == 2 };
+        let shape = [total_items, 3, target_h as usize, target_w as usize];
+        let Some(tensor_bytes) = shape.iter().try_fold(T::SIZE, |acc, &d| acc.checked_mul(d)) else {
+            return BatchGpuAttempt::Fallback(guard, delivery);
+        };
         let first_rid = delivery.members[active[0]].entry.request_id.clone();
         let t0 = Instant::now();
         let ready = stage_guard(&slot.model_id, &first_rid, STAGE_PREPROCESS, || {
-            let Some(backend) = guard.backend() else { return false };
+            let backend = guard.backend()?;
             let mut backend = lock(backend);
-            backend.cuda_preprocess(&images, &params)
+            let mut tensor = backend.cuda_input_tensor::<T>(&shape).ok()?;
+            let dest = tensor.data_ptr_mut();
+            if dest.is_null() {
+                return None;
+            }
+            backend.cuda_preprocess(dest, tensor_bytes, &images, &params).then_some(tensor)
         });
         let preprocess_ns = t0.elapsed().as_nanos() as u64;
         drop(images);
-        if !ready {
+        let Some(tensor) = ready else {
             return BatchGpuAttempt::Fallback(guard, delivery);
-        }
+        };
         for &idx in &active {
             delivery.members[idx].preprocess_ns = preprocess_ns;
         }
         let workers = preprocess_workers(total_items);
-        if active.len() > 1 {
-            self.batch_executions.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(
-                model_id = %slot.model_id,
-                requests = active.len(),
-                items = total_items,
-                "cross-request batch for model `{}`: {} requests, {} items",
-                slot.model_id,
-                active.len(),
-                total_items
-            );
-        }
+        // Announce only once the GPU run is taken or terminally failed; a fallback runs the CPU
+        // batch path, which does its own announcement.
+        let announce = || {
+            if active.len() > 1 {
+                self.batch_executions.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    model_id = %slot.model_id,
+                    requests = active.len(),
+                    items = total_items,
+                    "cross-request batch for model `{}`: {} requests, {} items",
+                    slot.model_id,
+                    active.len(),
+                    total_items
+                );
+            }
+        };
         let panic_rid = first_rid;
         let t0 = Instant::now();
-        let outs = match cuda_run_session::<T>(
-            &guard,
-            slot,
-            &panic_rid,
-            &[total_items, 3, target_h as usize, target_w as usize],
-            0,
-        ) {
-            Ok(outs) => outs,
-            Err(e) => {
+        let outs = match cuda_run_session::<T>(&guard, slot, &panic_rid, &tensor) {
+            CudaRunAttempt::Outputs(outs) => {
+                announce();
+                outs
+            }
+            CudaRunAttempt::Fallback => return BatchGpuAttempt::Fallback(guard, delivery),
+            CudaRunAttempt::Error(e) => {
+                announce();
                 let panicked = e.panic_logged();
                 for &i in &active {
                     let rid = &delivery.members[i].entry.request_id;
@@ -1044,19 +1067,10 @@ impl Engine {
             }
         };
         let infer_ns = t0.elapsed().as_nanos() as u64;
-        let output = RunOutput::attach(guard, outs);
-        let result = Self::decode_batch(
-            slot,
-            &mut delivery,
-            &output.outs,
-            active,
-            work,
-            batch_start,
-            infer_ns,
-            workers,
-            batch_size,
-        );
-        BatchGpuAttempt::Done(result)
+        // Drop the device input tensor before handing the outputs back; the caller releases the
+        // budget permit before decoding, matching the CPU path.
+        drop(tensor);
+        BatchGpuAttempt::Run { guard, delivery, outs, active, work, infer_ns, workers, batch_size }
     }
 
     fn run_batch_prec<T: RunElem>(
@@ -1126,9 +1140,26 @@ impl Engine {
 
         let batch_start = Instant::now();
         // Try the fused GPU preprocessing path while holding the same budget permit; on any
-        // fallback the untouched delivery and guard continue through the CPU path below.
-        let (guard, mut delivery) = match self.run_batch_gpu::<T>(slot, guard, delivery, batch_start) {
+        // fallback the guard and delivery continue through the CPU path below.
+        let (guard, mut delivery) = match self.run_batch_gpu::<T>(slot, guard, delivery) {
             BatchGpuAttempt::Done(res) => return res,
+            BatchGpuAttempt::Run { guard, mut delivery, outs, active, work, infer_ns, workers, batch_size } => {
+                // The input tensor and budget permit are no longer needed once the run has
+                // produced host-side outputs; release them before decoding like the CPU path.
+                drop(permit);
+                let output = RunOutput::attach(guard, outs);
+                return Self::decode_batch(
+                    slot,
+                    &mut delivery,
+                    &output.outs,
+                    active,
+                    work,
+                    batch_start,
+                    infer_ns,
+                    workers,
+                    batch_size,
+                );
+            }
             BatchGpuAttempt::Fallback(guard, delivery) => (guard, delivery),
         };
         let len: usize = delivery
