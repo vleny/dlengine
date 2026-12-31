@@ -98,6 +98,7 @@ just build
 - 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
 - GPU 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；默认 CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
+- GPU 会话创建时初始化 CUDA 预处理（见“GPU 预处理”）；不可用或运行期失败时仅预处理回退 CPU 并 stderr 告警，会话本身不回退 CPU。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider`（启用 `tensorrt` feature 时还包括 `TensorrtExecutionProvider`）才判定 GPU 不可用并回退；API 不可用或无子图信息时按 GPU 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`（`tensorrt` feature 下为 `dlengine: could not verify TensorRT/CUDA EP graph assignment ...; assuming GPU`）。
 - 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图，其余节点优先由 CUDA EP 执行，CUDA EP 不支持的节点由隐式 CPU EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 10.14.1.48；建议设置 `VLENY_TENSORRT_HOME`（或 `TENSORRT_HOME`）指向其根目录或 `lib`，未设置时依赖系统 `PATH`；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。版本与环境配置见“部署（Windows）”。
 - TensorRT 会话设置 `device_id`，并对静态形状图启用 engine cache（`trt_engine_cache_enable=1`，缓存目录 `<cache_root>/<model.sha256>/`，由 `VLENY_TENSORRT_CACHE` / `VLENY_TENSORRT_CACHE_DIR` 控制，见“环境变量”）；TensorRT 版本、GPU 型号与输入形状由 ORT 自带缓存文件名区分。动态形状图不启用 engine cache（仍按现有逻辑回退纯 CUDA），FP16/INT8、动态形状 profile、workspace 上限等使用 ORT 默认值；显存预算与 `with_memory_limit` 仅约束 CUDA EP，TensorRT 实际占用可能超出估算。
@@ -168,6 +169,18 @@ just build
 - **跨请求动态合批**：对 `graph.batchable` 模型（所有绑定 batch 维动态），当并发请求在副本等待队列中排队时，队首请求领取空闲副本后按队列优先级（EDF / FIFO / 1 秒老化）连续取走同模型其他已就绪的等待请求，合并为一次推理（输入 batch 维为各请求项数之和），执行后按请求拆分结果，各请求的 `params` 独立生效。仅合并有效尺寸相同的请求；有效尺寸不同的等待请求不合并、不报错，留在队列等待同尺寸队首，分别执行。不引入等待窗口或定时器，单独到达的请求不增加额外延迟；非 batchable 模型或条件不满足时按原路径单独执行。合并条件：总项数不超过 `VLENY_BATCH_MAX_ITEMS`（默认 64，0 禁用跨请求合批），合并输入张量不超过 512 MiB。已取消、超过 `grpc-timeout` 或关停宽限的等待请求不纳入并各自返回错误；预处理错误仅使对应请求失败；推理返回错误或 panic 使整批请求得到相同 `ENGINE_UNAVAILABLE` 错误并按现有规则丢弃重建副本；后处理或响应大小错误仅使对应请求失败。整批只占用一个副本和一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可，等待预算期间成员超时或取消会先移出该成员再以更小尺寸重试。`timing.wait_ns` 为从请求开始到批次开始执行的时间，`infer_ns` 为该请求经历的批执行时间，预处理/后处理为各自实际耗时。批次执行期间成员不再响应取消（与取得副本后运行至完成的现有语义一致）。
 - **并行预处理**：同一请求内多项预处理按项分片并行执行（每项结果写入独立槽位，顺序与错误语义不变）；并发度取 `VLENY_PREPROCESS_THREADS`（默认 `min(CPU 核数, 4)`，解析失败或 0 按默认），上限为请求项数。非合批路径在全部张量未超出总载荷上限时同样先并行预处理全部项、再逐项推理；超出时退回逐项串行。
 - **并行后处理**：多图请求的后处理（解码、NMS、掩码上采样与 RLE、关键点等）同样按项分片并行执行，并发度与预处理一致；结果顺序与错误语义不变。非合批路径每推理完 `并发度` 项即并行解码该批输出，以限制同时保留的输出张量。
+
+### GPU 预处理
+
+- **适用范围**：仅实际使用 CUDA/TensorRT 的 GPU 会话（Windows，`cuda`/`auto` 成功创建 GPU 会话且未禁用）启用；CPU 会话、GPU 回退 CPU 的会话与 OpenVINO 会话保持原 CPU 路径不变。CUDA 预处理初始化或运行失败不改变会话设备与模型状态，只影响预处理执行位置。
+- **融合范围**：letterbox（OpenCV half-pixel 双线性、`114` padding、通道映射、`/255`）与 classification（PIL 两遍定点 resize + center crop、通道映射、`/255`）在 GPU 一次完成；原始像素只做一次 HtoD 上传，不再回传主机，结果直接写入设备输入张量（NCHW，FP32/FP16 与模型精度一致，批槽位连续），经 ORT `IoBinding` 在共享 CUDA stream 上交给 CUDA/TensorRT EP 推理，输出拷回 pinned 主机内存后由既有后处理读取。三级预处理参数优先级、letterbox padding 与 shm 零拷贝语义不变。
+- **分支覆盖**：单图、同请求合批、分窗推理、并行预处理多图以及跨请求动态合批都走设备槽位；GPU 路径同样申请一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可并受取消/`grpc-timeout` 约束。
+- **与 TensorRT engine cache**：`TensorrtExecutionProvider` 与 CUDA EP 使用同一 stream，engine cache 的命中、新建及回退纯 CUDA 都复用该 stream；预处理在会话执行前完成，缓存优先级与目录/清理规则不变，缓存的 engine 不改变预处理路径与下述容差。
+- **结果容差**：letterbox 在 GPU 以 f32 计算双线性权重（CPU 为 f64），仅当采样值落在 `.5` 量化边界附近时可能差 1 个 u8 台阶，逐元素与 CPU 路径相差 ≤ `1/255`（FP16 输出另叠加 1 个 FP16 ulp 舍入）；classification 的定点权重在主机按 CPU 相同规则生成、GPU 仅做精确 i64 累加，结果与 CPU 路径逐位一致（容差 0）。一致性用例（`src/cuda_preprocess.rs` 测试模块）覆盖 CPU/GPU 两路径、FP32/FP16、颜色映射与批槽位，无 CUDA 设备时跳过。
+- **设备暂存与上限**：每个会话副本复用一组设备暂存（源图、输入张量、classification 中间缓冲、采样计划），总容量受 `VLENY_TENSOR_SCRATCH_MAX_BYTES` 约束（默认每副本 64 MiB）；超过上限的请求改用 CPU 路径（debug 日志），`VLENY_TENSOR_SCRATCH_MAX_BYTES=0` 禁用设备暂存与 CUDA 预处理。`VLENY_CUDA_PREPROCESS=0` 仅禁用 CUDA 预处理。
+- **回退**：初始化失败（非 Windows、驱动缺少所需符号、PTX 加载失败等）stderr 告警一次 `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`，GPU 会话仍正常创建并使用 CPU 预处理；运行期驱动或内核失败同样告警一次并禁用该副本的 CUDA 预处理，当前请求改走 CPU 路径重做预处理，结果与错误语义同 CPU 路径。未超上限的校验类失败（颜色降维、超 512 MiB 画布、载荷长度不符）直接交给 CPU 路径以保留原始错误与 `item_index`。
+- **实现与重新生成**：`src/cuda/preprocess.cu` 经 clang 离线编译为 `src/cuda/preprocess.ptx` 并随仓库提交、`include_str!` 嵌入二进制，运行时由 NVIDIA 驱动 JIT（仅用已有 `nvcuda.dll` 驱动 API，不需要 NVRTC、CUDA Toolkit 或构建期 CUDA 依赖）。重新生成（开发者机器，clang 支持 CUDA device-only）：
+  `clang -x cuda --cuda-device-only -nocudalib -nocudainc --cuda-gpu-arch=sm_60 -O3 -S -o src/cuda/preprocess.ptx src/cuda/preprocess.cu`；PTX 目标 `sm_60`（FP16 内核要求 `sm_53+`），驱动无法加载或 JIT 的旧卡自动回退 CPU。
 
 ### 推理参数
 
@@ -333,7 +346,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理/后处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认；进程启动后首次使用时解析并缓存 |
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS` | `30000` | `LoadModel`/`InspectModel` 分块上传相邻分块间的空闲超时（毫秒），超时返回 `ENGINE_UNAVAILABLE` 并释放已缓冲载荷；`0` 禁用空闲超时（仍遵守 `grpc-timeout`），解析失败按 30000 |
-| `VLENY_TENSOR_SCRATCH_MAX_BYTES` | `67108864`（64 MiB） | 每个副本复用的推理输入张量缓冲上限（字节），超过上限的请求改为一次性分配；`0` 禁用复用，解析失败按 64 MiB |
+| `VLENY_TENSOR_SCRATCH_MAX_BYTES` | `67108864`（64 MiB） | 每个副本复用的推理输入张量缓冲上限（字节），同时限制 GPU 预处理的设备暂存总容量；CPU 路径超过上限的请求改为一次性分配，GPU 预处理超过上限的请求回退 CPU 路径；`0` 禁用复用并禁用 CUDA 预处理，解析失败按 64 MiB |
 | `VLENY_INFERENCE_BUDGET_BYTES` | `1073741824`（1 GiB） | 并发推理输入张量缓冲的进程级预算（字节）；超限时请求排队等待，等待受取消、`grpc-timeout` 与关停宽限约束；单次缓冲申请（分窗时为最大窗口）超过预算返回 `ENGINE_UNAVAILABLE`；`0` 表示不限，解析失败按 1 GiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_DECODE_BUDGET_BYTES` | `536870912`（512 MiB） | 图像解码缓冲的进程级预算（字节）；解码像素在排队、合批期间仍占用额度，释放后归还。超限时解码立即返回 `PAYLOAD_TOO_LARGE`；`0` 表示不限，解析失败按 512 MiB；进程启动后首次使用时解析并缓存 |
 | `VLENY_BATCH_MAX_ITEMS` | `64` | 跨请求动态合批时单批合并的最大项数；`0` 禁用跨请求合批，解析失败按 64；进程启动时（创建引擎时）解析并缓存 |
@@ -341,6 +354,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_MODEL_SELF_HEAL_MAX_RETRIES` | `1` | 单个模型最多自动重载次数；`0` 表示不重试，解析失败按 1；进程启动时（创建引擎时）解析并缓存 |
 | `VLENY_ORT_DYLIB_PATH`、`ORT_DYLIB_PATH` | – | ONNX Runtime 库路径；非空时优先，`VLENY_` 优先于 `ORT_DYLIB_PATH` |
 | `VLENY_ORT_DYLIB_SEARCH_PATH` | – | ONNX Runtime 库搜索目录（可用系统路径分隔符列多个）；按顺序取首个含库文件的目录，优先级低于直接路径、高于 exe 同目录与系统搜索顺序 |
+| `VLENY_CUDA_PREPROCESS` | `1`（开启） | 设为 `0` 禁用 CUDA 预处理（GPU 会话仍创建，预处理走 CPU 路径且不告警）；其他取值或解析失败按开启 |
 | `VLENY_CUDA_HOME`、`CUDA_HOME`、`CUDA_PATH`、`CUDAToolkit_ROOT` | – | CUDA Toolkit 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_CUDNN_HOME`、`CUDNN_HOME`、`CUDNN_PATH`、`CUDNN_ROOT` | – | cuDNN 根目录；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
 | `VLENY_TENSORRT_HOME`、`TENSORRT_HOME` | – | TensorRT 根目录或含 `nvinfer_10.dll` 的 `lib` 目录（仅启用 `tensorrt` feature 的构建读取）；按此顺序取首个非空值，把运行时目录前置到 `PATH`；均未设置时依赖系统 `PATH` |
@@ -427,6 +441,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 ### stderr 速查
 
 - `dlengine: CUDA unavailable (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` / `dlengine: CUDA device cuda:N failed (...); model ... falling back to CPU (actual device: CPU)`：CUDA 不可用，已用 CPU 重建会话（含模型 ID、模型精度与实际设备）。
+- `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`：CUDA 预处理初始化失败或运行期内核/驱动失败，该副本改用 CPU 预处理（只有初始化失败或首次运行失败时告警一次；会话设备与模型状态不变）。
 - `dlengine: TensorRT unavailable (...); falling back to CUDA`：启用 `tensorrt` feature 后 TensorRT EP 不可用，改用纯 CUDA 会话重试；若 CUDA 也失败，回退链不变。
 - `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., engine cache ...)` / `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., no engine cache)`：TensorRT 会话创建前日志；前者含缓存目录，后者用于动态形状图或缓存关闭/目录不可创建。
 - `dlengine: TensorRT engine cache hit for model ... (sha256 ..., precision ..., engine cache ..., N ms)` / `... TensorRT engine cache built ...` / `... TensorRT engine cache empty ...`：TensorRT 会话创建后日志，判定本次复用已有缓存（`hit`）、新建/重新编译（`built`）或未产生缓存文件（`empty`），含耗时。
@@ -477,7 +492,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | Rust | 1.92+（edition 2021） |
 | `ort` | `=2.0.0-rc.15`（`load-dynamic`、`api-24`，要求 ONNX Runtime 1.24+） |
 | ONNX Runtime | 固定 1.32.0，官方 GPU 包下载后校验 SHA-256，DLL 随包放在 exe 同目录 |
-| NVIDIA 驱动 | 支持所用 CUDA 大版本的驱动 |
+| NVIDIA 驱动 | 支持所用 CUDA 大版本的驱动；GPU 预处理使用其 `nvcuda.dll` 驱动 API 加载并 JIT 内嵌 PTX，无额外运行时文件或构建期依赖 |
 | CUDA | CUDA 13 包需 13.0+，CUDA 12 包需 12.8+；大版本须与 ORT GPU 包一致 |
 | cuDNN | 9.x（provider 链接 `cudnn64_9.dll`） |
 | TensorRT | 10.14.1.48（ORT 1.32.0 Windows 构建版本）；CUDA 13 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-13.0`，CUDA 12 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-12.9`；需提供 `nvinfer_10.dll`、`nvonnxparser_10.dll`（`nvinfer_plugin_10.dll` 为可选插件库） |
@@ -497,6 +512,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 - 包内容：`dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译；OpenVINO 版以 `--features openvino` 编译）；默认版含 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`，TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（TensorRT 版共四个 DLL，均取自同一官方 ORT GPU 包 `lib/`）；OpenVINO 版含 CPU 包的 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`，以及 OpenVINO EP 插件 CPU 子集（`onnxruntime_providers_openvino_plugin.dll`、`openvino.dll`、`openvino_onnx_frontend.dll`、`openvino_ir_frontend.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_auto_plugin.dll`、`openvino_auto_batch_plugin.dll`、`openvino_hetero_plugin.dll`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`、`tbbmalloc_proxy.dll`，均取自同一官方 NuGet 包，不含 GPU/NPU 插件），并附按已打包 DLL 重新生成的 `openvino_runtime.manifest`（Windows SxS 私有程序集清单，只列出随包 DLL；原包清单含 GPU/NPU DLL，缺文件会导致 SxS 激活失败）与 `third-party-programs.txt`；`vc=1` 时各包另含 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（取自本机 Visual Studio `VC/Redist`）。
 - 回退由引擎完成：TensorRT 会话创建失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；engine cache 命中或新建失败时同样回退纯 CUDA，不额外清空缓存重试；CUDA 会话创建或 EP 图分配核对失败则尝试其余候选卡并最终回退 CPU（不依赖 ONNX Runtime 自动切换）；OpenVINO 版 CPU 会话创建失败或未分配到图节点时 stderr 记 `OpenVINO unavailable`，改用默认 CPU EP；会话预热失败使模型进入终态 `MODEL_FAILED`（`Backend`），不回退 CPU。
 - 无 NVIDIA GPU 的机器无需 CUDA/cuDNN/TensorRT，`auto` 自动回退 CPU；默认 CPU 路径只需 `onnxruntime.dll`，OpenVINO 版还需插件及同目录的 OpenVINO 运行时文件与 `openvino_runtime.manifest`。
+- GPU 预处理不需要随包附带额外文件：PTX 已内嵌在 `dlengine.exe` 中，仅依赖 NVIDIA 驱动；驱动不支持（旧架构或缺少所需符号）时 stderr 告警并回退 CPU 预处理。
 - `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体与 OpenVINO 变体共五个包、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 
 ## 开发

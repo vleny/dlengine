@@ -20,7 +20,9 @@ use ort::memory::DeviceType;
 use ort::session::builder::AutoDevicePolicy;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
-use ort::value::{DynValue, PrimitiveTensorElementType, TensorRef};
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+use ort::value::{DynValue, PrimitiveTensorElementType, Shape, TensorRef, TensorRefMut};
+use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams, CudaPreprocessor, cuda_preprocess_enabled};
 use crate::manifest::Precision;
 use std::path::{Path, PathBuf};
 
@@ -522,7 +524,16 @@ pub fn probe_openvino() -> Result<String, String> {
     ))
 }
 
-fn cuda_provider(ordinal: usize, vram_limit: Option<u64>) -> ort::ep::ExecutionProviderDispatch {
+fn apply_compute_stream(mut options: CUDA, stream: Option<*mut ()>) -> CUDA {
+    if let Some(stream) = stream {
+        // SAFETY: the stream is owned by the Backend's CudaPreprocessor, which outlives the
+        // session built from this provider.
+        options = unsafe { options.with_compute_stream(stream) };
+    }
+    options
+}
+
+fn cuda_provider(ordinal: usize, vram_limit: Option<u64>, stream: Option<*mut ()>) -> ort::ep::ExecutionProviderDispatch {
     let mut cuda = CUDA::default()
         .with_device_id(ordinal as i32)
         // Heuristic kernel search avoids the EXHAUSTIVE cuDNN autotune, which spikes memory
@@ -533,7 +544,7 @@ fn cuda_provider(ordinal: usize, vram_limit: Option<u64>) -> ort::ep::ExecutionP
     if let Some(limit) = vram_limit {
         cuda = cuda.with_memory_limit(limit.min(usize::MAX as u64) as usize);
     }
-    cuda.build().error_on_failure()
+    apply_compute_stream(cuda, stream).build().error_on_failure()
 }
 
 fn gpu_builder(env: &Environment, static_shapes: bool) -> Result<SessionBuilder, String> {
@@ -549,9 +560,10 @@ fn build_cuda_only_session(
     ordinal: usize,
     vram_limit: Option<u64>,
     static_shapes: bool,
+    stream: Option<*mut ()>,
 ) -> Result<Session, String> {
     let mut builder = gpu_builder(env, static_shapes)?
-        .with_execution_providers([cuda_provider(ordinal, vram_limit)])
+        .with_execution_providers([cuda_provider(ordinal, vram_limit, stream)])
         .map_err(|e| format!("Failed to initialize CUDA execution provider: {e}"))?;
     builder
         .commit_from_file(path)
@@ -570,6 +582,7 @@ fn build_tensorrt_session(
     vram_limit: Option<u64>,
     static_shapes: bool,
     cache_dir: Option<&Path>,
+    stream: Option<*mut ()>,
 ) -> Result<Session, String> {
     let mut tensorrt = TensorRT::default().with_device_id(ordinal as i32);
     if let Some(dir) = cache_dir {
@@ -577,9 +590,14 @@ fn build_tensorrt_session(
             .with_engine_cache(true)
             .with_engine_cache_path(dir.to_string_lossy().into_owned());
     }
+    if let Some(stream) = stream {
+        // SAFETY: the stream is owned by the Backend's CudaPreprocessor, which outlives the
+        // session built from this provider.
+        tensorrt = unsafe { tensorrt.with_compute_stream(stream) };
+    }
     let tensorrt = tensorrt.build().error_on_failure();
     let mut builder = gpu_builder(env, static_shapes)?
-        .with_execution_providers([tensorrt, cuda_provider(ordinal, vram_limit)])
+        .with_execution_providers([tensorrt, cuda_provider(ordinal, vram_limit, stream)])
         .map_err(|e| format!("Failed to initialize TensorRT/CUDA execution providers: {e}"))?;
     builder
         .commit_from_file(path)
@@ -600,6 +618,7 @@ pub struct TensorRtCacheInfo {
 /// Build a TensorRT session with the engine cache enabled and report whether the cache was hit
 /// or rebuilt, falling back to a plain CUDA session when TensorRT fails.
 #[cfg(feature = "tensorrt")]
+#[allow(clippy::too_many_arguments)]
 fn build_tensorrt_cached_session(
     env: &Environment,
     path: &Path,
@@ -608,6 +627,7 @@ fn build_tensorrt_cached_session(
     static_shapes: bool,
     cache: &TensorRtCacheInfo,
     dir: &Path,
+    stream: Option<*mut ()>,
 ) -> Result<Session, String> {
     let _in_use = crate::tensorrt_cache::mark_in_use(dir);
     let started = std::time::Instant::now();
@@ -625,7 +645,7 @@ fn build_tensorrt_cached_session(
             cache.sha256,
             cache.precision.as_str()
         );
-        return match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+        return match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None, stream) {
             Ok(session) => {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 tracing::info!(
@@ -647,7 +667,7 @@ fn build_tensorrt_cached_session(
                     tensorrt_error = %e,
                     "TensorRT unavailable ({e}); falling back to CUDA"
                 );
-                build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+                build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes, stream)
             }
         };
     }
@@ -664,7 +684,7 @@ fn build_tensorrt_cached_session(
         cache.precision.as_str(),
         dir.display()
     );
-    let result = build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, Some(dir));
+    let result = build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, Some(dir), stream);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(session) => {
@@ -694,7 +714,7 @@ fn build_tensorrt_cached_session(
                 tensorrt_error = %e,
                 "TensorRT unavailable ({e}); falling back to CUDA"
             );
-            build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+            build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes, stream)
         }
     }
 }
@@ -706,6 +726,7 @@ fn build_cuda_session(
     vram_limit: Option<u64>,
     static_shapes: bool,
     cache: Option<&TensorRtCacheInfo>,
+    stream: Option<*mut ()>,
 ) -> Result<Session, String> {
     #[cfg(feature = "tensorrt")]
     {
@@ -713,7 +734,7 @@ fn build_cuda_session(
             // Only static-shape graphs use the engine cache; dynamic-shape graphs keep the
             // current behavior (no cache, fall back to CUDA on failure).
             if let Some(dir) = cache.dir.as_deref().filter(|_| static_shapes) {
-                return build_tensorrt_cached_session(env, path, ordinal, vram_limit, static_shapes, cache, dir);
+                return build_tensorrt_cached_session(env, path, ordinal, vram_limit, static_shapes, cache, dir, stream);
             }
             tracing::info!(
                 model_id = %cache.model_id,
@@ -726,7 +747,7 @@ fn build_cuda_session(
                 cache.precision.as_str()
             );
             let started = std::time::Instant::now();
-            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None, stream) {
                 Ok(session) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     tracing::info!(
@@ -749,7 +770,7 @@ fn build_cuda_session(
                 ),
             }
         } else {
-            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None) {
+            match build_tensorrt_session(env, path, ordinal, vram_limit, static_shapes, None, stream) {
                 Ok(session) => return Ok(session),
                 Err(e) => tracing::warn!(
                     tensorrt_error = %e,
@@ -759,7 +780,7 @@ fn build_cuda_session(
         }
     }
     let _ = cache;
-    build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes)
+    build_cuda_only_session(env, path, ordinal, vram_limit, static_shapes, stream)
 }
 
 /// True when `name` is a GPU execution provider this build can assign graph nodes to.
@@ -886,7 +907,7 @@ pub struct CudaDeviceInfo {
 }
 
 #[cfg(windows)]
-mod cuda_driver {
+pub(crate) mod cuda_driver {
     use super::CudaDeviceInfo;
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr, OsStr};
@@ -908,6 +929,30 @@ mod cuda_driver {
     type CuCtxSetCurrent = unsafe extern "system" fn(*mut c_void) -> i32;
     type CuCtxGetCurrent = unsafe extern "system" fn(*mut *mut c_void) -> i32;
     type CuCtxSynchronize = unsafe extern "system" fn() -> i32;
+    type CuModuleLoadData = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> i32;
+    type CuModuleGetFunction = unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32;
+    type CuModuleUnload = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuLaunchKernel = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+    type CuStreamCreate = unsafe extern "system" fn(*mut *mut c_void, u32) -> i32;
+    type CuStreamDestroy = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuStreamSynchronize = unsafe extern "system" fn(*mut c_void) -> i32;
+    type CuMemAlloc = unsafe extern "system" fn(*mut u64, usize) -> i32;
+    type CuMemFree = unsafe extern "system" fn(u64) -> i32;
+    type CuMemcpyHtoDAsync = unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> i32;
+    #[cfg(test)]
+    type CuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> i32;
 
     struct CudaDriver {
         cu_init: CuInit,
@@ -923,6 +968,18 @@ mod cuda_driver {
         cu_ctx_set_current: Option<CuCtxSetCurrent>,
         cu_ctx_get_current: Option<CuCtxGetCurrent>,
         cu_ctx_synchronize: Option<CuCtxSynchronize>,
+        cu_module_load_data: Option<CuModuleLoadData>,
+        cu_module_get_function: Option<CuModuleGetFunction>,
+        cu_module_unload: Option<CuModuleUnload>,
+        cu_launch_kernel: Option<CuLaunchKernel>,
+        cu_stream_create: Option<CuStreamCreate>,
+        cu_stream_destroy: Option<CuStreamDestroy>,
+        cu_stream_synchronize: Option<CuStreamSynchronize>,
+        cu_mem_alloc: Option<CuMemAlloc>,
+        cu_mem_free: Option<CuMemFree>,
+        cu_memcpy_htod_async: Option<CuMemcpyHtoDAsync>,
+        #[cfg(test)]
+        cu_memcpy_dtoh: Option<CuMemcpyDtoH>,
     }
 
     static DRIVER: OnceLock<Option<CudaDriver>> = OnceLock::new();
@@ -976,6 +1033,23 @@ mod cuda_driver {
                     let cu_ctx_set_current: Option<CuCtxSetCurrent> = symbol(handle, b"cuCtxSetCurrent\0");
                     let cu_ctx_get_current: Option<CuCtxGetCurrent> = symbol(handle, b"cuCtxGetCurrent\0");
                     let cu_ctx_synchronize: Option<CuCtxSynchronize> = symbol(handle, b"cuCtxSynchronize\0");
+                    let cu_module_load_data: Option<CuModuleLoadData> = symbol(handle, b"cuModuleLoadData\0");
+                    let cu_module_get_function: Option<CuModuleGetFunction> = symbol(handle, b"cuModuleGetFunction\0");
+                    let cu_module_unload: Option<CuModuleUnload> = symbol(handle, b"cuModuleUnload\0");
+                    let cu_launch_kernel: Option<CuLaunchKernel> = symbol(handle, b"cuLaunchKernel\0");
+                    let cu_stream_create: Option<CuStreamCreate> = symbol(handle, b"cuStreamCreate\0");
+                    let cu_stream_destroy: Option<CuStreamDestroy> = symbol(handle, b"cuStreamDestroy_v2\0")
+                        .or_else(|| symbol(handle, b"cuStreamDestroy\0"));
+                    let cu_stream_synchronize: Option<CuStreamSynchronize> = symbol(handle, b"cuStreamSynchronize\0");
+                    let cu_mem_alloc: Option<CuMemAlloc> = symbol(handle, b"cuMemAlloc_v2\0")
+                        .or_else(|| symbol(handle, b"cuMemAlloc\0"));
+                    let cu_mem_free: Option<CuMemFree> = symbol(handle, b"cuMemFree_v2\0")
+                        .or_else(|| symbol(handle, b"cuMemFree\0"));
+                    let cu_memcpy_htod_async: Option<CuMemcpyHtoDAsync> = symbol(handle, b"cuMemcpyHtoDAsync_v2\0")
+                        .or_else(|| symbol(handle, b"cuMemcpyHtoDAsync\0"));
+                    #[cfg(test)]
+                    let cu_memcpy_dtoh: Option<CuMemcpyDtoH> = symbol(handle, b"cuMemcpyDtoH_v2\0")
+                        .or_else(|| symbol(handle, b"cuMemcpyDtoH\0"));
                     match (cu_init, cu_device_get, cu_device_get_name, cu_device_total_mem) {
                         (Some(cu_init), Some(cu_device_get), Some(cu_device_get_name), Some(cu_device_total_mem)) => {
                             Some(CudaDriver {
@@ -992,6 +1066,18 @@ mod cuda_driver {
                                 cu_ctx_set_current,
                                 cu_ctx_get_current,
                                 cu_ctx_synchronize,
+                                cu_module_load_data,
+                                cu_module_get_function,
+                                cu_module_unload,
+                                cu_launch_kernel,
+                                cu_stream_create,
+                                cu_stream_destroy,
+                                cu_stream_synchronize,
+                                cu_mem_alloc,
+                                cu_mem_free,
+                                cu_memcpy_htod_async,
+                                #[cfg(test)]
+                                cu_memcpy_dtoh,
                             })
                         }
                         _ => None,
@@ -1169,6 +1255,9 @@ mod cuda_driver {
         }
         // SAFETY: driver function pointers are valid and called with CUDA driver API signatures.
         unsafe {
+            // `cuInit` is idempotent after the first successful call; calling it here lets the
+            // preprocessor initialize its module before any ORT session has touched the driver.
+            let _ = (driver.cu_init)(0);
             let mut dev: i32 = 0;
             let status = (driver.cu_device_get)(&mut dev, ordinal as i32);
             if status != 0 {
@@ -1203,6 +1292,211 @@ mod cuda_driver {
 
     pub fn set_current_device(ordinal: usize) -> bool {
         try_set_current_device(ordinal).is_ok()
+    }
+
+    fn required_preprocess_driver() -> Result<&'static CudaDriver, String> {
+        let driver = driver().ok_or_else(|| "CUDA driver is not available".to_string())?;
+        if driver.cu_module_load_data.is_none()
+            || driver.cu_module_get_function.is_none()
+            || driver.cu_module_unload.is_none()
+            || driver.cu_launch_kernel.is_none()
+            || driver.cu_stream_create.is_none()
+            || driver.cu_stream_destroy.is_none()
+            || driver.cu_stream_synchronize.is_none()
+            || driver.cu_mem_alloc.is_none()
+            || driver.cu_mem_free.is_none()
+            || driver.cu_memcpy_htod_async.is_none()
+        {
+            return Err("CUDA driver does not expose the preprocessing symbols".to_string());
+        }
+        Ok(driver)
+    }
+
+    /// A CUDA module loaded from embedded PTX into `ordinal`'s primary context.
+    pub(crate) struct Module {
+        handle: *mut c_void,
+        ordinal: usize,
+    }
+
+    // SAFETY: the module handle is only used from the owning Backend (behind its mutex), and
+    // accessors make the device context current before touching it.
+    unsafe impl Send for Module {}
+
+    impl Module {
+        pub(crate) fn load(ordinal: usize, image: &'static [u8]) -> Result<Self, String> {
+            let driver = required_preprocess_driver()?;
+            try_set_current_device(ordinal).map_err(|code| format!("cuDevicePrimaryCtx/set current failed (driver error {code})"))?;
+            debug_assert!(image.last() == Some(&0));
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `image` is NUL-terminated for the process lifetime and the out-pointer is valid.
+            let status = unsafe { (driver.cu_module_load_data.unwrap())(&mut handle, image.as_ptr().cast()) };
+            if status != 0 || handle.is_null() {
+                return Err(format!("cuModuleLoadData failed (driver error {status})"));
+            }
+            Ok(Self { handle, ordinal })
+        }
+
+        pub(crate) fn function(&self, name: &[u8]) -> Result<Function, String> {
+            let driver = required_preprocess_driver()?;
+            debug_assert!(name.last() == Some(&0));
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            // SAFETY: module handle is live, `name` is NUL-terminated, out-pointer is valid.
+            let status = unsafe { (driver.cu_module_get_function.unwrap())(&mut handle, self.handle, name.as_ptr().cast()) };
+            if status != 0 || handle.is_null() {
+                return Err(format!("cuModuleGetFunction failed (driver error {status})"));
+            }
+            Ok(Function(handle))
+        }
+    }
+
+    impl Drop for Module {
+        fn drop(&mut self) {
+            if let Ok(driver) = required_preprocess_driver() {
+                let _ = try_set_current_device(self.ordinal);
+                // SAFETY: module handle was returned by cuModuleLoadData and is unloaded once.
+                unsafe {
+                    let _ = (driver.cu_module_unload.unwrap())(self.handle);
+                }
+            }
+        }
+    }
+
+    /// A kernel function loaded from a [`Module`].
+    #[derive(Clone, Copy)]
+    pub(crate) struct Function(*mut c_void);
+
+    // SAFETY: function handles are only invoked while the owning Backend is locked.
+    unsafe impl Send for Function {}
+
+    /// A non-blocking CUDA stream shared with the ORT CUDA/TensorRT execution providers.
+    pub(crate) struct Stream {
+        handle: *mut c_void,
+        ordinal: usize,
+    }
+
+    // SAFETY: stream handle is only used while the owning Backend is locked.
+    unsafe impl Send for Stream {}
+
+    impl Stream {
+        pub(crate) fn create(ordinal: usize) -> Result<Self, String> {
+            let driver = required_preprocess_driver()?;
+            try_set_current_device(ordinal).map_err(|code| format!("cuDevicePrimaryCtx/set current failed (driver error {code})"))?;
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            // CU_STREAM_NON_BLOCKING = 1.
+            let status = unsafe { (driver.cu_stream_create.unwrap())(&mut handle, 1) };
+            if status != 0 || handle.is_null() {
+                return Err(format!("cuStreamCreate failed (driver error {status})"));
+            }
+            Ok(Self { handle, ordinal })
+        }
+
+        pub(crate) fn raw(&self) -> *mut c_void {
+            self.handle
+        }
+
+        pub(crate) fn synchronize(&self) -> Result<(), String> {
+            let driver = required_preprocess_driver()?;
+            let _ = try_set_current_device(self.ordinal);
+            // SAFETY: stream handle is live.
+            let status = unsafe { (driver.cu_stream_synchronize.unwrap())(self.handle) };
+            if status != 0 {
+                return Err(format!("cuStreamSynchronize failed (driver error {status})"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            if let Ok(driver) = required_preprocess_driver() {
+                let _ = try_set_current_device(self.ordinal);
+                // SAFETY: stream handle was returned by cuStreamCreate and is destroyed once.
+                unsafe {
+                    let _ = (driver.cu_stream_destroy.unwrap())(self.handle);
+                }
+            }
+        }
+    }
+
+    /// Device memory allocation through the driver (primary context current required).
+    pub(crate) fn mem_alloc(bytes: usize) -> Result<u64, String> {
+        let driver = required_preprocess_driver()?;
+        let mut ptr: u64 = 0;
+        // SAFETY: out-pointer is valid.
+        let status = unsafe { (driver.cu_mem_alloc.unwrap())(&mut ptr, bytes) };
+        if status != 0 || ptr == 0 {
+            return Err(format!("cuMemAlloc({bytes} bytes) failed (driver error {status})"));
+        }
+        Ok(ptr)
+    }
+
+    pub(crate) fn mem_free(ptr: u64) {
+        if ptr == 0 {
+            return;
+        }
+        if let Ok(driver) = required_preprocess_driver() {
+            // SAFETY: pointer came from `mem_alloc` and is freed once.
+            unsafe {
+                let _ = (driver.cu_mem_free.unwrap())(ptr);
+            }
+        }
+    }
+
+    pub(crate) fn memcpy_htod_async(dst: u64, src: *const c_void, bytes: usize, stream: *mut c_void) -> Result<(), String> {
+        let driver = required_preprocess_driver()?;
+        // SAFETY: device range and host range are valid for `bytes`; the caller keeps `src`
+        // alive until the stream is synchronized.
+        let status = unsafe { (driver.cu_memcpy_htod_async.unwrap())(dst, src, bytes, stream) };
+        if status != 0 {
+            return Err(format!("cuMemcpyHtoDAsync({bytes} bytes) failed (driver error {status})"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memcpy_dtoh(dst: *mut c_void, src: u64, bytes: usize) -> Result<(), String> {
+        let driver = required_preprocess_driver()?;
+        let Some(copy) = driver.cu_memcpy_dtoh else {
+            return Err("CUDA driver does not expose cuMemcpyDtoH".to_string());
+        };
+        // SAFETY: host range and device range are valid for `bytes`; the stream was already
+        // synchronized by the caller.
+        let status = unsafe { copy(dst, src, bytes) };
+        if status != 0 {
+            return Err(format!("cuMemcpyDtoH({bytes} bytes) failed (driver error {status})"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn launch_kernel(
+        function: Function,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        stream: *mut c_void,
+        params: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let driver = required_preprocess_driver()?;
+        // SAFETY: `function` is a live kernel handle, `params` points to one argument per kernel
+        // parameter with matching types, and the stream is live.
+        let status = unsafe {
+            (driver.cu_launch_kernel.unwrap())(
+                function.0,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("cuLaunchKernel failed (driver error {status})"));
+        }
+        Ok(())
     }
 }
 
@@ -1325,10 +1619,13 @@ fn cpu_backend_device() -> BackendDevice {
 }
 
 pub struct Backend {
+    // Field order matters: `session` drops before `cuda_pre`, which owns the compute stream
+    // configured on the CUDA/TensorRT execution providers.
     session: Session,
     input_name: String,
     output_names: Vec<String>,
     device: BackendDevice,
+    cuda_pre: Option<CudaPreprocessor>,
 }
 
 /// Where a session should be created.
@@ -1388,27 +1685,40 @@ impl Backend {
         static_shapes: bool,
         cache: Option<&TensorRtCacheInfo>,
     ) -> Result<Self, String> {
-        let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes, cache)?;
+        let scratch_cap = crate::engine::scheduler::tensor_scratch_max_bytes();
+        let cuda_pre = if cuda_preprocess_enabled() && scratch_cap > 0 {
+            match CudaPreprocessor::new(ordinal, scratch_cap) {
+                Ok(pre) => Some(pre),
+                Err(e) => {
+                    tracing::warn!(reason = %e, "CUDA preprocessing unavailable ({e}); falling back to CPU");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let stream = cuda_pre.as_ref().map(|pre| pre.stream() as *mut ());
+        let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes, cache, stream)?;
         if !session_uses_gpu_ep(&session) {
             return Err(missing_gpu_ep_message().to_string());
         }
         let device = cuda_backend_device(ordinal);
-        Self::from_session(session, device)
+        Self::from_session(session, device, cuda_pre)
     }
 
     fn load_cpu(env: &Environment, path: &Path, static_shapes: bool) -> Result<Self, String> {
         let session = build_cpu_session(env, path, static_shapes)?;
-        Self::from_session(session, cpu_backend_device())
+        Self::from_session(session, cpu_backend_device(), None)
     }
 
-    fn from_session(session: Session, device: BackendDevice) -> Result<Self, String> {
+    fn from_session(session: Session, device: BackendDevice, cuda_pre: Option<CudaPreprocessor>) -> Result<Self, String> {
         let input_name = session
             .inputs()
             .first()
             .map(|i| i.name().to_string())
             .ok_or_else(|| "model has no input tensor".to_string())?;
         let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
-        Ok(Self { session, input_name, output_names, device })
+        Ok(Self { session, input_name, output_names, device, cuda_pre })
     }
 
     /// Run one warmup forward pass at `[batch, 3, height, width]`.
@@ -1444,9 +1754,117 @@ impl Backend {
         &self.device
     }
 
-    /// Run a raw forward pass with a flat NCHW input tensor (`f32` or `half::f16`, matching the
-    /// model precision) and return every graph output as `(name, value)` in graph output order,
-    /// without copying tensor data.
+    /// True when this backend was created with a usable CUDA preprocessing kernel/stream that
+    /// has not been disabled by a runtime failure.
+    pub(crate) fn has_cuda_preprocess(&self) -> bool {
+        self.cuda_pre.as_ref().is_some_and(CudaPreprocessor::is_available)
+    }
+
+    /// Upload `images` and run the fused preprocessing kernels into the device input tensor
+    /// slots `0..images.len()`. Returns `false` when the CPU path must be used (not applicable,
+    /// over the device scratch cap, or a runtime failure that logged a visible fallback warning).
+    pub(crate) fn cuda_preprocess(&mut self, images: &[CudaImage<'_>], params: &CudaPreprocessParams) -> bool {
+        let Some(pre) = self.cuda_pre.as_mut() else { return false };
+        pre.preprocess(images, params)
+    }
+
+    /// Run the session with the device input tensor already filled by [`Self::cuda_preprocess`].
+    /// `shape` describes the run (`[N,3,H,W]` for a batch, or `[1,3,H,W]` for one slot) and
+    /// `slot` is the first device slot the shape starts at.
+    pub(crate) fn cuda_run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(
+        &mut self,
+        shape: &[usize],
+        slot: usize,
+    ) -> CResult<RawOutputs> {
+        if let Some(ordinal) = self.device.ordinal {
+            try_set_current_cuda_device(ordinal);
+        }
+        let (device_id, ptr) = {
+            let Some(pre) = self.cuda_pre.as_ref() else {
+                return Err(CErr::new(Code::EngineUnavailable, "CUDA preprocessing is not active"));
+            };
+            let elems = shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| CErr::new(Code::EngineUnavailable, "CUDA input tensor size overflow"))?;
+            let slot_bytes = elems
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| CErr::new(Code::EngineUnavailable, "CUDA input tensor size overflow"))?;
+            let ptr = pre.tensor_slot_ptr(slot, slot_bytes).ok_or_else(|| {
+                CErr::new(Code::EngineUnavailable, "CUDA input buffer is too small for inference")
+            })?;
+            (pre.device_id(), ptr)
+        };
+        let mem_info = MemoryInfo::new(
+            AllocationDevice::CUDA,
+            device_id,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )
+        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA memory info: {e}")))?;
+        let ort_shape = Shape::new(shape.iter().map(|&d| d as i64));
+        // SAFETY: the pointer belongs to the preprocessor's device allocation on this primary
+        // context and its size was checked against the requested shape above; it stays alive
+        // (and is not reallocated) until this run returns and the binding is dropped.
+        let tensor = unsafe { TensorRefMut::<T>::from_raw(mem_info, ptr, ort_shape) }
+            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create device input tensor: {e}")))?;
+        let mut binding = self
+            .session
+            .create_binding()
+            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create IoBinding: {e}")))?;
+        binding
+            .bind_input(self.input_name.as_str(), &*tensor)
+            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to bind input tensor: {e}")))?;
+        let out_mem = MemoryInfo::new(
+            AllocationDevice::CUDA_PINNED,
+            device_id,
+            AllocatorType::Device,
+            MemoryType::CPUOutput,
+        )
+        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create output memory info: {e}")))?;
+        for name in &self.output_names {
+            binding
+                .bind_output_to_device(name.as_str(), &out_mem)
+                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to bind output '{name}': {e}")))?;
+        }
+        let mut outputs = match self.session.run_binding(&binding) {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                // Drain work that may have been queued on our stream before returning the error.
+                if let Some(pre) = self.cuda_pre.as_ref() {
+                    let _ = pre.synchronize();
+                }
+                return Err(CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")));
+            }
+        };
+        if let Err(e) = binding.synchronize_outputs() {
+            drop(outputs);
+            if let Some(pre) = self.cuda_pre.as_ref() {
+                let _ = pre.synchronize();
+            }
+            return Err(CErr::new(
+                Code::EngineUnavailable,
+                format!("Failed to synchronize outputs: {e}"),
+            ));
+        }
+        let names_match = outputs.len() == self.output_names.len()
+            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
+        let mut out = Vec::with_capacity(self.output_names.len());
+        if names_match {
+            for (name, value) in outputs {
+                out.push((name.to_string(), value));
+            }
+            return Ok(out);
+        }
+        for name in &self.output_names {
+            let value = outputs
+                .remove(name.as_str())
+                .ok_or_else(|| CErr::new(Code::EngineUnavailable, format!("Output '{name}' not found")))?;
+            out.push((name.clone(), value));
+        }
+        Ok(out)
+    }
+
     pub fn run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(&mut self, input: &[T], shape: &[usize]) -> CResult<RawOutputs> {
         if let Some(ordinal) = self.device.ordinal {
             try_set_current_cuda_device(ordinal);
