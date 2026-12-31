@@ -1,6 +1,7 @@
 //! Engine execution: inference runs, preprocessing and payload snapshots.
 
 use crate::decode::{self, Params as DecodeParams, RawOutputs};
+use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams};
 use crate::geom;
 use crate::manifest::{ColorFormat, InputSize, Precision, Task};
 use crate::err::{CErr, CResult, Code};
@@ -10,7 +11,7 @@ use ort::value::DynValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
-use super::scheduler::{DetachedReplica, RunElem};
+use super::scheduler::{DetachedReplica, RunElem, acquire_device_budget};
 use super::{
     CancelToken, Engine, MAX_RESPONSE_BYTES,
     MAX_TOTAL_PAYLOAD_BYTES, ModelBinding, ModelSlot,
@@ -129,6 +130,425 @@ pub(crate) fn run_inference(
 
 #[allow(clippy::too_many_arguments)]
 fn run_inference_prec<T: RunElem>(
+    slot: &Arc<ModelSlot>,
+    guard: ReplicaGuard,
+    engine: &Engine,
+    prepared: &PreparedRequest,
+    request_id: &str,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CResult<pb::InferResult> {
+    match run_inference_prec_cuda::<T>(slot, guard, engine, prepared, request_id, cancel, deadline) {
+        CudaAttempt::Done(res) => res,
+        CudaAttempt::Fallback(guard) => {
+            run_inference_prec_cpu::<T>(slot, guard, engine, prepared, request_id, cancel, deadline)
+        }
+    }
+}
+
+/// Outcome of the GPU preprocessing attempt. `Fallback` returns the still-held replica guard
+/// so the caller can run the unchanged CPU path for this request (used when validation should
+/// be reported by the CPU path, when device scratch would exceed its cap, or when CUDA
+/// preprocessing failed at runtime and logged a visible fallback warning).
+enum CudaAttempt {
+    Done(CResult<pb::InferResult>),
+    Fallback(ReplicaGuard),
+}
+
+/// Upload `items`' raw pixels and run the fused CUDA preprocessing kernels into device input
+/// tensor slots `0..items.len()`. Returns `false` when the CPU path must be used.
+fn cuda_preprocess_items<T: RunElem, P: AsRef<[u8]>>(
+    guard: &ReplicaGuard,
+    items: &[PreparedItem<P>],
+    target_w: u32,
+    target_h: u32,
+    dst_color: ColorFormat,
+    task: Task,
+) -> bool {
+    let images: Vec<CudaImage<'_>> = items
+        .iter()
+        .map(|item| CudaImage {
+            width: item.orig_w,
+            height: item.orig_h,
+            color: item.color,
+            pixels: item.pixels.as_ref(),
+        })
+        .collect();
+    let params = CudaPreprocessParams { target_w, target_h, dst_color, task, f16: T::SIZE == 2 };
+    let Some(backend) = guard.backend() else { return false };
+    let mut backend = lock(backend);
+    backend.cuda_preprocess(&images, &params)
+}
+
+/// GPU preprocessing fast path of [`run_inference_prec`]: the same task/batch branch selection
+/// as the CPU path, but preprocessing writes into the device input tensor and inference binds
+/// it through ORT `IoBinding` on the shared compute stream. Any preprocessing fallback returns
+/// the guard and discards every partial result so the CPU path can run the request from scratch.
+#[allow(clippy::too_many_arguments)]
+fn run_inference_prec_cuda<T: RunElem>(
+    slot: &Arc<ModelSlot>,
+    guard: ReplicaGuard,
+    engine: &Engine,
+    prepared: &PreparedRequest,
+    request_id: &str,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CudaAttempt {
+    if !guard.backend().is_some_and(|b| lock(b).has_cuda_preprocess()) {
+        return CudaAttempt::Fallback(guard);
+    }
+    let start = Instant::now();
+    let manifest = &slot.manifest;
+    let pd = &manifest.profile_data;
+    let task = manifest.task;
+    let target_w = prepared.input_size.width;
+    let target_h = prepared.input_size.height;
+    let dst_color = pd.input.color_format;
+
+    let n_items = prepared.items.len();
+    let per_item_elems = 3usize
+        .checked_mul(target_h as usize)
+        .and_then(|v| v.checked_mul(target_w as usize));
+    let batch_fits = per_item_elems
+        .and_then(|p| p.checked_mul(n_items))
+        .and_then(|n| n.checked_mul(T::SIZE))
+        .is_some_and(|bytes| (bytes as u64) <= MAX_TOTAL_PAYLOAD_BYTES);
+    let batchable = slot.graph.batchable && n_items > 1 && batch_fits;
+
+    let mut preprocess_ns: u64 = 0;
+    let mut infer_ns: u64 = 0;
+    let mut postprocess_ns: u64 = 0;
+    let workers = preprocess_workers(n_items);
+    let shape_batch = |n: usize| [n, 3, target_h as usize, target_w as usize];
+    if n_items == 1 {
+        let too_large = || CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
+        let per = match per_item_elems {
+            Some(p) => p,
+            None => return CudaAttempt::Done(Err(too_large())),
+        };
+        if per
+            .checked_mul(T::SIZE)
+            .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
+            .is_none()
+        {
+            return CudaAttempt::Done(Err(too_large()));
+        }
+        if guard.replica().is_none() {
+            return CudaAttempt::Done(Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica")));
+        }
+        let _permit = match acquire_device_budget::<T>(per, engine, cancel, deadline) {
+            Ok(p) => p,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        let t0 = Instant::now();
+        if !cuda_preprocess_items::<T, _>(
+            &guard,
+            &prepared.items[..1],
+            target_w,
+            target_h,
+            dst_color,
+            task,
+        ) {
+            return CudaAttempt::Fallback(guard);
+        }
+        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        let t0 = Instant::now();
+        let outs = match cuda_run_session::<T>(&guard, slot, request_id, &shape_batch(1), 0) {
+            Ok(outs) => outs,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        let output = RunOutput::attach(guard, outs);
+        let t0 = Instant::now();
+        let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+            let mapped = map_outputs_prec::<T>(slot, &output.outs)?;
+            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+        }) {
+            Ok(v) => v,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        CudaAttempt::Done(finish_inference(
+            request_id,
+            decoded,
+            start,
+            preprocess_ns,
+            infer_ns,
+            postprocess_ns,
+        ))
+    } else if batchable {
+        let Some(per) = per_item_elems else {
+            return CudaAttempt::Done(Err(CErr::new(
+                Code::UnsupportedInputSize,
+                "inference tensor size overflow",
+            )));
+        };
+        if guard.replica().is_none() {
+            return CudaAttempt::Done(Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica")));
+        }
+        let _permit = match acquire_device_budget::<T>(per * n_items, engine, cancel, deadline) {
+            Ok(p) => p,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        let t0 = Instant::now();
+        let ready = stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+            cuda_preprocess_items::<T, _>(&guard, &prepared.items, target_w, target_h, dst_color, task)
+        });
+        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        if !ready {
+            return CudaAttempt::Fallback(guard);
+        }
+        let t0 = Instant::now();
+        let outs = match cuda_run_session::<T>(&guard, slot, request_id, &shape_batch(n_items), 0) {
+            Ok(outs) => outs,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        let output = RunOutput::attach(guard, outs);
+        let mapped = match map_outputs_prec::<T>(slot, &output.outs) {
+            Ok(m) => m,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        let t0 = Instant::now();
+        let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+        }) {
+            Ok(v) => v,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        CudaAttempt::Done(finish_inference(
+            request_id,
+            decoded,
+            start,
+            preprocess_ns,
+            infer_ns,
+            postprocess_ns,
+        ))
+    } else if batch_fits && n_items > 1 && workers > 1 {
+        let Some(per) = per_item_elems else {
+            return CudaAttempt::Done(Err(CErr::new(
+                Code::UnsupportedInputSize,
+                "inference tensor size overflow",
+            )));
+        };
+        if guard.replica().is_none() {
+            return CudaAttempt::Done(Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica")));
+        }
+        let _permit = match acquire_device_budget::<T>(per * n_items, engine, cancel, deadline) {
+            Ok(p) => p,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        let t0 = Instant::now();
+        let ready = stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+            cuda_preprocess_items::<T, _>(&guard, &prepared.items, target_w, target_h, dst_color, task)
+        });
+        preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        if !ready {
+            return CudaAttempt::Fallback(guard);
+        }
+        let mut results = Vec::with_capacity(n_items);
+        let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+        let mut err: Option<CErr> = None;
+        for i in 0..n_items {
+            let t0 = Instant::now();
+            let outs = match cuda_run_session::<T>(&guard, slot, request_id, &shape_batch(1), i) {
+                Ok(outs) => outs,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            pending.push((i, outs));
+            if pending.len() == workers {
+                let t0 = Instant::now();
+                if let Err(e) = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(
+                        slot,
+                        &prepared.params,
+                        &prepared.items,
+                        prepared.input_size,
+                        &pending,
+                        workers,
+                        &mut results,
+                    )
+                }) {
+                    return CudaAttempt::Done(Err(e));
+                }
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                pending.clear();
+            }
+        }
+        if !pending.is_empty() {
+            let t0 = Instant::now();
+            if let Err(e) = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                decode_window_into(
+                    slot,
+                    &prepared.params,
+                    &prepared.items,
+                    prepared.input_size,
+                    &pending,
+                    workers,
+                    &mut results,
+                )
+            }) {
+                return CudaAttempt::Done(Err(e));
+            }
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+        if let Some(e) = err {
+            return CudaAttempt::Done(Err(e));
+        }
+        CudaAttempt::Done(finish_inference(
+            request_id,
+            results,
+            start,
+            preprocess_ns,
+            infer_ns,
+            postprocess_ns,
+        ))
+    } else {
+        let too_large = || CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
+        let per = match per_item_elems {
+            Some(p) => p,
+            None => return CudaAttempt::Done(Err(too_large())),
+        };
+        let per_bytes = match per
+            .checked_mul(T::SIZE)
+            .filter(|&bytes| bytes as u64 <= MAX_TOTAL_PAYLOAD_BYTES)
+        {
+            Some(v) => v,
+            None => return CudaAttempt::Done(Err(too_large())),
+        };
+        if guard.replica().is_none() {
+            return CudaAttempt::Done(Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica")));
+        }
+        let window = if slot.graph.batchable && !batch_fits {
+            let limit = match crate::alloc::inference_budget().max() {
+                0 => MAX_TOTAL_PAYLOAD_BYTES as usize,
+                max => max.min(MAX_TOTAL_PAYLOAD_BYTES as usize),
+            };
+            (limit / per_bytes).clamp(1, n_items)
+        } else {
+            1
+        };
+        let _permit = match acquire_device_budget::<T>(per * window, engine, cancel, deadline) {
+            Ok(p) => p,
+            Err(e) => return CudaAttempt::Done(Err(e)),
+        };
+        let mut results = Vec::with_capacity(n_items);
+        if window > 1 {
+            for items in prepared.items.chunks(window) {
+                let n = items.len();
+                let t0 = Instant::now();
+                let ready = stage_guard(&slot.model_id, request_id, STAGE_PREPROCESS, || {
+                    cuda_preprocess_items::<T, _>(&guard, items, target_w, target_h, dst_color, task)
+                });
+                preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                if !ready {
+                    return CudaAttempt::Fallback(guard);
+                }
+                let t0 = Instant::now();
+                let outs = match cuda_run_session::<T>(&guard, slot, request_id, &shape_batch(n), 0) {
+                    Ok(outs) => outs,
+                    Err(e) => return CudaAttempt::Done(Err(e)),
+                };
+                infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                let mapped = match map_outputs_prec::<T>(slot, &outs) {
+                    Ok(m) => m,
+                    Err(e) => return CudaAttempt::Done(Err(e)),
+                };
+                let t0 = Instant::now();
+                let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_items(slot, &prepared.params, &mapped, items, prepared.input_size, workers)
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return CudaAttempt::Done(Err(e)),
+                };
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                results.extend(decoded);
+            }
+            return CudaAttempt::Done(finish_inference(
+                request_id,
+                results,
+                start,
+                preprocess_ns,
+                infer_ns,
+                postprocess_ns,
+            ));
+        }
+        let mut pending: Vec<(usize, RawSessionOutputs)> = Vec::with_capacity(workers);
+        for i in results.len()..n_items {
+            let item = &prepared.items[i];
+            let t0 = Instant::now();
+            if !cuda_preprocess_items::<T, _>(
+                &guard,
+                std::slice::from_ref(item),
+                target_w,
+                target_h,
+                dst_color,
+                task,
+            ) {
+                return CudaAttempt::Fallback(guard);
+            }
+            preprocess_ns = preprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            let t0 = Instant::now();
+            let outs = match cuda_run_session::<T>(&guard, slot, request_id, &shape_batch(1), 0) {
+                Ok(outs) => outs,
+                Err(e) => return CudaAttempt::Done(Err(e)),
+            };
+            infer_ns = infer_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            pending.push((i, outs));
+            if pending.len() == workers {
+                let t0 = Instant::now();
+                if let Err(e) = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                    decode_window_into(
+                        slot,
+                        &prepared.params,
+                        &prepared.items,
+                        prepared.input_size,
+                        &pending,
+                        workers,
+                        &mut results,
+                    )
+                }) {
+                    return CudaAttempt::Done(Err(e));
+                }
+                postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                pending.clear();
+            }
+        }
+        if !pending.is_empty() {
+            let t0 = Instant::now();
+            if let Err(e) = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
+                decode_window_into(
+                    slot,
+                    &prepared.params,
+                    &prepared.items,
+                    prepared.input_size,
+                    &pending,
+                    workers,
+                    &mut results,
+                )
+            }) {
+                return CudaAttempt::Done(Err(e));
+            }
+            postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+        CudaAttempt::Done(finish_inference(
+            request_id,
+            results,
+            start,
+            preprocess_ns,
+            infer_ns,
+            postprocess_ns,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inference_prec_cpu<T: RunElem>(
     slot: &Arc<ModelSlot>,
     guard: ReplicaGuard,
     engine: &Engine,
@@ -470,6 +890,18 @@ fn run_inference_prec<T: RunElem>(
             Ok::<Vec<pb::ItemResult>, CErr>(results)
         })?
     };
+    finish_inference(request_id, results, start, preprocess_ns, infer_ns, postprocess_ns)
+}
+
+/// Assemble the terminal `InferResult` with its timing fields and response size guard.
+fn finish_inference(
+    request_id: &str,
+    results: Vec<pb::ItemResult>,
+    start: Instant,
+    preprocess_ns: u64,
+    infer_ns: u64,
+    postprocess_ns: u64,
+) -> CResult<pb::InferResult> {
     let total_ns = (start.elapsed().as_nanos() as u64)
         .max(preprocess_ns.saturating_add(infer_ns).saturating_add(postprocess_ns));
 
@@ -820,6 +1252,41 @@ pub(crate) fn run_session<T: RunElem>(
             crate::runtime::reset_current_cuda_device();
             // The session state is unknown after a panic: mark the replica so the guard drops
             // and discards it instead of reusing it for later requests.
+            if let Some(replica) = guard.replica() {
+                replica.mark_unhealthy();
+            }
+            log_panic(&slot.model_id, request_id, stage_name(STAGE_INFER), panic_payload_message(payload.as_ref()));
+            STAGE_PANIC_LOGGED.with(|f| f.set(true));
+            Err(CErr::new(Code::EngineUnavailable, "inference panicked").mark_panic_logged())
+        }
+    }
+}
+
+/// Run the session on the device input tensor filled by CUDA preprocessing, with the same
+/// panic / CUDA-context reset / unhealthy-replica handling as [`run_session`].
+pub(crate) fn cuda_run_session<T: RunElem>(
+    guard: &ReplicaGuard,
+    slot: &ModelSlot,
+    request_id: &str,
+    shape: &[usize],
+    slot_index: usize,
+) -> CResult<RawSessionOutputs> {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(backend) = guard.backend() else {
+            return Err(CErr::new(Code::EngineUnavailable, "replica guard holds no replica"));
+        };
+        let mut backend = lock(backend);
+        backend.cuda_run::<T>(shape, slot_index)
+    }));
+    match res {
+        Ok(r) => {
+            if r.is_err() {
+                crate::runtime::reset_current_cuda_device();
+            }
+            r
+        }
+        Err(payload) => {
+            crate::runtime::reset_current_cuda_device();
             if let Some(replica) = guard.replica() {
                 replica.mark_unhealthy();
             }

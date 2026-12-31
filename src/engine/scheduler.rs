@@ -1,5 +1,6 @@
 //! Engine scheduler: replica acquisition, waiter queue and dynamic batching.
 
+use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams};
 use crate::decode::TensorData;
 use crate::err::{CErr, CResult, Code};
 use crate::geom;
@@ -10,7 +11,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use super::execute::{decode_item, parallel_map_slots, preprocess_item};
+use super::execute::{cuda_run_session, decode_item, parallel_map_slots, preprocess_item};
 use super::{
     Backend, CancelToken, Engine, MAX_EVENT_WAIT, MAX_RESPONSE_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelSlot,
     PreparedRequest, RawSessionOutputs, RunOutput, WaiterEvent,
@@ -240,6 +241,12 @@ enum BatchStageOutcome {
     },
 }
 
+/// Result of the GPU preprocessing attempt for a cross-request batch.
+enum BatchGpuAttempt {
+    Done(CResult<pb::InferResult>),
+    Fallback(ReplicaGuard, BatchDelivery),
+}
+
 /// Result of claiming the queue head's replica and assembling a cross-request batch.
 enum BatchPlan {
     /// Another leader already claimed this request's entry; the caller must release its
@@ -457,6 +464,24 @@ pub(crate) fn with_scratch<T: RunElem, R>(
         guard.resize(len, T::from_f32(0.0));
     }
     f(&mut guard[..len])
+}
+
+/// Acquire the process-wide inference-budget permit for a device-resident input tensor of
+/// `len` elements without touching host scratch buffers. Waits are bounded by cancellation,
+/// `deadline` and the shutdown drain deadline, matching [`with_scratch`].
+pub(crate) fn acquire_device_budget<T: RunElem>(
+    len: usize,
+    engine: &Engine,
+    cancel: Option<&CancelToken>,
+    deadline: Option<Instant>,
+) -> CResult<crate::alloc::BudgetPermit> {
+    let bytes = len
+        .checked_mul(T::SIZE)
+        .ok_or_else(|| CErr::new(Code::UnsupportedInputSize, "inference tensor size overflow"))?;
+    crate::alloc::inference_budget().acquire_wait(bytes, || {
+        check_wait_abort(engine, cancel, deadline)?;
+        Ok(wait_budget(engine, deadline, Duration::from_millis(20)))
+    })
 }
 
 /// Holds a replica busy for the duration of one request and releases it on drop.
@@ -908,6 +933,132 @@ impl Engine {
         }
     }
 
+    /// GPU preprocessing fast path for a cross-request batch. On any inapplicable or failed
+    /// preprocessing it returns the untouched delivery and guard so the CPU path can run the
+    /// whole batch (including per-member validation errors) unchanged.
+    fn run_batch_gpu<T: RunElem>(
+        self: &Arc<Self>,
+        slot: &Arc<ModelSlot>,
+        guard: ReplicaGuard,
+        mut delivery: BatchDelivery,
+        batch_start: Instant,
+    ) -> BatchGpuAttempt {
+        if !guard.backend().is_some_and(|b| lock(b).has_cuda_preprocess()) {
+            return BatchGpuAttempt::Fallback(guard, delivery);
+        }
+        let manifest = &slot.manifest;
+        let pd = &manifest.profile_data;
+        let task = manifest.task;
+        let batch_size = delivery
+            .members
+            .first()
+            .map(|m| m.request.input_size)
+            .unwrap_or_else(|| pd.input.default_size());
+        let target_w = batch_size.width;
+        let target_h = batch_size.height;
+        let dst_color = pd.input.color_format;
+
+        let active: Vec<usize> = delivery
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.delivered)
+            .map(|(i, _)| i)
+            .collect();
+        if active.is_empty() {
+            return BatchGpuAttempt::Done(wait_entry_result(&delivery.leader_entry));
+        }
+        // Member offsets were assigned by the budget-acquisition closure above.
+        let total_items: usize = active
+            .iter()
+            .map(|&idx| delivery.members[idx].request.items.len())
+            .sum();
+        if total_items == 0 {
+            return BatchGpuAttempt::Fallback(guard, delivery);
+        }
+        let mut images: Vec<CudaImage<'_>> = Vec::with_capacity(total_items);
+        let mut work: Vec<BatchItem> = Vec::with_capacity(total_items);
+        for &idx in &active {
+            let m = &delivery.members[idx];
+            for (local, item) in m.request.items.iter().enumerate() {
+                images.push(CudaImage {
+                    width: item.orig_w,
+                    height: item.orig_h,
+                    color: item.color,
+                    pixels: item.pixels.as_ref(),
+                });
+                work.push(BatchItem { member: idx, local, batch: m.offset + local });
+            }
+        }
+        let params = CudaPreprocessParams { target_w, target_h, dst_color, task, f16: T::SIZE == 2 };
+        let first_rid = delivery.members[active[0]].entry.request_id.clone();
+        let t0 = Instant::now();
+        let ready = stage_guard(&slot.model_id, &first_rid, STAGE_PREPROCESS, || {
+            let Some(backend) = guard.backend() else { return false };
+            let mut backend = lock(backend);
+            backend.cuda_preprocess(&images, &params)
+        });
+        let preprocess_ns = t0.elapsed().as_nanos() as u64;
+        drop(images);
+        if !ready {
+            return BatchGpuAttempt::Fallback(guard, delivery);
+        }
+        for &idx in &active {
+            delivery.members[idx].preprocess_ns = preprocess_ns;
+        }
+        let workers = preprocess_workers(total_items);
+        if active.len() > 1 {
+            self.batch_executions.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                model_id = %slot.model_id,
+                requests = active.len(),
+                items = total_items,
+                "cross-request batch for model `{}`: {} requests, {} items",
+                slot.model_id,
+                active.len(),
+                total_items
+            );
+        }
+        let panic_rid = first_rid;
+        let t0 = Instant::now();
+        let outs = match cuda_run_session::<T>(
+            &guard,
+            slot,
+            &panic_rid,
+            &[total_items, 3, target_h as usize, target_w as usize],
+            0,
+        ) {
+            Ok(outs) => outs,
+            Err(e) => {
+                let panicked = e.panic_logged();
+                for &i in &active {
+                    let rid = &delivery.members[i].entry.request_id;
+                    let member_err = if panicked && *rid != panic_rid {
+                        e.clone().clear_panic_logged()
+                    } else {
+                        e.clone()
+                    };
+                    delivery.deliver(i, Err(member_err));
+                }
+                return BatchGpuAttempt::Done(wait_entry_result(&delivery.leader_entry));
+            }
+        };
+        let infer_ns = t0.elapsed().as_nanos() as u64;
+        let output = RunOutput::attach(guard, outs);
+        let result = Self::decode_batch(
+            slot,
+            &mut delivery,
+            &output.outs,
+            active,
+            work,
+            batch_start,
+            infer_ns,
+            workers,
+            batch_size,
+        );
+        BatchGpuAttempt::Done(result)
+    }
+
     fn run_batch_prec<T: RunElem>(
         self: &Arc<Self>,
         slot: &Arc<ModelSlot>,
@@ -924,11 +1075,11 @@ impl Engine {
             .and_then(|v| v.checked_mul(batch_size.width as usize))
             .unwrap_or(0);
         if per == 0 {
+            let mut delivery = delivery;
             let e = CErr::new(Code::UnsupportedInputSize, "profile input tensor exceeds 512 MiB");
             delivery.deliver_all_err(&e);
             return wait_entry_result(&delivery.leader_entry);
         }
-
         // Acquire one inference-budget permit for the whole batch. While waiting for the budget,
         // members that cancel or time out are removed and the request is retried with the
         // smaller tensor.
@@ -974,6 +1125,12 @@ impl Engine {
         };
 
         let batch_start = Instant::now();
+        // Try the fused GPU preprocessing path while holding the same budget permit; on any
+        // fallback the untouched delivery and guard continue through the CPU path below.
+        let (guard, mut delivery) = match self.run_batch_gpu::<T>(slot, guard, delivery, batch_start) {
+            BatchGpuAttempt::Done(res) => return res,
+            BatchGpuAttempt::Fallback(guard, delivery) => (guard, delivery),
+        };
         let len: usize = delivery
             .members
             .iter()

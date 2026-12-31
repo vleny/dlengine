@@ -996,14 +996,14 @@ fn clamp_u8(v: f64) -> u8 {
 
 /// Whether `src` can be mapped to `dst` by the color fallback (same format, RGB↔BGR swap,
 /// or Gray broadcast to RGB/BGR). RGB/BGR → GRAY reduction is rejected.
-fn color_fallback_allowed(src: ColorFormat, dst: ColorFormat) -> bool {
+pub(crate) fn color_fallback_allowed(src: ColorFormat, dst: ColorFormat) -> bool {
     use ColorFormat::*;
     src == dst || matches!((src, dst), (Gray, Rgb) | (Gray, Bgr) | (Rgb, Bgr) | (Bgr, Rgb))
 }
 
 /// Source channel index that provides destination channel `dst_c` after the color fallback.
 #[inline]
-fn map_src_channel(src: ColorFormat, dst: ColorFormat, dst_c: usize) -> usize {
+pub(crate) fn map_src_channel(src: ColorFormat, dst: ColorFormat, dst_c: usize) -> usize {
     match (src, dst) {
         (ColorFormat::Gray, _) => 0,
         (ColorFormat::Rgb, ColorFormat::Bgr) | (ColorFormat::Bgr, ColorFormat::Rgb) => 2 - dst_c,
@@ -1141,15 +1141,15 @@ pub fn letterbox(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (Image, Let
 
 // ---------- PIL-style bilinear resize (torchvision T.Resize BILINEAR) ----------
 
-struct PilTap {
-    off: usize,
-    w: i32,
+pub(crate) struct PilTap {
+    pub(crate) off: usize,
+    pub(crate) w: i32,
 }
 
 #[derive(Default)]
-struct PilPlan {
-    taps: Vec<PilTap>,
-    offsets: Vec<usize>,
+pub(crate) struct PilPlan {
+    pub(crate) taps: Vec<PilTap>,
+    pub(crate) offsets: Vec<usize>,
 }
 
 /// Bounded cache of PIL sample plans per thread. Keys are `(in_size, out_size, stride)`;
@@ -1202,7 +1202,7 @@ impl PilPlanCache {
 
 /// Sample plan for `in_size` → `out_size` at `stride`, shared from the thread-local bounded
 /// cache when present; a cache miss computes it once and stores it.
-fn cached_pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<Arc<PilPlan>, ()> {
+pub(crate) fn cached_pil_plan(in_size: usize, out_size: usize, stride: usize) -> Result<Arc<PilPlan>, ()> {
     PIL_PLAN_CACHE.with(|cell| match cell.try_borrow_mut() {
         Ok(mut cache) => {
             if let Some(plan) = cache.get(in_size, out_size, stride) {
@@ -1508,7 +1508,7 @@ fn try_resize_pil_crop(
     Ok(out)
 }
 
-fn center_crop_plan(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn center_crop_plan(src: ImageRef<'_>, target_w: u32, target_h: u32) -> (u32, u32, u32, u32) {
     if target_w != target_h {
         return (target_w, target_h, 0, 0);
     }
