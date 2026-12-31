@@ -13,6 +13,8 @@ path = "src/main.rs"
 default = []
 # 编译 TensorRT EP 支持（运行时仍按需回退 CUDA/CPU）；默认关闭。
 tensorrt = ["ort/tensorrt"]
+# 编译 OpenVINO 插件 EP 支持（CPU 会话优先使用 OpenVINO，运行时按需回退默认 CPU EP）；默认关闭。
+openvino = []
 
 [dependencies]
 half = "2"

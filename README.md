@@ -23,7 +23,7 @@ just build
 ./target/release/dlengine --listen 127.0.0.1:0 --endpoint /absolute/path/engine-endpoint.json
 ```
 
-- **构建**：`just build` 编译 release 的默认版与 TensorRT 版（`target/release/dlengine[.exe]` 与 `dlengine-tensorrt[.exe]`），并把 ONNX Runtime DLL 放到 exe 同目录。没有 `just` 时，`cargo build --release` 与 `cargo build --release --features tensorrt` 的产物均为 `target/release/dlengine[.exe]`，需自行改名并放置 ORT DLL；调试 TensorRT 版用 `cargo run --features tensorrt -- ...`。可选 Cargo feature `tensorrt`（默认关闭）启用 TensorRT EP，详见“设备选择与回退”。
+- **构建**：`just build` 编译 release 的默认版、TensorRT 版与 OpenVINO 版（`target/release/dlengine[.exe]`、`dlengine-tensorrt[.exe]`、`dlengine-openvino[.exe]`），并把 ONNX Runtime DLL 与 OpenVINO 运行时文件放到 exe 同目录。没有 `just` 时，`cargo build --release`、`cargo build --release --features tensorrt` 与 `cargo build --release --features openvino` 的产物均为 `target/release/dlengine[.exe]`，需自行改名并放置 ORT DLL 与 OpenVINO 文件；调试 TensorRT 版用 `cargo run --features tensorrt -- ...`，调试 OpenVINO 版用 `cargo run --features openvino -- ...`。可选 Cargo feature `tensorrt`（默认关闭）启用 TensorRT EP，`openvino`（默认关闭）启用 OpenVINO 插件 EP，详见“设备选择与回退”。
   - Rust edition 2021；`protoc` 优先取 `VLENY_PROTOC`，否则取常规的 `PROTOC`，均未设置时由 `protoc-bin-vendored` 提供；`ort` 以 `load-dynamic` 编译。
 - **启动**：stderr 输出 `dlengine: listening on 127.0.0.1:<port>, endpoint <path>`，并用临时文件 + rename 原子发布端点 JSON：
 
@@ -96,7 +96,7 @@ just build
 - 多卡放置：候选卡中选剩余预算最多且当前空闲显存足够的一张；预算不足时先按 LRU 淘汰该卡上无 in-flight 的 `READY` 模型再试。
 - 指定卡创建会话失败时依次尝试其余候选卡（stderr 记 `trying another device`），全部失败或均无预算才回退 CPU（`no CUDA device can hold model ... (precision ...); falling back to CPU (actual device: CPU)`）。回退时记录告警含 `model_id`、模型精度（`float32`/`float16`）与实际设备 `CPU`，不拒载、不静默；FP16 模型回退 CPU 后在 CPU 上执行并可能慢于 FP32。
 - 每次模型加载都重新尝试 CUDA，失败不持久化为 CPU 偏好。
-- GPU 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
+- GPU 会话使用独立线程池（intra=1、inter=1）与 Heuristic 卷积搜索、关闭 conv workspace；静态形状图启用 memory pattern（仅用于中间激活缓冲，图输出缓冲由每次 `Run` 独立持有），动态形状图关闭 memory pattern；默认 CPU 会话共享按 `VLENY_CPU_THREADS`（默认 CPU 核数）配置的全局线程池。
 - 每次 CUDA 推理前把对应设备的 primary context 设为当前上下文，保证多卡会话落在各自设备上。
 - CUDA 会话创建后核对 EP 图分配：仅当存在子图且均非 `CUDAExecutionProvider`（启用 `tensorrt` feature 时还包括 `TensorrtExecutionProvider`）才判定 GPU 不可用并回退；API 不可用或无子图信息时按 GPU 处理，stderr 记 `dlengine: could not verify CUDA EP graph assignment ...; assuming CUDA`（`tensorrt` feature 下为 `dlengine: could not verify TensorRT/CUDA EP graph assignment ...; assuming GPU`）。
 - 可选 Cargo feature `tensorrt`（默认关闭，关闭时行为与产物不变）：开启后 GPU 会话先注册 `TensorrtExecutionProvider`（同一设备序号）再注册 CUDA EP，TensorRT 负责可分割子图，其余节点优先由 CUDA EP 执行，CUDA EP 不支持的节点由隐式 CPU EP 执行；TensorRT EP 初始化或会话创建失败时 stderr 记 `dlengine: TensorRT unavailable (...); falling back to CUDA`，改用纯 CUDA 会话重试，此后 CUDA 失败仍按上述回退链处理（其余候选卡 → CPU）。宿主机需安装 TensorRT 10.14.1.48；建议设置 `VLENY_TENSORRT_HOME`（或 `TENSORRT_HOME`）指向其根目录或 `lib`，未设置时依赖系统 `PATH`；`just build`/`just package` 会暂存同一官方 ONNX Runtime GPU 包 `lib/` 中的 `onnxruntime_providers_tensorrt.dll` 到 exe 同目录，缺失或加载失败时自动回退 CUDA。版本与环境配置见“部署（Windows）”。
@@ -106,6 +106,7 @@ just build
   - 卸载与清理：`UnloadModel` 不删除缓存目录，跨卸载与重启复用；同一 `model_id` 重新登记为不同 `sha256`（含重启后恢复时丢弃的重复登记目录）时删除被替换模型的旧缓存目录，同时仍被其他已登记模型使用的摘要不删。启动恢复完成后扫描一次、之后每 24 小时一次清理过期缓存：仅删除 `tensorrt-cache` 根下 64 位小写十六进制命名、不属于当前已登记模型的摘要且目录 mtime 超过 TTL 的子目录，忽略其他文件与符号链接；正在创建会话的缓存目录不删；删除失败仅 stderr 告警不阻塞。用中的缓存目录（命中或新建后）会刷新 mtime。
   - 并发：不额外加目录锁；同一 `state_dir` 已由单实例锁保证单进程，进程内副本构建由驻留锁串行；多个实例不要共用同一 `VLENY_TENSORRT_CACHE_DIR`。
   - 可观测性：TensorRT 会话创建前后各输出一条 `dlengine:` stderr 日志（模型 `model_id`、`sha256`、精度、缓存目录、耗时 ms），由缓存目录创建前后的文件集合（名称、大小、mtime）判断本次为 `hit`（复用已有缓存）、`built`（新建或重新编译）或 `empty`（未产生缓存文件）。
+- 可选 Cargo feature `openvino`（默认关闭，关闭时行为与产物不变）：开启后 CPU 会话（`--device cpu`、`auto`/CUDA 回退、副本扩容）先在共享 ORT 环境上一次性注册 OpenVINO 插件 EP（`onnxruntime_providers_openvino_plugin.dll` / `libonnxruntime_providers_openvino_plugin.so`），选择插件暴露的物理 CPU 设备（`OpenVINOExecutionProvider`，插件仅匹配 Intel CPU，非 Intel CPU 无可用设备），并通过 `load_config` 传入 `{"CPU":{"INFERENCE_NUM_THREADS":"<VLENY_CPU_THREADS>"}}`（每个副本独立设置，不使用 ORT 全局线程池）；会话创建后核对 EP 图分配，确认有子图分配给 `OpenVINOExecutionProvider` 才使用，否则回退默认 CPU EP。插件文件按 `VLENY_OPENVINO_HOME` → `OPENVINO_HOME`（目录或插件库文件本身）→ exe 同目录查找；缺失、注册/加载失败、无可用的 Intel CPU 设备或图分配核对失败时 stderr 记 `dlengine: OpenVINO unavailable (...); falling back to CPU` 并改用默认 CPU EP（显式固定选择 `CPUExecutionProvider` 设备，不受 ORT 自动 EP 选择影响）；成功后 stderr 记 `dlengine: OpenVINO session created (<N> threads, <M> ms)`。OpenVINO 会话的 `GetSystemInfo.device` 仍为 `CPU`；`just build`/`just package-openvino` 会把插件与 OpenVINO 运行时文件放到 exe 同目录，版本与环境配置见“部署（Windows）”。
 - 启动及 ORT 环境初始化时，取首个非空的 CUDA 根目录（`VLENY_CUDA_HOME` → `CUDA_HOME` → `CUDA_PATH` → `CUDAToolkit_ROOT`），把其下 `bin/x64`、`bin`（存在时）与首个非空的 cuDNN 根目录（`VLENY_CUDNN_HOME` → `CUDNN_HOME` → `CUDNN_PATH` → `CUDNN_ROOT`，含 `cudnn64_9.dll` 时用根目录，否则 `bin`、`bin/x64`）去重前置到 `PATH`；启用 `tensorrt` feature 时，另取首个非空的 TensorRT 根目录（`VLENY_TENSORRT_HOME` → `TENSORRT_HOME`，含 `nvinfer_10.dll` 时用根目录，否则 `lib`、`lib/x64`、`bin`、`bin/x64`）去重前置到 `PATH`。
 
 ### 常驻与恢复
@@ -253,7 +254,7 @@ dlengine inspect -m /path/model.vlenym --json
 - 默认文本输出：成功时打印模型摘要（family/task/profile_version/precision/sha256/opset、输入输出张量、标签与关键点数量）；失败时 stderr 输出 `dlengine: <ERROR_CODE>: <message> (field \`...\`)`。
 - 退出码：0 校验通过；1 校验失败（stderr 或 JSON 的 `error` 给出原因）；2 参数错误。
 
-**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；`capabilities` 检查展示支持的 Profile、opset 区间与 `supported_precisions`；传入 `--model` 时复用 `inspect` 校验模型包并展示模型 `precision`。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT）目录存在，不探测 TensorRT EP 是否可加载；启用 `tensorrt` feature 时另以 `tensorrt_cache` 检查展示引擎缓存开关、根目录与过期 TTL（`VLENY_TENSORRT_CACHE_DIR` 为相对路径时给出 warn，其余为 ok）。不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
+**Doctor 子命令**（启动前环境自检）：只读探测部署环境，逐项输出结果与修复建议——`VLENY_*` 等环境变量解析与取值范围、ONNX Runtime 动态库能否按现有查找顺序解析并加载、CUDA 驱动/设备名称与显存、状态目录与端点路径、父目录权限、单例锁是否被占用；`capabilities` 检查展示支持的 Profile、opset 区间与 `supported_precisions`；传入 `--model` 时复用 `inspect` 校验模型包并展示模型 `precision`。环境变量检查只验证 CUDA/cuDNN（启用 `tensorrt` feature 时含 TensorRT、启用 `openvino` feature 时含 OpenVINO）目录存在，不探测 TensorRT EP 是否可加载；启用 `tensorrt` feature 时另以 `tensorrt_cache` 检查展示引擎缓存开关、根目录与过期 TTL（`VLENY_TENSORRT_CACHE_DIR` 为相对路径时给出 warn，其余为 ok）；启用 `openvino` feature 时另以 `openvino` 检查注册插件并确认 OpenVINO CPU 设备可用（不可用时为 warn，引擎回退默认 CPU EP）。不创建服务实例、不绑定端口、不创建或改动端点文件与锁文件、不下载任何内容。
 
 ```bash
 dlengine doctor
@@ -328,7 +329,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_MODEL_REPLICAS` | `2` | 单模型会话副本上限；解析失败或 0 按 2 |
 | `VLENY_REPLICA_IDLE_TTL_MS` | `60000` | 非主副本空闲存活时间（毫秒），超时后自动释放；`0` 禁用，解析失败按 60000 |
 | `VLENY_VRAM_BUDGET_FRACTION` | `0.85` | 每张卡显存预算占驱动查询总显存的比例，取值 `(0,1]`；解析失败按 0.85 |
-| `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；解析失败或 0 按核数 |
+| `VLENY_CPU_THREADS` | CPU 核数 | CPU 会话共享全局线程池的 intra-op 线程数；开启 `openvino` feature 时同时作为每个 OpenVINO 会话的 `INFERENCE_NUM_THREADS`；解析失败或 0 按核数 |
 | `VLENY_PREPROCESS_THREADS` | `min(CPU 核数, 4)` | 单请求内并行预处理/后处理的线程数上限（实际取 `min(该项, 请求项数)`）；解析失败或 0 按默认；进程启动后首次使用时解析并缓存 |
 | `VLENY_SHUTDOWN_GRACE_MS` | `5000` | 优雅退出时等待在途工作完成的最长时间（毫秒）；解析失败按 5000 |
 | `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS` | `30000` | `LoadModel`/`InspectModel` 分块上传相邻分块间的空闲超时（毫秒），超时返回 `ENGINE_UNAVAILABLE` 并释放已缓冲载荷；`0` 禁用空闲超时（仍遵守 `grpc-timeout`），解析失败按 30000 |
@@ -346,8 +347,10 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | `VLENY_TENSORRT_CACHE` | `1`（开启） | TensorRT engine cache 开关（仅 `tensorrt` feature 构建读取）；`0` 关闭，其他取值或解析失败按开启 |
 | `VLENY_TENSORRT_CACHE_DIR` | `<state_dir>/tensorrt-cache` | TensorRT engine cache 根目录（仅 `tensorrt` feature 构建读取）；非空绝对路径时整体覆盖，实际缓存目录为 `<根目录>/<model.sha256>/`；相对路径被忽略并回退默认目录（stderr 告警一次） |
 | `VLENY_TENSORRT_CACHE_TTL_MS` | `604800000`（7 天） | 未登记模型（不再使用的摘要）的 TensorRT 缓存目录过期时间（毫秒，按目录 mtime 判定）；`0` 禁用自动清理，解析失败按 7 天（仅 `tensorrt` feature 构建读取） |
+| `VLENY_OPENVINO_HOME`、`OPENVINO_HOME` | – | OpenVINO EP 插件与运行时文件所在目录，或直接指向插件库文件（仅启用 `openvino` feature 的构建读取）；按此顺序取首个非空值，未设置或其中不含插件时回退 exe 同目录 |
 | `VLENY_ORT_CUDA` | `13` | `just build`/`package`/`run` 默认使用的 ORT CUDA 变体，取值 `12` 或 `13` |
 | `VLENY_ORT_CACHE` | `~/.cache/dlengine/ort` | `just` 下载并校验 ORT 包的共享缓存目录 |
+| `VLENY_OPENVINO_CACHE` | `~/.cache/dlengine/openvino` | `just` 下载并校验 OpenVINO EP 插件 NuGet 包的共享缓存目录（按插件版本分目录） |
 | `VLENY_LOG_FORMAT` | 未设置（文本） | 仅 server 进程运行日志生效；精确值 `json` 时每行输出一个 JSON 对象，未设置、空串或其他值按文本 `dlengine: <message>` 输出；子命令与 exit 2 参数错误始终为纯文本 |
 | `VLENY_RUST_LOG`、`RUST_LOG` | `dlengine=info` | 运行日志级别/过滤（tracing `EnvFilter` 语法）；`VLENY_RUST_LOG` 非空优先，其次 `RUST_LOG`，均为空时用默认 `dlengine=info`；非法指令被忽略并在 stderr 提示 |
 
@@ -429,6 +432,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 - `dlengine: TensorRT engine cache hit for model ... (sha256 ..., precision ..., engine cache ..., N ms)` / `... TensorRT engine cache built ...` / `... TensorRT engine cache empty ...`：TensorRT 会话创建后日志，判定本次复用已有缓存（`hit`）、新建/重新编译（`built`）或未产生缓存文件（`empty`），含耗时。
 - `dlengine: TensorRT session created for model ... (sha256 ..., precision ..., no engine cache, N ms)`：未启用/不适用 engine cache 的 TensorRT 会话创建耗时。
 - `dlengine: VLENY_TENSORRT_CACHE_DIR=... is not an absolute path; ignoring it; using ...` / `dlengine: cannot create TensorRT engine cache directory ...` / `dlengine: cannot remove TensorRT engine cache ...` / `dlengine: cannot delete TensorRT engine cache ...`：缓存配置与清理异常（非致命，仅告警）。
+- `dlengine: OpenVINO unavailable (...); falling back to CPU`：启用 `openvino` feature 后 OpenVINO 插件 EP 不可用（缺插件文件或 Windows 运行时 manifest、注册失败、无可用的 Intel CPU 设备、会话创建失败或未分配到任何图节点），改用默认 CPU EP。
+- `dlengine: OpenVINO session created (<N> threads, <M> ms)`：OpenVINO CPU 会话创建成功，含 OpenVINO 线程数与耗时。
+- `dlengine: could not verify OpenVINO EP graph assignment (...); assuming OpenVINO`：图分配核对 API 不可用或无子图信息，按 OpenVINO 处理。
 - `dlengine: CUDA device cuda:N failed (...); trying another device`：多卡列表中该卡创建会话失败，继续尝试其余候选卡。
 - `dlengine: no CUDA device can hold model ... (precision ...); falling back to CPU (actual device: CPU)`：候选卡显存预算或空闲显存不足，回退 CPU。
 - `dlengine: cannot add replica for model ...`：并发扩容副本失败（如 OOM），已有副本继续服务。
@@ -449,7 +455,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 - 默认（未设置 `VLENY_LOG_FORMAT` 或取值非 `json`）输出保持不变：每行 `dlengine: <message>`，与旧有 stderr 文本逐字一致；结构化字段值不另列在文本中（消息文本已包含关键信息）。`VLENY_LOG_FORMAT=json` 时每行一个 JSON 对象（stderr），外层固定字段为 `timestamp`（UTC RFC3339，微秒精度）、`level`（`INFO`/`WARN`/`ERROR`）、`fields`、`target`；消息位于 `fields.message`，其余结构化字段同层。不适用字段省略；耗时字段为 JSON 数字（纳秒），`outcome`/`error_code` 等为字符串。
 - 过滤器：`VLENY_RUST_LOG` 非空时优先于 `RUST_LOG`，两者皆为空时默认 `dlengine=info`；显式设置后替换默认过滤器（例如 `RUST_LOG=dlengine=debug` 或 `RUST_LOG=warn`）。非法指令被忽略并在 stderr 输出提示；运行时只监听本机回环地址，不新增任何端点。
 - 推理事件：每个被接受的推理请求（`Infer`、`InferStream`、`Submit`/`Collect`）只输出一条终止事件，target 为 `dlengine::inference`。成功（`INFO`，`outcome="ok"`）带 `model_id`、`request_id`、`wait_ns`、`preprocess_ns`、`infer_ns`、`postprocess_ns`、`total_ns`；失败（`WARN`，`outcome="error"`）带 `model_id`、`request_id`、`error_code`（无引擎错误码时省略）；panic（`ERROR`，target 为 `dlengine::panic`）带 `model_id`、`request_id`、`stage`、`outcome="panic"`、`error_code="ENGINE_UNAVAILABLE"`，同一请求不再重复输出终止失败事件。`Infer`/`InferStream` 中模型未登记、空或重复 `request_id`、并发容量不足等拒绝也各输出一条失败事件；`Submit` 在受理前的校验错误与幂等重复提交不记录。
-- 系统事件：模型生命周期 target 为 `dlengine::model`（登记、恢复、加载成功/失败、淘汰、卸载、自愈计划/尝试/成功/耗尽），副本扩容为 `dlengine::replica`，TensorRT 会话创建与 engine cache 判定（`dlengine::runtime`）及缓存清理异常（`dlengine::tensorrt_cache`）同样结构化；既有告警（CUDA/TensorRT 回退、副本扩容失败、锁中毒等）保留原消息文本并附带字段（如 `model_id`、`precision`、`device`、`device_ordinal`、`is_cuda`、`replicas`、`replicas_remaining`、`vram_bytes`、`error`、`sha256`、`retry_ms`、`stage`、`lock`、`type_name`、`reason`、`tensorrt_error`、`driver_error`、`requests`、`items`、`address`、`endpoint`、`engine_cache`、`cache_outcome`、`cache_dir`、`elapsed_ms`、`attempt`、`max_attempts`、`next_attempt`、`attempts` 等，按事件适用）。
+- 系统事件：模型生命周期 target 为 `dlengine::model`（登记、恢复、加载成功/失败、淘汰、卸载、自愈计划/尝试/成功/耗尽），副本扩容为 `dlengine::replica`，TensorRT 会话创建与 engine cache 判定（`dlengine::runtime`）及缓存清理异常（`dlengine::tensorrt_cache`）同样结构化；既有告警（CUDA/TensorRT/OpenVINO 回退、副本扩容失败、锁中毒等）保留原消息文本并附带字段（如 `model_id`、`precision`、`device`、`device_ordinal`、`is_cuda`、`replicas`、`replicas_remaining`、`vram_bytes`、`error`、`sha256`、`retry_ms`、`stage`、`lock`、`type_name`、`reason`、`tensorrt_error`、`openvino_error`、`openvino_threads`、`driver_error`、`requests`、`items`、`address`、`endpoint`、`engine_cache`、`cache_outcome`、`cache_dir`、`elapsed_ms`、`attempt`、`max_attempts`、`next_attempt`、`attempts` 等，按事件适用）。
 - 示例（成功推理，JSON 模式）：
 
 ```json
@@ -460,9 +466,9 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 ## 部署（Windows）
 
-`just package [12|13] [0|1]` 产出默认版与 TensorRT 版两个包：`dist/dlengine-<版本>-windows-x64-cuda<N>.zip` 与 `dist/dlengine-<版本>-windows-x64-cuda<N>-tensorrt.zip`，解压即用，包内已含 ONNX Runtime DLL。
+`just package [12|13] [0|1]` 产出默认版与 TensorRT 版两个包：`dist/dlengine-<版本>-windows-x64-cuda<N>.zip` 与 `dist/dlengine-<版本>-windows-x64-cuda<N>-tensorrt.zip`，解压即用，包内已含 ONNX Runtime DLL；`just package-openvino [0|1]` 产出 OpenVINO CPU 版包 `dist/dlengine-<版本>-windows-x64-openvino.zip`，包内已含 CPU 版 ONNX Runtime 库与 OpenVINO EP 插件运行时（CPU 子集）。
 
-- 参数：默认 CUDA 13（`VLENY_ORT_CUDA` 覆盖），传 `12` 编 CUDA 12 变体；`vc` 默认 `0`，传 `1` 时两个包都附带 VC++ 运行库。
+- 参数：默认 CUDA 13（`VLENY_ORT_CUDA` 覆盖），传 `12` 编 CUDA 12 变体；`package-openvino` 只有 `vc` 参数；`vc` 默认 `0`，传 `1` 时各包都附带 VC++ 运行库。
 
 ### 依赖版本
 
@@ -475,35 +481,39 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 | CUDA | CUDA 13 包需 13.0+，CUDA 12 包需 12.8+；大版本须与 ORT GPU 包一致 |
 | cuDNN | 9.x（provider 链接 `cudnn64_9.dll`） |
 | TensorRT | 10.14.1.48（ORT 1.32.0 Windows 构建版本）；CUDA 13 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-13.0`，CUDA 12 × TensorRT 用 `TensorRT-10.14.1.48.Windows.win10.cuda-12.9`；需提供 `nvinfer_10.dll`、`nvonnxparser_10.dll`（`nvinfer_plugin_10.dll` 为可选插件库） |
+| OpenVINO EP 插件 | 固定 1.9.0（`Intel.ML.OnnxRuntime.EP.OpenVINO` NuGet 包），下载后校验 SHA-256，CPU 子集随 OpenVINO 版放在 exe 同目录；通过 ONNX Runtime 插件 EP 接口（`ort` 的 `api-22`+）加载，仅匹配 Intel CPU |
 | VC++ | 143 运行库；默认要求宿主机安装，`vc=1` 随包附带 |
 
 ### 环境配置
 
 - TensorRT（仅 TensorRT 版生效）：建议将解压目录或其 `lib` 目录设为 `VLENY_TENSORRT_HOME`（回退 `TENSORRT_HOME`）；未设置时依赖系统 `PATH`。
 - TensorRT engine cache（仅 TensorRT 版生效）：默认开启，缓存位于 `<state_dir>/tensorrt-cache/<model.sha256>/`，随 `VLENY_ENGINE_STATE_DIR` 一起管理；可用 `VLENY_TENSORRT_CACHE_DIR`（绝对路径）改放到独立磁盘，`VLENY_TENSORRT_CACHE=0` 关闭，`VLENY_TENSORRT_CACHE_TTL_MS` 调整未登记模型缓存的保留时间（默认 7 天，`0` 禁用清理）。缓存只保存在本机磁盘，不触发任何下载；同一缓存根目录不应被多个实例共用。
+- OpenVINO（仅 OpenVINO 版生效）：插件与运行时文件随包放在 exe 同目录，默认无需设置；也可用 `VLENY_OPENVINO_HOME`（回退 `OPENVINO_HOME`）指向这些文件所在目录或插件库本身。线程数随 `VLENY_CPU_THREADS`（默认 CPU 核数），每个副本各占一组 OpenVINO 线程。
 - CUDA / cuDNN：`VLENY_CUDA_HOME`（回退 `CUDA_HOME` / `CUDA_PATH` / `CUDAToolkit_ROOT`）与 `VLENY_CUDNN_HOME`（回退 `CUDNN_HOME` / `CUDNN_PATH` / `CUDNN_ROOT`）。
 - 启动时自动把上述根目录下的运行时目录前置到 `PATH`；未设置时依赖系统 `PATH`。ORT DLL 按 `VLENY_ORT_DYLIB_PATH` → `ORT_DYLIB_PATH` → `VLENY_ORT_DYLIB_SEARCH_PATH` → exe 同目录 → 系统路径查找，默认包无需设置。
 
 ### 包内容与回退
 
-- 包内容：`dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译）；默认版含 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`，TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（TensorRT 版共四个 DLL，均取自同一官方 ORT GPU 包 `lib/`）；`vc=1` 时两个包另含 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（取自本机 Visual Studio `VC/Redist`）。
-- 回退由引擎完成：TensorRT 会话创建失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；engine cache 命中或新建失败时同样回退纯 CUDA，不额外清空缓存重试；CUDA 会话创建或 EP 图分配核对失败则尝试其余候选卡并最终回退 CPU（不依赖 ONNX Runtime 自动切换）；会话预热失败使模型进入终态 `MODEL_FAILED`（`Backend`），不回退 CPU。
-- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN/TensorRT，`auto` 自动回退 CPU；CPU 路径只需 `onnxruntime.dll`。
-- `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
+- 包内容：`dlengine.exe`（默认版不含 TensorRT EP；TensorRT 版以 `--features tensorrt` 编译；OpenVINO 版以 `--features openvino` 编译）；默认版含 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`、`onnxruntime_providers_cuda.dll`，TensorRT 版另含 `onnxruntime_providers_tensorrt.dll`（TensorRT 版共四个 DLL，均取自同一官方 ORT GPU 包 `lib/`）；OpenVINO 版含 CPU 包的 `onnxruntime.dll`、`onnxruntime_providers_shared.dll`，以及 OpenVINO EP 插件 CPU 子集（`onnxruntime_providers_openvino_plugin.dll`、`openvino.dll`、`openvino_onnx_frontend.dll`、`openvino_ir_frontend.dll`、`openvino_intel_cpu_plugin.dll`、`openvino_auto_plugin.dll`、`openvino_auto_batch_plugin.dll`、`openvino_hetero_plugin.dll`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`、`tbbmalloc_proxy.dll`，均取自同一官方 NuGet 包，不含 GPU/NPU 插件），并附按已打包 DLL 重新生成的 `openvino_runtime.manifest`（Windows SxS 私有程序集清单，只列出随包 DLL；原包清单含 GPU/NPU DLL，缺文件会导致 SxS 激活失败）与 `third-party-programs.txt`；`vc=1` 时各包另含 `msvcp140.dll`、`msvcp140_1.dll`、`vcruntime140.dll`、`vcruntime140_1.dll`（取自本机 Visual Studio `VC/Redist`）。
+- 回退由引擎完成：TensorRT 会话创建失败时 stderr 记 `TensorRT unavailable`，改用纯 CUDA 会话；engine cache 命中或新建失败时同样回退纯 CUDA，不额外清空缓存重试；CUDA 会话创建或 EP 图分配核对失败则尝试其余候选卡并最终回退 CPU（不依赖 ONNX Runtime 自动切换）；OpenVINO 版 CPU 会话创建失败或未分配到图节点时 stderr 记 `OpenVINO unavailable`，改用默认 CPU EP；会话预热失败使模型进入终态 `MODEL_FAILED`（`Backend`），不回退 CPU。
+- 无 NVIDIA GPU 的机器无需 CUDA/cuDNN/TensorRT，`auto` 自动回退 CPU；默认 CPU 路径只需 `onnxruntime.dll`，OpenVINO 版还需插件及同目录的 OpenVINO 运行时文件与 `openvino_runtime.manifest`。
+- `just release [0|1]` 打包 CUDA 13/12 × 默认/TensorRT 共四个变体与 OpenVINO 变体共五个包、生成 `SHA256SUMS` 并上传到 `v<版本>` 的 GitHub 草稿 Release；推送 `v*` tag 时 `.github/workflows/release.yml` 自动完成同样流程并发布。
 
 ## 开发
 
 - Rust 工具链（edition 2021，MSRV 1.92，由 `ort` 依赖决定）与 [just](https://github.com/casey/just)。
 - `just build` / `just run` / `just package` 只在首次需要某个 CUDA 变体时下载 ONNX Runtime GPU 包，校验后解压到本地共享缓存 `~/.cache/dlengine/ort/`（可用 `VLENY_ORT_CACHE` 覆盖）并记录四个 DLL（含 `onnxruntime_providers_tensorrt.dll`）的 SHA-256（`SHA256SUMS`）；之后每次构建都会校验缓存与 exe 同目录的 DLL，缺失或被改动时从缓存重新暂存，缓存本身校验失败（含缺少 TensorRT provider 的旧缓存）才重新下载。`just clean` 与切换 worktree 直接复用缓存，不会重复下载。
-- 需要真实 ONNX Runtime 的测试（`e2e_grpc`、`dynamic_batch`）在找不到本地 ORT 库时跳过；`just _ort_cpu target/ort-cpu` 会按同一方式获取固定版本的 CPU 包到 `~/.cache/dlengine/ort/cpu-<版本>/` 并输出库路径，CI 在 Linux/Windows 用 GitHub Actions 缓存该 CPU 包后以 `VLENY_ORT_DYLIB_PATH` 运行全部测试；CI 另以 `--features tensorrt` 运行 clippy 校验可选 TensorRT feature 可编译。
+- `just build` / `just package-openvino` 还会在首次需要时下载并校验 OpenVINO EP 插件 NuGet 包到 `~/.cache/dlengine/openvino/<插件版本>/`（可用 `VLENY_OPENVINO_CACHE` 覆盖），只暂存 CPU 子集并按实际打包的 DLL 重新生成 `openvino_runtime.manifest`，同样记录 `SHA256SUMS` 并在每次构建时校验缓存与目标目录。OpenVINO 暂存脚本目前只在 Windows 上支持。
+- 需要真实 ONNX Runtime 的测试（`e2e_grpc`、`dynamic_batch`）在找不到本地 ORT 库时跳过；`just _ort_cpu target/ort-cpu` 会按同一方式获取固定版本的 CPU 包到 `~/.cache/dlengine/ort/cpu-<版本>/` 并输出库路径，CI 在 Linux/Windows 用 GitHub Actions 缓存该 CPU 包后以 `VLENY_ORT_DYLIB_PATH` 运行全部测试；CI 另以 `--features tensorrt` 与 `--features openvino` 运行 clippy 校验可选 feature 可编译。
 
 | 命令 | 作用 |
 |---|---|
 | `just check` | `cargo check --all-targets --locked` |
 | `just test` | `cargo test --locked` |
-| `just build [12\|13]` | 编译 release 的默认版与 TensorRT 版（`dlengine[.exe]`、`dlengine-tensorrt[.exe]`），并把对应 CUDA 变体的 ORT DLL 放到 exe 同目录 |
+| `just build [12\|13]` | 编译 release 的默认版、TensorRT 版与 OpenVINO 版（`dlengine[.exe]`、`dlengine-tensorrt[.exe]`、`dlengine-openvino[.exe]`），并把对应 CUDA 变体的 ORT DLL 与 OpenVINO 运行时文件放到 exe 同目录 |
 | `just run [参数...]` | 编译并启动 debug 版，参数原样传给 `dlengine` |
 | `just package [12\|13] [0\|1]` | 打包 `dist/*.zip`（默认版与 TensorRT 版，含 ONNX Runtime；`vc=1` 时附带 VC++ 运行库） |
-| `just release [0\|1]` | 打包四个变体并上传到 GitHub 草稿 Release |
+| `just package-openvino [0\|1]` | 打包 `dist/dlengine-<版本>-windows-x64-openvino.zip`（OpenVINO CPU 版，含 ONNX Runtime CPU 库与 OpenVINO EP 插件 CPU 子集；`vc=1` 时附带 VC++ 运行库） |
+| `just release [0\|1]` | 打包五个变体并上传到 GitHub 草稿 Release |
 | `just clean` | 删除 `target/` 与 `dist/` |
 

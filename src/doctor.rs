@@ -205,18 +205,16 @@ fn check_env() -> Vec<Check> {
         }
     }
 
-    // CUDA / cuDNN / TensorRT roots: `VLENY_` override first, then conventional names.
-    #[cfg(not(feature = "tensorrt"))]
-    let roots: Vec<(&str, &[&str])> = vec![
+    // CUDA / cuDNN / TensorRT / OpenVINO roots: `VLENY_` override first, then conventional names.
+    #[allow(unused_mut)]
+    let mut roots: Vec<(&str, &[&str])> = vec![
         ("CUDA", &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"][..]),
         ("cuDNN", &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"][..]),
     ];
     #[cfg(feature = "tensorrt")]
-    let roots: Vec<(&str, &[&str])> = vec![
-        ("CUDA", &["VLENY_CUDA_HOME", "CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"][..]),
-        ("cuDNN", &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH", "CUDNN_ROOT"][..]),
-        ("TensorRT", &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"][..]),
-    ];
+    roots.push(("TensorRT", &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"][..]));
+    #[cfg(feature = "openvino")]
+    roots.push(("OpenVINO", &["VLENY_OPENVINO_HOME", "OPENVINO_HOME"][..]));
     for (label, vars) in roots {
         for &var in vars {
             let Some(raw) = non_empty_env(var) else { continue };
@@ -280,6 +278,23 @@ fn check_ort() -> Check {
             e,
             "set VLENY_ORT_DYLIB_PATH (or ORT_DYLIB_PATH) to the ONNX Runtime library, \
              place it beside dlengine, or add its directory to VLENY_ORT_DYLIB_SEARCH_PATH",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenVINO plugin EP
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "openvino")]
+fn check_openvino() -> Check {
+    match runtime::probe_openvino() {
+        Ok(detail) => Check::ok("openvino", detail),
+        Err(e) => Check::warn(
+            "openvino",
+            e,
+            "set VLENY_OPENVINO_HOME (or OPENVINO_HOME) to the directory containing the OpenVINO EP plugin \
+             and runtime files, or place them beside dlengine; the engine falls back to the default CPU EP",
         ),
     }
 }
@@ -555,6 +570,8 @@ fn collect(args: &DoctorArgs) -> Vec<Check> {
     let mut checks = check_env();
     checks.push(check_ort());
     checks.push(check_cuda());
+    #[cfg(feature = "openvino")]
+    checks.push(check_openvino());
     checks.push(check_capabilities());
 
     let state_dir = engine::default_store_dir();

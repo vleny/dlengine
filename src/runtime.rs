@@ -3,16 +3,22 @@
 //! ONNX Runtime is loaded dynamically from the official runtime DLLs (`onnxruntime.dll` and
 //! the GPU execution provider DLLs), so one `dlengine.exe` can run on GPU or fall back to CPU
 //! without special builds. The `tensorrt` Cargo feature additionally registers the TensorRT EP
-//! ahead of CUDA and falls back to a plain CUDA session when TensorRT is unavailable. The engine
-//! performs its own preprocessing and decoding per the Vleny profiles, so this layer only needs
-//! session creation, one warmup forward pass and raw tensor output extraction.
+//! ahead of CUDA and falls back to a plain CUDA session when TensorRT is unavailable. The
+//! `openvino` Cargo feature registers the OpenVINO plugin EP on the shared environment and runs
+//! CPU sessions on it, falling back to the default CPU EP when the plugin is unavailable. The
+//! engine performs its own preprocessing and decoding per the Vleny profiles, so this layer only
+//! needs session creation, one warmup forward pass and raw tensor output extraction.
 
 use crate::err::{CErr, CResult, Code};
 use ort::environment::{Environment, GlobalThreadPoolOptions};
 use ort::ep::{ArenaExtendStrategy, CUDA};
 #[cfg(feature = "tensorrt")]
 use ort::ep::TensorRT;
-use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
+#[cfg(feature = "openvino")]
+use ort::memory::DeviceType;
+#[cfg(not(feature = "openvino"))]
+use ort::session::builder::AutoDevicePolicy;
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
 use ort::value::{DynValue, PrimitiveTensorElementType, TensorRef};
 use crate::manifest::Precision;
@@ -23,6 +29,11 @@ use std::sync::Mutex;
 const CUDA_EP_NAME: &str = "CUDAExecutionProvider";
 #[cfg(feature = "tensorrt")]
 const TENSORRT_EP_NAME: &str = "TensorrtExecutionProvider";
+#[cfg(feature = "openvino")]
+const OPENVINO_EP_NAME: &str = "OpenVINOExecutionProvider";
+/// Registration name passed to `Environment::register_ep_library`; unique per environment.
+#[cfg(feature = "openvino")]
+const OPENVINO_PLUGIN_NAME: &str = "openvino";
 const RECORD_EP_ASSIGNMENT_KEY: &str = "session.record_ep_graph_assignment_info";
 
 /// Requested execution device(s) from `--device`.
@@ -119,6 +130,9 @@ const CUDNN_HOME_VARS: &[&str] = &["VLENY_CUDNN_HOME", "CUDNN_HOME", "CUDNN_PATH
 /// `VLENY_` override first, then the conventional TensorRT environment variables.
 #[cfg(feature = "tensorrt")]
 const TENSORRT_HOME_VARS: &[&str] = &["VLENY_TENSORRT_HOME", "TENSORRT_HOME"];
+/// `VLENY_` override first, then the conventional OpenVINO plugin directory variable.
+#[cfg(feature = "openvino")]
+const OPENVINO_HOME_VARS: &[&str] = &["VLENY_OPENVINO_HOME", "OPENVINO_HOME"];
 
 fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -327,17 +341,185 @@ fn configure_builder(env: &Environment, independent_pool: bool, static_shapes: b
     Ok(builder)
 }
 
+#[cfg(feature = "openvino")]
+fn openvino_plugin_library_name() -> &'static str {
+    if cfg!(windows) {
+        "onnxruntime_providers_openvino_plugin.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime_providers_openvino_plugin.dylib"
+    } else {
+        "libonnxruntime_providers_openvino_plugin.so"
+    }
+}
+
+/// Resolve the OpenVINO EP plugin library: `VLENY_OPENVINO_HOME` / `OPENVINO_HOME` (directory, or
+/// a direct plugin path), then the executable's directory. The plugin and the OpenVINO runtime
+/// files it loads must be placed together; on Windows the SxS manifest
+/// (`openvino_runtime.manifest`) must be beside them too.
+#[cfg(feature = "openvino")]
+fn openvino_plugin_path() -> Result<PathBuf, String> {
+    let name = openvino_plugin_library_name();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(root) = first_env_path(OPENVINO_HOME_VARS) {
+        if root.file_name().is_some_and(|n| n == std::ffi::OsStr::new(name)) {
+            candidates.push(root.clone());
+        }
+        candidates.push(root.join(name));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+        }
+    }
+    let Some(plugin) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Err(format!(
+            "OpenVINO EP plugin `{name}` not found in VLENY_OPENVINO_HOME/OPENVINO_HOME or beside dlengine"
+        ));
+    };
+    // ONNX Runtime loads the plugin by path; pass an absolute path so the location does not
+    // depend on the process working directory or the ONNX Runtime library directory.
+    let plugin = if plugin.is_absolute() {
+        plugin
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve OpenVINO EP plugin path `{}`: {e}", plugin.display()))?
+            .join(plugin)
+    };
+    #[cfg(windows)]
+    {
+        let manifest = plugin.with_file_name("openvino_runtime.manifest");
+        if !manifest.is_file() {
+            return Err(format!(
+                "OpenVINO runtime manifest `{}` is missing; keep the OpenVINO runtime files beside the plugin",
+                manifest.display()
+            ));
+        }
+    }
+    Ok(plugin)
+}
+
+/// Register the OpenVINO EP plugin on the shared environment once per process. Registration
+/// failures are cached too: retrying a failed plugin load cannot succeed, and ORT rejects
+/// registering the same library twice.
+#[cfg(feature = "openvino")]
+fn register_openvino_plugin(env: &Environment, plugin: &Path) -> Result<(), String> {
+    static REGISTERED: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+    let mut guard = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(result) = guard.as_ref() {
+        return result.clone();
+    }
+    let result = env
+        .register_ep_library(OPENVINO_PLUGIN_NAME, plugin)
+        .map_err(|e| format!("failed to register OpenVINO EP plugin `{}`: {e}", plugin.display()));
+    *guard = Some(result.clone());
+    result
+}
+
+/// Find the OpenVINO physical CPU device exposed by the registered plugin. Non-Intel CPUs report
+/// no matching device because the plugin only claims Intel hardware.
+#[cfg(feature = "openvino")]
+fn openvino_cpu_device(env: &Environment) -> Result<ort::device::Device<'_>, String> {
+    env.devices()
+        .filter(|d| matches!(d.ep(), Ok(name) if name == OPENVINO_EP_NAME))
+        .find(|d| d.hardware_device().ty() == DeviceType::CPU)
+        .ok_or_else(|| "no OpenVINO CPU device is available (an Intel CPU is required)".to_string())
+}
+
+/// The default ONNX Runtime CPU EP device, pinned explicitly with the `openvino` feature so
+/// automatic EP selection cannot pick the registered OpenVINO plugin for plain CPU sessions.
+#[cfg(feature = "openvino")]
+fn default_cpu_device(env: &Environment) -> Result<ort::device::Device<'_>, String> {
+    env.devices()
+        .filter(|d| matches!(d.ep(), Ok(name) if name == "CPUExecutionProvider"))
+        .find(|d| d.hardware_device().ty() == DeviceType::CPU)
+        .ok_or_else(|| "ONNX Runtime did not report a default CPU execution provider device".to_string())
+}
+
+/// Build the OpenVINO plugin option value: the plugin reads a nested `device -> property` JSON
+/// map. `INFERENCE_NUM_THREADS` bounds the OpenVINO CPU threads of this session (per replica,
+/// independent of ORT's global thread pool).
+#[cfg(feature = "openvino")]
+fn openvino_load_config(threads: usize) -> String {
+    serde_json::json!({ "CPU": { "INFERENCE_NUM_THREADS": threads.to_string() } }).to_string()
+}
+
+#[cfg(feature = "openvino")]
+fn build_openvino_cpu_session(env: &Environment, path: &Path, static_shapes: bool) -> Result<Session, String> {
+    let plugin = openvino_plugin_path()?;
+    register_openvino_plugin(env, &plugin)?;
+    let device = openvino_cpu_device(env)?;
+    let threads = cpu_thread_count();
+    let options = [(format!("{OPENVINO_EP_NAME}.load_config"), openvino_load_config(threads))];
+    let started = std::time::Instant::now();
+    let mut builder = configure_builder(env, false, static_shapes)?
+        .with_config_entry(RECORD_EP_ASSIGNMENT_KEY, "1")
+        .map_err(|e| format!("Failed to enable EP graph assignment tracking: {e}"))?
+        .with_devices([device], Some(&options))
+        .map_err(|e| format!("Failed to initialize OpenVINO execution provider: {e}"))?;
+    let session = builder
+        .commit_from_file(path)
+        .map_err(|e| format!("Failed to load model on OpenVINO: {e}"))?;
+    if !session_uses_openvino_ep(&session) {
+        return Err("OpenVINO execution provider was not assigned any graph nodes".to_string());
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    tracing::info!(
+        openvino_threads = threads,
+        elapsed_ms,
+        "OpenVINO session created ({} threads, {} ms)",
+        threads,
+        elapsed_ms
+    );
+    Ok(session)
+}
+
 fn build_cpu_session(env: &Environment, path: &Path, static_shapes: bool) -> Result<Session, String> {
-    // `ort` enables ORT's automatic EP selection by default; pin the policy to CPU explicitly
-    // so the fallback session never picks another accelerator. A CPU-only session registers no
-    // provider factory, leaving ORT to add the implicit CPU EP after applying this policy.
+    #[cfg(feature = "openvino")]
+    match build_openvino_cpu_session(env, path, static_shapes) {
+        Ok(session) => return Ok(session),
+        Err(e) => tracing::warn!(openvino_error = %e, "OpenVINO unavailable ({e}); falling back to CPU"),
+    }
+    build_default_cpu_session(env, path, static_shapes)
+}
+
+fn build_default_cpu_session(env: &Environment, path: &Path, static_shapes: bool) -> Result<Session, String> {
     let mut builder = configure_builder(env, false, static_shapes)?;
-    builder = builder
-        .with_auto_device(AutoDevicePolicy::PreferCPU)
-        .map_err(|e| format!("Failed to select CPU execution provider: {e}"))?;
+    #[cfg(feature = "openvino")]
+    {
+        // The OpenVINO plugin is registered on the shared environment; pin the default CPU EP
+        // device explicitly so ORT's automatic EP selection cannot pick OpenVINO here.
+        let device = default_cpu_device(env)?;
+        builder = builder
+            .with_devices([device], None)
+            .map_err(|e| format!("Failed to select CPU execution provider: {e}"))?;
+    }
+    #[cfg(not(feature = "openvino"))]
+    {
+        // `ort` enables ORT's automatic EP selection by default; pin the policy to CPU explicitly
+        // so the fallback session never picks another accelerator. A CPU-only session registers no
+        // provider factory, leaving ORT to add the implicit CPU EP after applying this policy.
+        builder = builder
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .map_err(|e| format!("Failed to select CPU execution provider: {e}"))?;
+    }
     builder
         .commit_from_file(path)
         .map_err(|e| format!("Failed to load model on CPU: {e}"))
+}
+
+/// Register the OpenVINO EP plugin and confirm an OpenVINO CPU device is available without
+/// creating a session. Used by `dlengine doctor`.
+#[cfg(feature = "openvino")]
+pub fn probe_openvino() -> Result<String, String> {
+    let plugin = openvino_plugin_path()?;
+    let env = environment()?;
+    register_openvino_plugin(&env, &plugin)?;
+    let device = openvino_cpu_device(&env)?;
+    let vendor = device.hardware_device().vendor().unwrap_or("unknown");
+    Ok(format!(
+        "OpenVINO EP plugin `{}` registered; CPU device available ({vendor})",
+        plugin.display()
+    ))
 }
 
 fn cuda_provider(ordinal: usize, vram_limit: Option<u64>) -> ort::ep::ExecutionProviderDispatch {
@@ -614,14 +796,19 @@ fn missing_gpu_ep_message() -> &'static str {
     }
 }
 
-/// Check whether the committed session actually assigned any graph nodes to a GPU EP
-/// (`CUDAExecutionProvider`, or `TensorrtExecutionProvider` when built with the `tensorrt`
-/// feature).
+/// Check whether the committed session actually assigned any graph nodes to an execution
+/// provider accepted by `uses_ep`.
 ///
-/// Session creation can succeed while the graph is fully placed on CPU (for example when the
-/// GPU provider is registered but rejects every node). Reporting that session as GPU would make
-/// `GetSystemInfo.device` misleading, so treat it as a GPU failure and fall back.
-fn session_uses_gpu_ep(session: &Session) -> Result<bool, String> {
+/// Session creation can succeed while the graph is fully placed on another EP (for example when
+/// a provider is registered but rejects every node). Reporting that session as using the provider
+/// would be misleading, so callers treat `false` as a provider failure and fall back. When the
+/// graph assignment API is unavailable or reports no subgraphs, the provider is assumed to be in
+/// use and `unverified_warning` is logged.
+fn session_uses_ep(
+    session: &Session,
+    uses_ep: impl Fn(&str) -> bool,
+    unverified_warning: impl Fn(&str) -> String,
+) -> bool {
     use ort::AsPointer;
     use std::ffi::CStr;
 
@@ -640,13 +827,13 @@ fn session_uses_gpu_ep(session: &Session) -> Result<bool, String> {
     // SAFETY: `status` is an OrtStatusPtr returned by ORT; result_from_status takes ownership.
     if let Err(e) = unsafe { ort::Error::result_from_status(status) } {
         // Older runtimes or builds without assignment tracking cannot answer; session creation
-        // already succeeded with the GPU EP registered, so assume it is in use.
-        tracing::warn!(reason = %e, "{}", unverified_gpu_ep_warning(&e.to_string()));
-        return Ok(true);
+        // already succeeded with the provider registered, so assume it is in use.
+        tracing::warn!(reason = %e, "{}", unverified_warning(&e.to_string()));
+        return true;
     }
     if subgraphs.is_null() || num_subgraphs == 0 {
-        tracing::warn!(reason = "no subgraph info", "{}", unverified_gpu_ep_warning("no subgraph info"));
-        return Ok(true);
+        tracing::warn!(reason = "no subgraph info", "{}", unverified_warning("no subgraph info"));
+        return true;
     }
     // SAFETY: ORT guarantees `subgraphs` points to `num_subgraphs` valid pointers owned by the
     // session for the lifetime of the session.
@@ -667,11 +854,26 @@ fn session_uses_gpu_ep(session: &Session) -> Result<bool, String> {
         }
         // SAFETY: `ep_name` is a NUL-terminated string owned by the session's subgraph.
         let name = unsafe { CStr::from_ptr(ep_name) }.to_string_lossy();
-        if is_gpu_ep_name(&name) {
-            return Ok(true);
+        if uses_ep(&name) {
+            return true;
         }
     }
-    Ok(false)
+    false
+}
+
+/// Check whether the committed session assigned any graph nodes to a GPU EP
+/// (`CUDAExecutionProvider`, or `TensorrtExecutionProvider` when built with the `tensorrt`
+/// feature).
+fn session_uses_gpu_ep(session: &Session) -> bool {
+    session_uses_ep(session, is_gpu_ep_name, unverified_gpu_ep_warning)
+}
+
+/// Check whether the committed session assigned any graph nodes to `OpenVINOExecutionProvider`.
+#[cfg(feature = "openvino")]
+fn session_uses_openvino_ep(session: &Session) -> bool {
+    session_uses_ep(session, |name| name == OPENVINO_EP_NAME, |reason| {
+        format!("could not verify OpenVINO EP graph assignment ({reason}); assuming OpenVINO")
+    })
 }
 
 /// Information about one CUDA device queried through the driver API.
@@ -1187,7 +1389,7 @@ impl Backend {
         cache: Option<&TensorRtCacheInfo>,
     ) -> Result<Self, String> {
         let session = build_cuda_session(env, path, ordinal, vram_limit, static_shapes, cache)?;
-        if !session_uses_gpu_ep(&session)? {
+        if !session_uses_gpu_ep(&session) {
             return Err(missing_gpu_ep_message().to_string());
         }
         let device = cuda_backend_device(ordinal);

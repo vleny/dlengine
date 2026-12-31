@@ -1,7 +1,8 @@
 name: Release
 
-# 推 v* tag 发布：校验版本、测试、打包 CUDA 12/13 的默认与 TensorRT 共四个变体（自带 ONNX Runtime，
-# 默认不带 VC++ 运行库）并上传到该 tag 的 GitHub Release。本地打包用 `just package`。
+# 推 v* tag 发布：校验版本、测试、打包 CUDA 12/13 的默认与 TensorRT 共四个变体以及 OpenVINO 变体
+# （自带 ONNX Runtime / OpenVINO 运行时，默认不带 VC++ 运行库）并上传到该 tag 的 GitHub Release。
+# 本地打包用 `just package` / `just package-openvino`。
 on:
   push:
     tags: ["v*"]
