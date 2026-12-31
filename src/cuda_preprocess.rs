@@ -2,9 +2,11 @@
 //!
 //! GPU sessions (CUDA / TensorRT execution providers) run the whole preprocessing pipeline
 //! (letterbox or PIL center-crop, color mapping, `/255` normalization and HWC -> CHW layout)
-//! in a fused kernel on the same CUDA stream as the session, writing directly into a
-//! device-resident `[N, 3, H, W]` input tensor bound through ORT `IoBinding`. The host only
-//! uploads the raw pixel bytes once, so no host tensor is allocated or copied back to the GPU.
+//! in a fused kernel on the same CUDA stream as the session, writing directly into an
+//! ORT-owned device-resident `[N, 3, H, W]` input tensor bound through ORT `IoBinding`. The
+//! host only uploads the raw pixel bytes once, so no host tensor is allocated or copied back to
+//! the GPU. Owning the tensor through ORT keeps `IoBinding::bind_input` alias-only (no
+//! per-run copy, no internal `Identity` session clone).
 //!
 //! The kernel is precompiled to PTX (`src/cuda/preprocess.ptx`) and embedded into the binary;
 //! it is loaded through the CUDA driver API already used for device queries, so neither the
@@ -21,8 +23,9 @@
 //!   bit-identical to the CPU path.
 //!
 //! Setting `VLENY_CUDA_PREPROCESS=0` disables the GPU path; `VLENY_TENSOR_SCRATCH_MAX_BYTES`
-//! bounds the reusable per-replica device scratch (source upload + tensor + PIL intermediate +
-//! plans). Requests that would exceed the cap use the CPU path for that request.
+//! bounds the reusable per-replica device scratch (source upload + PIL intermediate + plans)
+//! and, together with the per-run input tensor bytes, the request's device memory footprint.
+//! Requests that would exceed the cap use the CPU path for that request.
 
 use crate::manifest::{ColorFormat, Task};
 use std::ffi::c_void;
@@ -104,19 +107,38 @@ impl CudaPreprocessor {
         0
     }
 
-    /// Preprocess `images` into slots `0..images.len()` of the device input tensor.
-    /// Returns `true` when the device tensor is ready for [`Self::tensor_slot_ptr`].
+    /// Preprocess `images` into the device input tensor at `dest` (slots `0..images.len()`,
+    /// `dest_bytes` bytes total). Returns `true` when the tensor is ready for inference.
     /// Returns `false` when the CPU path must be used (not applicable, over the scratch cap,
     /// or a runtime failure after logging a visible fallback warning).
-    pub(crate) fn preprocess(&mut self, images: &[CudaImage<'_>], params: &CudaPreprocessParams) -> bool {
+    pub(crate) fn preprocess(
+        &mut self,
+        images: &[CudaImage<'_>],
+        params: &CudaPreprocessParams,
+        dest: *mut c_void,
+        dest_bytes: usize,
+    ) -> bool {
         #[cfg(windows)]
         {
-            self.inner.preprocess(images, params)
+            self.inner.preprocess(images, params, dest, dest_bytes)
         }
         #[cfg(not(windows))]
         {
-            let _ = (images, params);
+            let _ = (images, params, dest, dest_bytes);
             false
+        }
+    }
+
+    /// Disable device preprocessing after a runtime failure, logging the visible fallback
+    /// warning once. The shared stream is synchronized before returning.
+    pub(crate) fn disable(&mut self, reason: String) {
+        #[cfg(windows)]
+        {
+            let _ = self.inner.fail(reason);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = reason;
         }
     }
 
@@ -143,20 +165,6 @@ impl CudaPreprocessor {
             false
         }
     }
-
-    /// Device pointer for slot `slot` of the input tensor (each slot is `slot_bytes` bytes).
-    /// Returns `None` when the current allocation does not cover the slot.
-    pub(crate) fn tensor_slot_ptr(&self, slot: usize, slot_bytes: usize) -> Option<*mut c_void> {
-        #[cfg(windows)]
-        {
-            self.inner.tensor_slot_ptr(slot, slot_bytes)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (slot, slot_bytes);
-            None
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -174,7 +182,6 @@ mod win {
         pub(super) stream: Stream,
         funcs: Funcs,
         src: DeviceBuf,
-        tensor: DeviceBuf,
         inter: DeviceBuf,
         plan: DeviceBuf,
         max_bytes: usize,
@@ -227,7 +234,6 @@ mod win {
             let _ = cuda_driver::try_set_current_device(self.ordinal);
             let _ = self.stream.synchronize();
             self.src.free();
-            self.tensor.free();
             self.inter.free();
             self.plan.free();
         }
@@ -279,7 +285,6 @@ mod win {
                 stream,
                 funcs,
                 src: DeviceBuf::default(),
-                tensor: DeviceBuf::default(),
                 inter: DeviceBuf::default(),
                 plan: DeviceBuf::default(),
                 max_bytes,
@@ -289,16 +294,7 @@ mod win {
             })
         }
 
-        pub(super) fn tensor_slot_ptr(&self, slot: usize, slot_bytes: usize) -> Option<*mut c_void> {
-            let end = slot.checked_add(1)?.checked_mul(slot_bytes)?;
-            if end > self.tensor.cap || self.tensor.ptr == 0 {
-                return None;
-            }
-            let start = slot.checked_mul(slot_bytes)?;
-            Some((self.tensor.ptr + start as u64) as *mut c_void)
-        }
-
-        fn fail(&mut self, reason: String) -> bool {
+        pub(super) fn fail(&mut self, reason: String) -> bool {
             // Drain any queued work so a failed launch cannot outlive this call.
             let _ = self.stream.synchronize();
             if !self.disabled {
@@ -312,8 +308,14 @@ mod win {
             false
         }
 
-        pub(super) fn preprocess(&mut self, images: &[CudaImage<'_>], params: &CudaPreprocessParams) -> bool {
-            if self.disabled || images.is_empty() {
+        pub(super) fn preprocess(
+            &mut self,
+            images: &[CudaImage<'_>],
+            params: &CudaPreprocessParams,
+            dest: *mut c_void,
+            dest_bytes: usize,
+        ) -> bool {
+            if self.disabled || images.is_empty() || dest.is_null() {
                 return false;
             }
             if let Err(code) = cuda_driver::try_set_current_device(self.ordinal) {
@@ -356,6 +358,10 @@ mod win {
                 Some(v) => v,
                 None => return false,
             };
+            // The destination tensor is owned by ORT and must cover every slot.
+            if dest_bytes < tensor_bytes {
+                return false;
+            }
 
             // Build per-item geometry / PIL sample plans on the host.
             let mut common: Vec<CommonPlan> = Vec::with_capacity(n);
@@ -470,7 +476,7 @@ mod win {
                 );
                 return false;
             }
-            if let Err(e) = self.ensure_buffers(src_total, tensor_bytes, inter_total, plan_bytes) {
+            if let Err(e) = self.ensure_buffers(src_total, inter_total, plan_bytes) {
                 return self.fail(e);
             }
 
@@ -479,10 +485,11 @@ mod win {
                 return self.fail(e);
             }
 
+            let dest = dest as u64;
             let launch = if params.task == Task::Classification {
-                self.launch_classification(&classify, &common, images, params, slot_bytes, stream)
+                self.launch_classification(&classify, &common, images, params, dest, slot_bytes, stream)
             } else {
-                self.launch_letterbox(&geoms, &common, images, params, slot_bytes, stream)
+                self.launch_letterbox(&geoms, &common, images, params, dest, slot_bytes, stream)
             };
             if let Err(e) = launch {
                 return self.fail(e);
@@ -495,9 +502,9 @@ mod win {
             true
         }
 
-        fn ensure_buffers(&mut self, src: usize, tensor: usize, inter: usize, plan: usize) -> Result<(), String> {
-            let want = [src, tensor, inter, plan];
-            let caps = [&self.src, &self.tensor, &self.inter, &self.plan];
+        fn ensure_buffers(&mut self, src: usize, inter: usize, plan: usize) -> Result<(), String> {
+            let want = [src, inter, plan];
+            let caps = [&self.src, &self.inter, &self.plan];
             let mut needed = false;
             let mut new_total = 0usize;
             for (cap, req) in caps.iter().zip(want) {
@@ -514,12 +521,10 @@ mod win {
                 // Release everything and reallocate only what this request needs, keeping the
                 // sum of retained capacities within the cap.
                 self.src.free();
-                self.tensor.free();
                 self.inter.free();
                 self.plan.free();
             }
             self.src.ensure(src)?;
-            self.tensor.ensure(tensor)?;
             self.inter.ensure(inter)?;
             self.plan.ensure(plan)?;
             Ok(())
@@ -555,12 +560,14 @@ mod win {
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn launch_letterbox(
             &self,
             geoms: &[geom::LetterboxGeom],
             common: &[CommonPlan],
             images: &[CudaImage<'_>],
             params: &CudaPreprocessParams,
+            dest_ptr: u64,
             slot_bytes: usize,
             stream: *mut c_void,
         ) -> Result<(), String> {
@@ -585,7 +592,7 @@ mod win {
                 let src_ptr = self
                     .src_ptr_at(cm.src_off, cm.src_bytes)
                     .ok_or_else(|| "CUDA preprocessing source buffer is not allocated".to_string())?;
-                let dst_ptr = (self.tensor.ptr + (i * slot_bytes) as u64) as *mut c_void;
+                let dst_ptr = (dest_ptr + (i * slot_bytes) as u64) as *mut c_void;
                 let mut a_src = src_ptr;
                 let mut a_dst = dst_ptr;
                 let mut a_src_w = img.width as i32;
@@ -621,12 +628,14 @@ mod win {
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn launch_classification(
             &self,
             plans: &[ClassifyPlan],
             common: &[CommonPlan],
             images: &[CudaImage<'_>],
             params: &CudaPreprocessParams,
+            dest_ptr: u64,
             slot_bytes: usize,
             stream: *mut c_void,
         ) -> Result<(), String> {
@@ -644,7 +653,7 @@ mod win {
                 let src_ptr = self
                     .src_ptr_at(cm.src_off, cm.src_bytes)
                     .ok_or_else(|| "CUDA preprocessing source buffer is not allocated".to_string())?;
-                let dst_ptr = (self.tensor.ptr + (i * slot_bytes) as u64) as *mut c_void;
+                let dst_ptr = (dest_ptr + (i * slot_bytes) as u64) as *mut c_void;
                 let inter_ptr = (self.inter.ptr + plan.inter_off as u64) as *mut c_void;
                 if plan.width_changed {
                     let h = plan
@@ -860,17 +869,19 @@ mod tests {
     }
 
     fn preprocess_gpu(pre: &mut CudaPreprocessor, images: &[CudaImage<'_>], params: &CudaPreprocessParams) -> Vec<u8> {
-        let ready = pre.preprocess(images, params);
+        let elem = if params.f16 { 2 } else { 4 };
+        let bytes = images.len() * 3 * params.target_h as usize * params.target_w as usize * elem;
+        let ptr = cuda_driver::mem_alloc(bytes).expect("cuMemAlloc");
+        let ready = pre.preprocess(images, params, ptr as *mut c_void, bytes);
         if !ready {
+            cuda_driver::mem_free(ptr);
             let reason = pre.inner.disabled_reason.clone();
             assert!(pre.is_available(), "CUDA preprocessing failed: {reason:?}");
             panic!("CUDA preprocessing declined an applicable request");
         }
-        let elem = if params.f16 { 2 } else { 4 };
-        let bytes = images.len() * 3 * params.target_h as usize * params.target_w as usize * elem;
-        let ptr = pre.tensor_slot_ptr(0, bytes).expect("device tensor slot");
         let mut host = vec![0u8; bytes];
-        cuda_driver::memcpy_dtoh(host.as_mut_ptr().cast(), ptr as u64, bytes).expect("cuMemcpyDtoH");
+        cuda_driver::memcpy_dtoh(host.as_mut_ptr().cast(), ptr, bytes).expect("cuMemcpyDtoH");
+        cuda_driver::mem_free(ptr);
         host
     }
 
@@ -1107,12 +1118,18 @@ mod tests {
             task: Task::Detection,
             f16: false,
         };
-        assert!(!tiny.preprocess(std::slice::from_ref(&image), &params));
+        let bytes = 3 * 16 * 16 * 4;
+        let ptr = cuda_driver::mem_alloc(bytes).expect("cuMemAlloc");
+        assert!(!tiny.preprocess(std::slice::from_ref(&image), &params, ptr as *mut c_void, bytes));
         assert!(tiny.is_available());
-        let Some(mut pre) = available() else { return };
+        let Some(mut pre) = available() else {
+            cuda_driver::mem_free(ptr);
+            return;
+        };
         // Color reduction is validated by the CPU path (exact error and item index).
         let params = CudaPreprocessParams { dst_color: ColorFormat::Gray, ..params };
-        assert!(!pre.preprocess(std::slice::from_ref(&image), &params));
+        assert!(!pre.preprocess(std::slice::from_ref(&image), &params, ptr as *mut c_void, bytes));
         assert!(pre.is_available());
+        cuda_driver::mem_free(ptr);
     }
 }

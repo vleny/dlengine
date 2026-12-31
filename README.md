@@ -177,8 +177,8 @@ just build
 - **分支覆盖**：单图、同请求合批、分窗推理、并行预处理多图以及跨请求动态合批都走设备槽位；GPU 路径同样申请一份 `VLENY_INFERENCE_BUDGET_BYTES` 许可并受取消/`grpc-timeout` 约束。
 - **与 TensorRT engine cache**：`TensorrtExecutionProvider` 与 CUDA EP 使用同一 stream，engine cache 的命中、新建及回退纯 CUDA 都复用该 stream；预处理在会话执行前完成，缓存优先级与目录/清理规则不变，缓存的 engine 不改变预处理路径与下述容差。
 - **结果容差**：letterbox 在 GPU 以 f32 计算双线性权重（CPU 为 f64），仅当采样值落在 `.5` 量化边界附近时可能差 1 个 u8 台阶，逐元素与 CPU 路径相差 ≤ `1/255`（FP16 输出另叠加 1 个 FP16 ulp 舍入）；classification 的定点权重在主机按 CPU 相同规则生成、GPU 仅做精确 i64 累加，结果与 CPU 路径逐位一致（容差 0）。一致性用例（`src/cuda_preprocess.rs` 测试模块）覆盖 CPU/GPU 两路径、FP32/FP16、颜色映射与批槽位，无 CUDA 设备时跳过。
-- **设备暂存与上限**：每个会话副本复用一组设备暂存（源图、输入张量、classification 中间缓冲、采样计划），总容量受 `VLENY_TENSOR_SCRATCH_MAX_BYTES` 约束（默认每副本 64 MiB）；超过上限的请求改用 CPU 路径（debug 日志），`VLENY_TENSOR_SCRATCH_MAX_BYTES=0` 禁用设备暂存与 CUDA 预处理。`VLENY_CUDA_PREPROCESS=0` 仅禁用 CUDA 预处理。
-- **回退**：初始化失败（非 Windows、驱动缺少所需符号、PTX 加载失败等）stderr 告警一次 `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`，GPU 会话仍正常创建并使用 CPU 预处理；运行期驱动或内核失败同样告警一次并禁用该副本的 CUDA 预处理，当前请求改走 CPU 路径重做预处理，结果与错误语义同 CPU 路径。未超上限的校验类失败（颜色降维、超 512 MiB 画布、载荷长度不符）直接交给 CPU 路径以保留原始错误与 `item_index`。
+- **设备暂存与上限**：每个会话副本复用一组设备暂存（源图、classification 中间缓冲、采样计划），设备输入张量由 ORT 会话 CUDA 分配器按次分配并归 ORT 所有（`IoBinding` 仅别名绑定，不做整张拷贝）；单次请求所需的源图、输入张量、中间缓冲与采样计划总字节受 `VLENY_TENSOR_SCRATCH_MAX_BYTES` 约束（默认每副本 64 MiB），超过上限的请求改用 CPU 路径（debug 日志），`VLENY_TENSOR_SCRATCH_MAX_BYTES=0` 禁用设备暂存与 CUDA 预处理。`VLENY_CUDA_PREPROCESS=0` 仅禁用 CUDA 预处理。
+- **回退**：初始化失败（非 Windows、驱动缺少所需符号、PTX 加载失败等）stderr 告警一次 `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`，GPU 会话仍正常创建并使用 CPU 预处理；运行期驱动、内核、绑定或推理执行失败同样告警一次并禁用该副本的 CUDA 预处理，当前请求改走 CPU 路径重做预处理与推理，结果与错误语义同 CPU 路径。未超上限的校验类失败（颜色降维、超 512 MiB 画布、载荷长度不符）直接交给 CPU 路径以保留原始错误与 `item_index`。
 - **实现与重新生成**：`src/cuda/preprocess.cu` 经 clang 离线编译为 `src/cuda/preprocess.ptx` 并随仓库提交、`include_str!` 嵌入二进制，运行时由 NVIDIA 驱动 JIT（仅用已有 `nvcuda.dll` 驱动 API，不需要 NVRTC、CUDA Toolkit 或构建期 CUDA 依赖）。重新生成（开发者机器，clang 支持 CUDA device-only）：
   `clang -x cuda --cuda-device-only -nocudalib -nocudainc --cuda-gpu-arch=sm_60 -O3 -S -o src/cuda/preprocess.ptx src/cuda/preprocess.cu`；PTX 目标 `sm_60`（FP16 内核要求 `sm_53+`），驱动无法加载或 JIT 的旧卡自动回退 CPU。
 
@@ -441,7 +441,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 ### stderr 速查
 
 - `dlengine: CUDA unavailable (...); model <model_id> (precision float32/float16) falling back to CPU (actual device: CPU)` / `dlengine: CUDA device cuda:N failed (...); model ... falling back to CPU (actual device: CPU)`：CUDA 不可用，已用 CPU 重建会话（含模型 ID、模型精度与实际设备）。
-- `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`：CUDA 预处理初始化失败或运行期内核/驱动失败，该副本改用 CPU 预处理（只有初始化失败或首次运行失败时告警一次；会话设备与模型状态不变）。
+- `dlengine: CUDA preprocessing unavailable (...); falling back to CPU`：CUDA 预处理初始化失败或运行期内核/驱动/绑定/推理执行失败，该副本改用 CPU 预处理（只有初始化失败或首次运行失败时告警一次；会话设备与模型状态不变）。
 - `dlengine: TensorRT unavailable (...); falling back to CUDA`：启用 `tensorrt` feature 后 TensorRT EP 不可用，改用纯 CUDA 会话重试；若 CUDA 也失败，回退链不变。
 - `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., engine cache ...)` / `dlengine: creating TensorRT session for model ... (sha256 ..., precision ..., no engine cache)`：TensorRT 会话创建前日志；前者含缓存目录，后者用于动态形状图或缓存关闭/目录不可创建。
 - `dlengine: TensorRT engine cache hit for model ... (sha256 ..., precision ..., engine cache ..., N ms)` / `... TensorRT engine cache built ...` / `... TensorRT engine cache empty ...`：TensorRT 会话创建后日志，判定本次复用已有缓存（`hit`）、新建/重新编译（`built`）或未产生缓存文件（`empty`），含耗时。

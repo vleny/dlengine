@@ -20,8 +20,8 @@ use ort::memory::DeviceType;
 use ort::session::builder::AutoDevicePolicy;
 use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
-use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
-use ort::value::{DynValue, PrimitiveTensorElementType, Shape, TensorRef, TensorRefMut};
+use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
+use ort::value::{DynValue, PrimitiveTensorElementType, Shape, Tensor, TensorRef};
 use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams, CudaPreprocessor, cuda_preprocess_enabled};
 use crate::manifest::Precision;
 use std::path::{Path, PathBuf};
@@ -1618,6 +1618,14 @@ fn cpu_backend_device() -> BackendDevice {
     BackendDevice { name: "CPU".to_string(), vram_total_bytes: 0, is_cuda: false, ordinal: None }
 }
 
+/// Outcome of [`Backend::cuda_run`]. `Fallback` means the GPU path failed at runtime (after
+/// disabling CUDA preprocessing on this replica with a visible warning) and the request must
+/// be retried on the CPU path.
+pub(crate) enum CudaRunOutcome {
+    Outputs(RawOutputs),
+    Fallback,
+}
+
 pub struct Backend {
     // Field order matters: `session` drops before `cuda_pre`, which owns the compute stream
     // configured on the CUDA/TensorRT execution providers.
@@ -1712,11 +1720,13 @@ impl Backend {
     }
 
     fn from_session(session: Session, device: BackendDevice, cuda_pre: Option<CudaPreprocessor>) -> Result<Self, String> {
-        let input_name = session
-            .inputs()
-            .first()
-            .map(|i| i.name().to_string())
-            .ok_or_else(|| "model has no input tensor".to_string())?;
+        let input_name = session.inputs().first().map(|i| i.name().to_string());
+        let Some(input_name) = input_name else {
+            // Drop the session before the CUDA preprocessor (which owns the compute stream the
+            // execution providers hold) even on this error path.
+            drop(session);
+            return Err("model has no input tensor".to_string());
+        };
         let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
         Ok(Self { session, input_name, output_names, device, cuda_pre })
     }
@@ -1760,81 +1770,102 @@ impl Backend {
         self.cuda_pre.as_ref().is_some_and(CudaPreprocessor::is_available)
     }
 
-    /// Upload `images` and run the fused preprocessing kernels into the device input tensor
-    /// slots `0..images.len()`. Returns `false` when the CPU path must be used (not applicable,
-    /// over the device scratch cap, or a runtime failure that logged a visible fallback warning).
-    pub(crate) fn cuda_preprocess(&mut self, images: &[CudaImage<'_>], params: &CudaPreprocessParams) -> bool {
-        let Some(pre) = self.cuda_pre.as_mut() else { return false };
-        pre.preprocess(images, params)
-    }
-
-    /// Run the session with the device input tensor already filled by [`Self::cuda_preprocess`].
-    /// `shape` describes the run (`[N,3,H,W]` for a batch, or `[1,3,H,W]` for one slot) and
-    /// `slot` is the first device slot the shape starts at.
-    pub(crate) fn cuda_run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(
-        &mut self,
+    /// Allocate an ORT-owned CUDA input tensor of `shape` on this session's device for the
+    /// fused preprocessing kernels to fill. Because the tensor is owned (`UPGRADABLE`),
+    /// `IoBinding::bind_input` aliases it instead of cloning it into an internal `Identity`
+    /// session, keeping the zero-copy path and avoiding the ort rc.15 self-deadlock on borrowed
+    /// device tensors.
+    pub(crate) fn cuda_input_tensor<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(
+        &self,
         shape: &[usize],
-        slot: usize,
-    ) -> CResult<RawOutputs> {
-        if let Some(ordinal) = self.device.ordinal {
-            try_set_current_cuda_device(ordinal);
-        }
-        let (device_id, ptr) = {
-            let Some(pre) = self.cuda_pre.as_ref() else {
-                return Err(CErr::new(Code::EngineUnavailable, "CUDA preprocessing is not active"));
-            };
-            let elems = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| CErr::new(Code::EngineUnavailable, "CUDA input tensor size overflow"))?;
-            let slot_bytes = elems
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| CErr::new(Code::EngineUnavailable, "CUDA input tensor size overflow"))?;
-            let ptr = pre.tensor_slot_ptr(slot, slot_bytes).ok_or_else(|| {
-                CErr::new(Code::EngineUnavailable, "CUDA input buffer is too small for inference")
-            })?;
-            (pre.device_id(), ptr)
+    ) -> CResult<Tensor<T>> {
+        let Some(pre) = self.cuda_pre.as_ref().filter(|pre| pre.is_available()) else {
+            return Err(CErr::new(Code::EngineUnavailable, "CUDA preprocessing is not active"));
         };
         let mem_info = MemoryInfo::new(
             AllocationDevice::CUDA,
-            device_id,
+            pre.device_id(),
             AllocatorType::Device,
             MemoryType::Default,
         )
         .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA memory info: {e}")))?;
+        let allocator = Allocator::new(&self.session, mem_info)
+            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA allocator: {e}")))?;
         let ort_shape = Shape::new(shape.iter().map(|&d| d as i64));
-        // SAFETY: the pointer belongs to the preprocessor's device allocation on this primary
-        // context and its size was checked against the requested shape above; it stays alive
-        // (and is not reallocated) until this run returns and the binding is dropped.
-        let tensor = unsafe { TensorRefMut::<T>::from_raw(mem_info, ptr, ort_shape) }
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create device input tensor: {e}")))?;
-        let mut binding = self
-            .session
-            .create_binding()
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create IoBinding: {e}")))?;
-        binding
-            .bind_input(self.input_name.as_str(), &*tensor)
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to bind input tensor: {e}")))?;
-        let out_mem = MemoryInfo::new(
+        Tensor::<T>::new(&allocator, ort_shape)
+            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to allocate CUDA input tensor: {e}")))
+    }
+
+    /// Upload `images` and run the fused preprocessing kernels into the ORT-owned device input
+    /// tensor at `dest` (slots `0..images.len()`, `dest_bytes` bytes total). Returns `false`
+    /// when the CPU path must be used (not applicable, over the device scratch cap, or a runtime
+    /// failure that logged a visible fallback warning).
+    pub(crate) fn cuda_preprocess(
+        &mut self,
+        dest: *mut std::ffi::c_void,
+        dest_bytes: usize,
+        images: &[CudaImage<'_>],
+        params: &CudaPreprocessParams,
+    ) -> bool {
+        let Some(pre) = self.cuda_pre.as_mut() else { return false };
+        pre.preprocess(images, params, dest, dest_bytes)
+    }
+
+    fn cuda_disable_preprocess(pre: &mut Option<CudaPreprocessor>, reason: String) -> CudaRunOutcome {
+        if let Some(pre) = pre.as_mut() {
+            pre.disable(reason);
+        }
+        CudaRunOutcome::Fallback
+    }
+
+    /// Run the session with the ORT-owned device input tensor already filled by
+    /// [`Self::cuda_preprocess`]. Any binding or execution failure disables CUDA preprocessing
+    /// on this replica (warning logged once) and returns [`CudaRunOutcome::Fallback`] so the
+    /// caller can retry the request on the CPU path.
+    pub(crate) fn cuda_run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(
+        &mut self,
+        tensor: &Tensor<T>,
+    ) -> CudaRunOutcome {
+        if let Some(ordinal) = self.device.ordinal {
+            try_set_current_cuda_device(ordinal);
+        }
+        let Some(device_id) = self.cuda_pre.as_ref().filter(|pre| pre.is_available()).map(|pre| pre.device_id()) else {
+            return CudaRunOutcome::Fallback;
+        };
+        let out_mem = match MemoryInfo::new(
             AllocationDevice::CUDA_PINNED,
             device_id,
             AllocatorType::Device,
             MemoryType::CPUOutput,
-        )
-        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create output memory info: {e}")))?;
+        ) {
+            Ok(mem) => mem,
+            Err(e) => {
+                return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to create output memory info: {e}"));
+            }
+        };
+        let mut binding = match self.session.create_binding() {
+            Ok(binding) => binding,
+            Err(e) => {
+                return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to create IoBinding: {e}"));
+            }
+        };
+        if let Err(e) = binding.bind_input(self.input_name.as_str(), tensor) {
+            return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to bind input tensor: {e}"));
+        }
         for name in &self.output_names {
-            binding
-                .bind_output_to_device(name.as_str(), &out_mem)
-                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to bind output '{name}': {e}")))?;
+            if let Err(e) = binding.bind_output_to_device(name.as_str(), &out_mem) {
+                let reason = format!("Failed to bind output '{name}': {e}");
+                return Self::cuda_disable_preprocess(&mut self.cuda_pre, reason);
+            }
         }
         let mut outputs = match self.session.run_binding(&binding) {
             Ok(outputs) => outputs,
             Err(e) => {
-                // Drain work that may have been queued on our stream before returning the error.
+                // Drain work that may have been queued on our stream before returning.
                 if let Some(pre) = self.cuda_pre.as_ref() {
                     let _ = pre.synchronize();
                 }
-                return Err(CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")));
+                return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Inference failed: {e}"));
             }
         };
         if let Err(e) = binding.synchronize_outputs() {
@@ -1842,10 +1873,7 @@ impl Backend {
             if let Some(pre) = self.cuda_pre.as_ref() {
                 let _ = pre.synchronize();
             }
-            return Err(CErr::new(
-                Code::EngineUnavailable,
-                format!("Failed to synchronize outputs: {e}"),
-            ));
+            return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to synchronize outputs: {e}"));
         }
         let names_match = outputs.len() == self.output_names.len()
             && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
@@ -1854,15 +1882,17 @@ impl Backend {
             for (name, value) in outputs {
                 out.push((name.to_string(), value));
             }
-            return Ok(out);
+            return CudaRunOutcome::Outputs(out);
         }
         for name in &self.output_names {
-            let value = outputs
-                .remove(name.as_str())
-                .ok_or_else(|| CErr::new(Code::EngineUnavailable, format!("Output '{name}' not found")))?;
+            let Some(value) = outputs.remove(name.as_str()) else {
+                let reason = format!("Output '{name}' not found");
+                drop(outputs);
+                return Self::cuda_disable_preprocess(&mut self.cuda_pre, reason);
+            };
             out.push((name.clone(), value));
         }
-        Ok(out)
+        CudaRunOutcome::Outputs(out)
     }
 
     pub fn run<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(&mut self, input: &[T], shape: &[usize]) -> CResult<RawOutputs> {
