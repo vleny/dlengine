@@ -8,11 +8,16 @@
 //         -o src/cuda/preprocess.ptx src/cuda/preprocess.cu
 //
 // Arithmetic mirrors src/geom.rs:
-// - letterbox: OpenCV half-pixel bilinear (f32 weights), u8 rounding half away from zero,
-//   then /255 so the output equals the CPU path except for rare 1-LSB rounding differences
-//   caused by f32 vs f64 weights.
-// - classification: two-pass PIL fixed-point (1<<22 weights, 1<<21 rounding bias, i64 sums),
-//   which is bit-identical to the CPU path.
+// - letterbox: OpenCV half-pixel bilinear. Sample coordinates are computed in f64 from the
+//   host-precomputed axis scales (the CPU sample tables use f64 as well), the bilinear weights
+//   are applied in f32 and the u8 rounding is half away from zero. The result equals the CPU
+//   path except where the f32 interpolation rounds across a `.5` quantization boundary, which
+//   can only shift an element by one u8 step (1/255). Normalization looks up a 256-entry f32
+//   table (`q as f32 / 255.0`) uploaded by the host, bit-identical to the CPU division.
+// - classification: two-pass PIL fixed-point (1<<22 weights, 1<<21 rounding bias). The host
+//   computes the same sample plans; the kernel accumulates in i32 (weights are non-negative and
+//   the worst-case sum at the 65536-pixel input limit stays below 2^31, so it yields the same
+//   bits as the CPU's i64 accumulation).
 
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
@@ -31,27 +36,20 @@ __device__ __forceinline__ unsigned short f32_to_f16(float v) {
 	return h;
 }
 
-__device__ __forceinline__ float normalized_byte(int q) {
-	float f = (float)q;
-	float out;
-	// Correctly rounded division matches Rust's `q as f32 / 255.0` bit for bit.
-	asm("div.rn.f32 %0, %1, 0f437F0000;" : "=f"(out) : "f"(f));
-	return out;
-}
-
 template <typename OutT> __device__ __forceinline__ OutT store_value(float v);
 template <> __device__ __forceinline__ float store_value<float>(float v) { return v; }
 template <> __device__ __forceinline__ unsigned short store_value<unsigned short>(float v) { return f32_to_f16(v); }
 
-// Round v (in [0, 255]) to the nearest integer, half away from zero, then normalize by /255.
-__device__ __forceinline__ float quantize_normalize(float v) {
+// Round v (in [0, 255]) to the nearest integer, half away from zero, then look up v / 255.
+// `norm_lut` holds the 256 CPU-identical `q as f32 / 255.0` values.
+__device__ __forceinline__ float quantize_normalize(float v, const float* __restrict__ norm_lut) {
 	if (v <= 0.0f) return 0.0f;
 	if (v >= 255.0f) return 1.0f;
 	int fl = (int)v;
 	float frac = v - (float)fl;
 	int q = fl + (frac >= 0.5f ? 1 : 0);
 	if (q > 255) q = 255;
-	return normalized_byte(q);
+	return norm_lut[q];
 }
 
 template <typename OutT>
@@ -61,7 +59,9 @@ __device__ __forceinline__ void letterbox_impl(
 	int src_w, int src_h, int src_ch,
 	int m0, int m1, int m2,
 	int dst_w, int dst_h,
-	int content_w, int content_h, int left, int top
+	int content_w, int content_h, int left, int top,
+	double scale_x, double scale_y,
+	const float* __restrict__ norm_lut
 ) {
 	int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
 	int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
@@ -72,23 +72,25 @@ __device__ __forceinline__ void letterbox_impl(
 	int rx = x - left;
 	int ry = y - top;
 	if (rx < 0 || ry < 0 || rx >= content_w || ry >= content_h) {
-		float pad = normalized_byte(114);
+		float pad = norm_lut[114];
 		r = pad; g = pad; b = pad;
 	} else {
-		float fx = ((float)rx + 0.5f) * ((float)src_w / (float)content_w) - 0.5f;
-		float fy = ((float)ry + 0.5f) * ((float)src_h / (float)content_h) - 0.5f;
-		float max_x = (float)(src_w - 1);
-		float max_y = (float)(src_h - 1);
-		if (fx < 0.0f) fx = 0.0f;
+		// Sample position in f64 (same as the CPU tables); only the weights and the bilinear
+		// mix are evaluated in f32.
+		double fx = ((double)rx + 0.5) * scale_x - 0.5;
+		double fy = ((double)ry + 0.5) * scale_y - 0.5;
+		double max_x = (double)(src_w - 1);
+		double max_y = (double)(src_h - 1);
+		if (fx < 0.0) fx = 0.0;
 		if (fx > max_x) fx = max_x;
-		if (fy < 0.0f) fy = 0.0f;
+		if (fy < 0.0) fy = 0.0;
 		if (fy > max_y) fy = max_y;
 		int x0 = (int)fx;
 		int y0 = (int)fy;
 		int x1 = x0 + 1 < src_w ? x0 + 1 : src_w - 1;
 		int y1 = y0 + 1 < src_h ? y0 + 1 : src_h - 1;
-		float dx = fx - (float)x0;
-		float dy = fy - (float)y0;
+		float dx = (float)(fx - (double)x0);
+		float dy = (float)(fy - (double)y0);
 		float omx = 1.0f - dx;
 		float omy = 1.0f - dy;
 		const unsigned char* row0 = src + (unsigned long long)y0 * (unsigned long long)src_w * (unsigned long long)src_ch;
@@ -97,13 +99,13 @@ __device__ __forceinline__ void letterbox_impl(
 		int o10 = x1 * src_ch;
 		float top_r = (float)row0[o00 + m0] * omx + (float)row0[o10 + m0] * dx;
 		float bot_r = (float)row1[o00 + m0] * omx + (float)row1[o10 + m0] * dx;
-		r = quantize_normalize(top_r * omy + bot_r * dy);
+		r = quantize_normalize(top_r * omy + bot_r * dy, norm_lut);
 		float top_g = (float)row0[o00 + m1] * omx + (float)row0[o10 + m1] * dx;
 		float bot_g = (float)row1[o00 + m1] * omx + (float)row1[o10 + m1] * dx;
-		g = quantize_normalize(top_g * omy + bot_g * dy);
+		g = quantize_normalize(top_g * omy + bot_g * dy, norm_lut);
 		float top_b = (float)row0[o00 + m2] * omx + (float)row0[o10 + m2] * dx;
 		float bot_b = (float)row1[o00 + m2] * omx + (float)row1[o10 + m2] * dx;
-		b = quantize_normalize(top_b * omy + bot_b * dy);
+		b = quantize_normalize(top_b * omy + bot_b * dy, norm_lut);
 	}
 	dst[di] = store_value<OutT>(r);
 	dst[hw + di] = store_value<OutT>(g);
@@ -114,15 +116,28 @@ __device__ __forceinline__ void letterbox_impl(
 	extern "C" __global__ void NAME( \
 		const unsigned char* __restrict__ src, OUT* __restrict__ dst, \
 		int src_w, int src_h, int src_ch, int m0, int m1, int m2, \
-		int dst_w, int dst_h, int content_w, int content_h, int left, int top) { \
-		letterbox_impl<OUT>(src, dst, src_w, src_h, src_ch, m0, m1, m2, dst_w, dst_h, content_w, content_h, left, top); \
+		int dst_w, int dst_h, int content_w, int content_h, int left, int top, \
+		double scale_x, double scale_y, const float* __restrict__ norm_lut) { \
+		letterbox_impl<OUT>(src, dst, src_w, src_h, src_ch, m0, m1, m2, dst_w, dst_h, \
+			content_w, content_h, left, top, scale_x, scale_y, norm_lut); \
 	}
 
 DEFINE_LETTERBOX(letterbox_f32, float)
 DEFINE_LETTERBOX(letterbox_f16, unsigned short)
 
-__device__ __forceinline__ unsigned char clip8(long long s) {
-	long long v = s >> 22;
+// Layout of one interleaved (offset, weight) tap in `taps`: the host stores two i64 slots per
+// tap, the first is the byte offset and the low 32 bits of the second hold the non-negative
+// i32 fixed-point weight (the high 32 bits are zero). Reading it as this struct lets the
+// compiler use 32-bit loads and arithmetic instead of emulated 64-bit operations.
+struct PlanTap {
+	long long off;
+	int w;
+	int pad;
+};
+static_assert(sizeof(PlanTap) == 16, "PlanTap must match the host's two-i64 tap layout");
+
+__device__ __forceinline__ unsigned char clip8(int s) {
+	int v = s >> 22;
 	if (v < 0) v = 0;
 	if (v > 255) v = 255;
 	return (unsigned char)v;
@@ -149,17 +164,18 @@ extern "C" __global__ void pil_h(
 		return;
 	}
 	const unsigned char* row = src + (unsigned long long)y * (unsigned long long)src_w * (unsigned long long)src_ch;
-	long long s0 = 1LL << 21;
-	long long s1 = 1LL << 21;
-	long long s2 = 1LL << 21;
+	const PlanTap* __restrict__ pt = (const PlanTap*)taps;
+	int s0 = 1 << 21;
+	int s1 = 1 << 21;
+	int s2 = 1 << 21;
 	long long start = offs[xi];
 	long long end = offs[xi + 1];
 	for (long long t = start; t < end; ++t) {
-		long long off = taps[2 * t];
-		long long w = taps[2 * t + 1];
-		s0 += (long long)row[off + m0] * w;
-		s1 += (long long)row[off + m1] * w;
-		s2 += (long long)row[off + m2] * w;
+		long long off = pt[t].off;
+		int w = pt[t].w;
+		s0 += (int)row[off + m0] * w;
+		s1 += (int)row[off + m1] * w;
+		s2 += (int)row[off + m2] * w;
 	}
 	out[0] = clip8(s0);
 	out[1] = clip8(s1);
@@ -174,7 +190,8 @@ __device__ __forceinline__ void pil_v_impl(
 	OutT* __restrict__ dst,
 	int target_w, int target_h, int x_off, int y_off, int dst_h_resized,
 	const long long* __restrict__ offs,
-	const long long* __restrict__ taps
+	const long long* __restrict__ taps,
+	const float* __restrict__ norm_lut
 ) {
 	int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
 	int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
@@ -194,22 +211,23 @@ __device__ __forceinline__ void pil_v_impl(
 	int sc1 = use_map ? m1 : 1;
 	int sc2 = use_map ? m2 : 2;
 	const unsigned char* col = base + (unsigned long long)xs * (unsigned long long)base_ch;
-	long long s0 = 1LL << 21;
-	long long s1 = 1LL << 21;
-	long long s2 = 1LL << 21;
+	const PlanTap* __restrict__ pt = (const PlanTap*)taps;
+	int s0 = 1 << 21;
+	int s1 = 1 << 21;
+	int s2 = 1 << 21;
 	long long start = offs[sy];
 	long long end = offs[sy + 1];
 	for (long long t = start; t < end; ++t) {
-		long long off = taps[2 * t];
-		long long w = taps[2 * t + 1];
+		long long off = pt[t].off;
+		int w = pt[t].w;
 		const unsigned char* p = col + off;
-		s0 += (long long)p[sc0] * w;
-		s1 += (long long)p[sc1] * w;
-		s2 += (long long)p[sc2] * w;
+		s0 += (int)p[sc0] * w;
+		s1 += (int)p[sc1] * w;
+		s2 += (int)p[sc2] * w;
 	}
-	dst[di] = store_value<OutT>(normalized_byte((int)clip8(s0)));
-	dst[hw + di] = store_value<OutT>(normalized_byte((int)clip8(s1)));
-	dst[2 * hw + di] = store_value<OutT>(normalized_byte((int)clip8(s2)));
+	dst[di] = store_value<OutT>(norm_lut[clip8(s0)]);
+	dst[hw + di] = store_value<OutT>(norm_lut[clip8(s1)]);
+	dst[2 * hw + di] = store_value<OutT>(norm_lut[clip8(s2)]);
 }
 
 #define DEFINE_PIL_V(NAME, OUT) \
@@ -217,8 +235,10 @@ __device__ __forceinline__ void pil_v_impl(
 		const unsigned char* __restrict__ base, int base_w, int base_ch, int use_map, \
 		int m0, int m1, int m2, OUT* __restrict__ dst, \
 		int target_w, int target_h, int x_off, int y_off, int dst_h_resized, \
-		const long long* __restrict__ offs, const long long* __restrict__ taps) { \
-		pil_v_impl<OUT>(base, base_w, base_ch, use_map, m0, m1, m2, dst, target_w, target_h, x_off, y_off, dst_h_resized, offs, taps); \
+		const long long* __restrict__ offs, const long long* __restrict__ taps, \
+		const float* __restrict__ norm_lut) { \
+		pil_v_impl<OUT>(base, base_w, base_ch, use_map, m0, m1, m2, dst, target_w, target_h, \
+			x_off, y_off, dst_h_resized, offs, taps, norm_lut); \
 	}
 
 DEFINE_PIL_V(pil_v_f32, float)
@@ -230,7 +250,8 @@ __device__ __forceinline__ void pil_crop_impl(
 	int base_w, int base_h, int base_ch, int use_map,
 	int m0, int m1, int m2,
 	OutT* __restrict__ dst,
-	int target_w, int target_h, int x_off, int y_off
+	int target_w, int target_h, int x_off, int y_off,
+	const float* __restrict__ norm_lut
 ) {
 	int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
 	int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
@@ -250,17 +271,18 @@ __device__ __forceinline__ void pil_crop_impl(
 	int sc1 = use_map ? m1 : 1;
 	int sc2 = use_map ? m2 : 2;
 	const unsigned char* p = base + (((unsigned long long)ys * (unsigned long long)base_w + (unsigned long long)xs) * (unsigned long long)base_ch);
-	dst[di] = store_value<OutT>(normalized_byte((int)p[sc0]));
-	dst[hw + di] = store_value<OutT>(normalized_byte((int)p[sc1]));
-	dst[2 * hw + di] = store_value<OutT>(normalized_byte((int)p[sc2]));
+	dst[di] = store_value<OutT>(norm_lut[p[sc0]]);
+	dst[hw + di] = store_value<OutT>(norm_lut[p[sc1]]);
+	dst[2 * hw + di] = store_value<OutT>(norm_lut[p[sc2]]);
 }
 
 #define DEFINE_PIL_CROP(NAME, OUT) \
 	extern "C" __global__ void NAME( \
 		const unsigned char* __restrict__ base, int base_w, int base_h, int base_ch, int use_map, \
 		int m0, int m1, int m2, OUT* __restrict__ dst, \
-		int target_w, int target_h, int x_off, int y_off) { \
-		pil_crop_impl<OUT>(base, base_w, base_h, base_ch, use_map, m0, m1, m2, dst, target_w, target_h, x_off, y_off); \
+		int target_w, int target_h, int x_off, int y_off, const float* __restrict__ norm_lut) { \
+		pil_crop_impl<OUT>(base, base_w, base_h, base_ch, use_map, m0, m1, m2, dst, target_w, \
+			target_h, x_off, y_off, norm_lut); \
 	}
 
 DEFINE_PIL_CROP(pil_crop_f32, float)
