@@ -40,6 +40,7 @@ pub(crate) fn cuda_preprocess_enabled() -> bool {
 }
 
 /// Per-request preprocessing parameters shared by every item in the batch.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CudaPreprocessParams {
     pub(crate) target_w: u32,
@@ -50,6 +51,7 @@ pub(crate) struct CudaPreprocessParams {
 }
 
 /// One source image for GPU preprocessing.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct CudaImage<'a> {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -113,16 +115,20 @@ impl CudaPreprocessor {
         }
         #[cfg(not(windows))]
         {
-            // Touch every field so the cross-platform stubs do not trip dead-code lints.
-            let _ = (
-                images.iter().map(|i| (i.width, i.height, i.color, i.pixels.len())).count(),
-                params.target_w,
-                params.target_h,
-                params.dst_color,
-                params.task,
-                params.f16,
-            );
+            let _ = (images, params);
             false
+        }
+    }
+
+    /// Synchronize the shared CUDA stream (used to drain work after ORT errors).
+    pub(crate) fn synchronize(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.stream.synchronize().is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            true
         }
     }
 

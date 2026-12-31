@@ -1827,13 +1827,26 @@ impl Backend {
                 .bind_output_to_device(name.as_str(), &out_mem)
                 .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to bind output '{name}': {e}")))?;
         }
-        let mut outputs = self
-            .session
-            .run_binding(&binding)
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")))?;
-        binding
-            .synchronize_outputs()
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to synchronize outputs: {e}")))?;
+        let mut outputs = match self.session.run_binding(&binding) {
+            Ok(outputs) => outputs,
+            Err(e) => {
+                // Drain work that may have been queued on our stream before returning the error.
+                if let Some(pre) = self.cuda_pre.as_ref() {
+                    let _ = pre.synchronize();
+                }
+                return Err(CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")));
+            }
+        };
+        if let Err(e) = binding.synchronize_outputs() {
+            drop(outputs);
+            if let Some(pre) = self.cuda_pre.as_ref() {
+                let _ = pre.synchronize();
+            }
+            return Err(CErr::new(
+                Code::EngineUnavailable,
+                format!("Failed to synchronize outputs: {e}"),
+            ));
+        }
         let names_match = outputs.len() == self.output_names.len()
             && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
         let mut out = Vec::with_capacity(self.output_names.len());
