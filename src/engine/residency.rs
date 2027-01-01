@@ -11,22 +11,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use super::{
     Backend, CUDA_SESSION_OVERHEAD_BYTES, CUDA_VRAM_RESERVE_BYTES,
-    CancelToken, CollectionSlot, DeviceRequest,
+    CancelToken, DeviceRequest,
     ENGINE_VERSION, Engine, LoadTarget,
     MAX_INLINE_PAYLOAD_BYTES, MAX_ITEMS, MAX_ITEM_PAYLOAD_BYTES,
     MAX_EVENT_WAIT, MAX_MESSAGE_BYTES, MAX_MODEL_ID_BYTES, MAX_PACKAGE_CHUNK_BYTES,
     MAX_REQUEST_ID_BYTES, MAX_TOTAL_PAYLOAD_BYTES, ModelResponse,
     ModelSlot, ModelState,
     Replica, SelfHealPlan, SlotInner, SlotLease, VerifiedOnnx, WorkGuard,
-    check_wait_abort, lock, model_self_heal_backoff_delay, process_start, read_lock,
+    check_wait_abort, lock, model_self_heal_backoff_delay, read_lock,
     scheduler::queue_head_seq,
     replica_backoff_delay, replica_idle_expired, wait_budget,
 };
 
-/// Idle lifetime of a collection before it is reclaimed.
-const COLLECTION_IDLE_TTL: Duration = Duration::from_secs(600);
-/// Minimum interval between full collection expiry scans.
-const COLLECTION_EXPIRE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One reserved background replica expansion. The reservation owns `replicas_loading`, a slot
 /// lease and a work guard until it is published or released by RAII.
@@ -1495,42 +1491,6 @@ impl Engine {
         );
         victim.notify_waiters();
         true
-    }
-
-    pub fn expire_collections(&self, colls: &mut BTreeMap<String, Arc<CollectionSlot>>) {
-        if colls.is_empty() {
-            return;
-        }
-        let now_ms = process_start().elapsed().as_millis() as u64;
-        let next = self.collection_expire_next_ms.load(Ordering::Relaxed);
-        if now_ms < next {
-            return;
-        }
-        // Claim this scan window so concurrent Submit/Collect callers skip the full traversal
-        // until the interval elapses; the scan itself runs under the collections lock.
-        let due = now_ms.saturating_add(COLLECTION_EXPIRE_SCAN_INTERVAL.as_millis() as u64);
-        if self
-            .collection_expire_next_ms
-            .compare_exchange(next, due, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let now = Instant::now();
-        let mut to_remove = Vec::new();
-        for (id, slot) in colls.iter() {
-            let c = lock(&slot.inner);
-            let idle = c.collecting || c.pending > 0;
-            if !idle && now.duration_since(c.last_active) > COLLECTION_IDLE_TTL {
-                to_remove.push(id.clone());
-            }
-        }
-        for id in to_remove {
-            if let Some(slot) = colls.remove(&id) {
-                let c = lock(&slot.inner);
-                self.collection_bytes.fetch_sub(c.total_bytes, Ordering::SeqCst);
-            }
-        }
     }
 
     // ---------------- GetSystemInfo ----------------
