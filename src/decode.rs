@@ -102,6 +102,96 @@ impl<'a> From<Cow<'a, [f32]>> for TensorData<'a> {
     }
 }
 
+/// Element read access for the hot detection/OBB scans, which dispatch once on the tensor
+/// precision and then run monomorphized slice loops instead of matching the enum per element.
+trait Sample: Copy {
+    fn to_f32(self) -> f32;
+}
+
+impl Sample for f32 {
+    #[inline]
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+
+impl Sample for half::f16 {
+    #[inline]
+    fn to_f32(self) -> f32 {
+        half::f16::to_f32(self)
+    }
+}
+
+/// `best_score`/`best_cls` storage for one anchor per slot, reused per thread up to a bounded
+/// number of anchors (8 MiB total) instead of allocating and clearing fresh vectors per item.
+#[derive(Default)]
+struct DetScratch {
+    best_score: Vec<f32>,
+    best_cls: Vec<u32>,
+}
+
+const DET_SCRATCH_MAX_ANCHORS: usize = 1 << 20;
+
+thread_local! {
+    static DET_SCRATCH: std::cell::RefCell<DetScratch> = std::cell::RefCell::new(DetScratch::default());
+}
+
+/// Run `f` with `anchors`-long best score/class buffers, borrowed from the bounded thread-local
+/// scratch when possible. Reentrant calls and oversized anchor counts use one-off buffers.
+fn with_det_scratch<R>(anchors: usize, f: impl FnOnce(&mut [f32], &mut [u32]) -> CResult<R>) -> CResult<R> {
+    let mut f = Some(f);
+    if anchors <= DET_SCRATCH_MAX_ANCHORS {
+        let cached = DET_SCRATCH.with(|cell| {
+            let mut scratch = cell.try_borrow_mut().ok()?;
+            let DetScratch { best_score, best_cls } = &mut *scratch;
+            if best_score.len() < anchors {
+                grow_scratch(best_score, anchors).ok()?;
+            }
+            if best_cls.len() < anchors {
+                grow_scratch(best_cls, anchors).ok()?;
+            }
+            Some(f.take()?(&mut best_score[..anchors], &mut best_cls[..anchors]))
+        });
+        if let Some(res) = cached {
+            return res;
+        }
+    }
+    let mut best_score: Vec<f32> = crate::alloc::with_capacity(anchors).map_err(|_| oom())?;
+    best_score.resize(anchors, f32::NEG_INFINITY);
+    let mut best_cls: Vec<u32> = crate::alloc::zeroed(anchors).map_err(|_| oom())?;
+    f.expect("closure used once")(&mut best_score, &mut best_cls)
+}
+
+/// Per-anchor best class scan over the class rows `channels[class_off .. class_off + nc]` of a
+/// `[C, A]` channel-major output, matching the original per-anchor class visit order.
+/// `best_cls` entries are only meaningful where this call wrote a finite score.
+fn scan_best_class<E: Sample>(
+    data: &[E],
+    base: usize,
+    anchors: usize,
+    classes: usize,
+    class_off: usize,
+    best_score: &mut [f32],
+    best_cls: &mut [u32],
+) {
+    best_score.fill(f32::NEG_INFINITY);
+    for cl in 0..classes {
+        let start = base + (class_off + cl) * anchors;
+        let row = &data[start..start + anchors];
+        // Anchor-major zipping keeps the per-element best-class update bounds-check free.
+        for ((score, cls), &raw) in best_score.iter_mut().zip(best_cls.iter_mut()).zip(row) {
+            let s = raw.to_f32();
+            if s.is_nan() {
+                continue;
+            }
+            if s > *score {
+                *score = s;
+                *cls = cl as u32;
+            }
+        }
+    }
+}
+
 /// Role -> (shape, tensor data). Data borrows the session output so batched results can be
 /// decoded per item without cloning the whole batch tensor.
 pub type RawOutputs<'a> = BTreeMap<String, (Vec<usize>, TensorData<'a>)>;
@@ -354,6 +444,20 @@ fn decode_boxes(
     nc: usize,
     extra: usize,
 ) -> CResult<Vec<Cand>> {
+    match out {
+        TensorData::F32(d) => decode_boxes_typed(ctx, d.as_ref(), shape, batch_index, nc, extra),
+        TensorData::F16(d) => decode_boxes_typed(ctx, d.as_ref(), shape, batch_index, nc, extra),
+    }
+}
+
+fn decode_boxes_typed<E: Sample>(
+    ctx: &DecodeCtx<'_>,
+    data: &[E],
+    shape: &[usize],
+    batch_index: usize,
+    nc: usize,
+    extra: usize,
+) -> CResult<Vec<Cand>> {
     // Rank 3: [N, C, A]; C = 4 + nc + extra
     if shape.len() != 3 {
         return Err(CErr::package("outputs", "detections output must be rank 3"));
@@ -367,58 +471,59 @@ fn decode_boxes(
     if batch_index >= n {
         return Err(CErr::bad("batch_index out of range"));
     }
-    if shape_len(shape) != Some(out.len()) {
+    if shape_len(shape) != Some(data.len()) {
         return Err(CErr::package("outputs", "detections output data length mismatch"));
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| out.get(base + ch * a + anchor);
     // Output is channel-major [C, A]: scan each class row sequentially to find the
     // per-anchor best score, then scan the four box rows sequentially to emit candidates.
     // The per-anchor class visit order is unchanged, so results are bit-identical.
-    let mut best_score: Vec<f32> = crate::alloc::with_capacity(a).map_err(|_| oom())?;
-    best_score.resize(a, f32::NEG_INFINITY);
-    let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
-    for cl in 0..nc {
+    let mut cands = Vec::new();
+    with_det_scratch(a, |best_score, best_cls| {
+        scan_best_class(data, base, a, nc, 4, best_score, best_cls);
+        let rows = [
+            &data[base..base + a],
+            &data[base + a..base + 2 * a],
+            &data[base + 2 * a..base + 3 * a],
+            &data[base + 3 * a..base + 4 * a],
+        ];
         for anchor in 0..a {
-            let s = at(4 + cl, anchor);
-            if s.is_nan() {
+            let cx = rows[0][anchor].to_f32();
+            let cy = rows[1][anchor].to_f32();
+            let w = rows[2][anchor].to_f32();
+            let h = rows[3][anchor].to_f32();
+            if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(w) || !is_finite_f32(h) {
                 continue;
             }
-            if s > best_score[anchor] {
-                best_score[anchor] = s;
-                best_cls[anchor] = cl as u32;
+            if w <= 0.0 || h <= 0.0 {
+                continue;
             }
+            let best = best_score[anchor];
+            if !best.is_finite() || best <= conf {
+                continue;
+            }
+            let best_cls = best_cls[anchor] as usize;
+            // xywh -> xyxy in canvas, then restore to original
+            let x1 = cx - w / 2.0;
+            let y1 = cy - h / 2.0;
+            let x2 = cx + w / 2.0;
+            let y2 = cy + h / 2.0;
+            if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) {
+                continue;
+            }
+            let restored = scale_box(&[x1, y1, x2, y2], ctx.ow, ctx.oh, &ctx.geom);
+            cands.push(Cand {
+                score: best,
+                class_id: best_cls,
+                anchor,
+                bbox: restored,
+                quad: None,
+                quad_metrics: None,
+            });
         }
-    }
-    let mut cands = Vec::new();
-    for anchor in 0..a {
-        let cx = at(0, anchor);
-        let cy = at(1, anchor);
-        let w = at(2, anchor);
-        let h = at(3, anchor);
-        if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(w) || !is_finite_f32(h) {
-            continue;
-        }
-        if w <= 0.0 || h <= 0.0 {
-            continue;
-        }
-        let best = best_score[anchor];
-        if !best.is_finite() || best <= conf {
-            continue;
-        }
-        let best_cls = best_cls[anchor] as usize;
-        // xywh -> xyxy in canvas, then restore to original
-        let x1 = cx - w / 2.0;
-        let y1 = cy - h / 2.0;
-        let x2 = cx + w / 2.0;
-        let y2 = cy + h / 2.0;
-        if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) {
-            continue;
-        }
-        let restored = scale_box(&[x1, y1, x2, y2], ctx.ow, ctx.oh, &ctx.geom);
-        cands.push(Cand { score: best, class_id: best_cls, anchor, bbox: restored, quad: None, quad_metrics: None });
-    }
+        Ok(())
+    })?;
     // sort: score desc, anchor asc
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
     Ok(cands)
@@ -534,6 +639,18 @@ fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usi
 
 fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "detections")?;
+    match data {
+        TensorData::F32(d) => decode_obb_typed(ctx, d.as_ref(), shape, batch_index),
+        TensorData::F16(d) => decode_obb_typed(ctx, d.as_ref(), shape, batch_index),
+    }
+}
+
+fn decode_obb_typed<E: Sample>(
+    ctx: &DecodeCtx<'_>,
+    data: &[E],
+    shape: &[usize],
+    batch_index: usize,
+) -> CResult<ItemOutput> {
     let nc = ctx.pd.labels.len();
     let c = 8 + nc;
     if shape.len() != 3 || shape[1] != c {
@@ -549,71 +666,60 @@ fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) ->
     }
     let conf = ctx.params.conf_threshold.unwrap_or(0.25) as f32;
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
+    let rows: [&[E]; 8] = std::array::from_fn(|k| &data[base + k * a..base + (k + 1) * a]);
     // Scan class rows sequentially to get each anchor's best score, matching the original
     // per-anchor class visit order.
-    let mut best_score: Vec<f32> = crate::alloc::with_capacity(a).map_err(|_| oom())?;
-    best_score.resize(a, f32::NEG_INFINITY);
-    let mut best_cls: Vec<u32> = crate::alloc::zeroed(a).map_err(|_| oom())?;
-    for cl in 0..nc {
+    let mut cands = Vec::new();
+    with_det_scratch(a, |best_score, best_cls| {
+        scan_best_class(data, base, a, nc, 8, best_score, best_cls);
         for anchor in 0..a {
-            let s = at(8 + cl, anchor);
-            if s.is_nan() {
+            // corners in canvas
+            let mut q: Quad = [(0.0, 0.0); 4];
+            let mut ok = true;
+            for (k, corner) in q.iter_mut().enumerate() {
+                let x = rows[2 * k][anchor].to_f32();
+                let y = rows[2 * k + 1][anchor].to_f32();
+                if !is_finite_f32(x) || !is_finite_f32(y) {
+                    ok = false;
+                    break;
+                }
+                *corner = (x as f64, y as f64);
+            }
+            if !ok {
                 continue;
             }
-            if s > best_score[anchor] {
-                best_score[anchor] = s;
-                best_cls[anchor] = cl as u32;
+            if quad_area(&q) <= 0.0 {
+                continue;
             }
-        }
-    }
-    let mut cands = Vec::new();
-    for anchor in 0..a {
-        // corners in canvas
-        let mut q: Quad = [(0.0, 0.0); 4];
-        let mut ok = true;
-        for (k, corner) in q.iter_mut().enumerate() {
-            let x = at(2 * k, anchor);
-            let y = at(2 * k + 1, anchor);
-            if !is_finite_f32(x) || !is_finite_f32(y) {
-                ok = false;
-                break;
+            let best = best_score[anchor];
+            if !best.is_finite() || best <= conf {
+                continue;
             }
-            *corner = (x as f64, y as f64);
+            let best_cls = best_cls[anchor] as usize;
+            // restore each corner + clamp; fill bbox as enclosing box for NMS bookkeeping (unused for OBB)
+            let mut rq: Quad = [(0.0, 0.0); 4];
+            for (k, corner) in rq.iter_mut().enumerate() {
+                let (xo, yo) = scale_xy(q[k].0 as f32, q[k].1 as f32, ctx.ow, ctx.oh, &ctx.geom);
+                *corner = (xo as f64, yo as f64);
+            }
+            let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            for p in rq {
+                bbox[0] = bbox[0].min(p.0 as f32);
+                bbox[1] = bbox[1].min(p.1 as f32);
+                bbox[2] = bbox[2].max(p.0 as f32);
+                bbox[3] = bbox[3].max(p.1 as f32);
+            }
+            cands.push(Cand {
+                score: best,
+                class_id: best_cls,
+                anchor,
+                bbox,
+                quad: Some(rq),
+                quad_metrics: Some(quad_metrics(&rq)),
+            });
         }
-        if !ok {
-            continue;
-        }
-        if quad_area(&q) <= 0.0 {
-            continue;
-        }
-        let best = best_score[anchor];
-        if !best.is_finite() || best <= conf {
-            continue;
-        }
-        let best_cls = best_cls[anchor] as usize;
-        // restore each corner + clamp; fill bbox as enclosing box for NMS bookkeeping (unused for OBB)
-        let mut rq: Quad = [(0.0, 0.0); 4];
-        for (k, corner) in rq.iter_mut().enumerate() {
-            let (xo, yo) = scale_xy(q[k].0 as f32, q[k].1 as f32, ctx.ow, ctx.oh, &ctx.geom);
-            *corner = (xo as f64, yo as f64);
-        }
-        let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for p in rq {
-            bbox[0] = bbox[0].min(p.0 as f32);
-            bbox[1] = bbox[1].min(p.1 as f32);
-            bbox[2] = bbox[2].max(p.0 as f32);
-            bbox[3] = bbox[3].max(p.1 as f32);
-        }
-        cands.push(Cand {
-            score: best,
-            class_id: best_cls,
-            anchor,
-            bbox,
-            quad: Some(rq),
-            quad_metrics: Some(quad_metrics(&rq)),
-        });
-    }
+        Ok(())
+    })?;
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
     let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true)?;
     let detections = keep
