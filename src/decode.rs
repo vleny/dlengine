@@ -196,6 +196,65 @@ fn scan_best_class<E: Sample>(
 /// decoded per item without cloning the whole batch tensor.
 pub type RawOutputs<'a> = BTreeMap<String, (Vec<usize>, TensorData<'a>)>;
 
+/// Output rank kept inline so the engine's borrowed output view allocates no shape storage.
+pub(crate) const INLINE_RANK: usize = 8;
+
+/// Tensor shape with inline storage for ranks up to [`INLINE_RANK`] and a heap fallback beyond.
+pub(crate) enum ShapeBuf {
+    Inline { dims: [usize; INLINE_RANK], len: u8 },
+    Heap(Vec<usize>),
+}
+
+impl ShapeBuf {
+    pub(crate) fn from_dims(dims: impl ExactSizeIterator<Item = usize>) -> Self {
+        if dims.len() <= INLINE_RANK {
+            let mut inline = [0usize; INLINE_RANK];
+            let mut len = 0usize;
+            for (slot, d) in inline.iter_mut().zip(dims) {
+                *slot = d;
+                len += 1;
+            }
+            ShapeBuf::Inline { dims: inline, len: len as u8 }
+        } else {
+            ShapeBuf::Heap(dims.collect())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[usize] {
+        match self {
+            ShapeBuf::Inline { dims, len } => &dims[..*len as usize],
+            ShapeBuf::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Borrowed view of one graph output: role borrowed from the manifest binding, data borrowed
+/// from the still-alive session outputs, shape stored inline.
+pub(crate) struct OutputRef<'r, 'a> {
+    pub(crate) role: &'r str,
+    pub(crate) data: TensorData<'a>,
+    shape: ShapeBuf,
+}
+
+impl<'r, 'a> OutputRef<'r, 'a> {
+    /// Placeholder for inline array initialization; never visible to lookups.
+    pub(crate) const EMPTY: OutputRef<'static, 'static> = OutputRef {
+        role: "",
+        data: TensorData::F32(Cow::Borrowed(&[])),
+        shape: ShapeBuf::Inline { dims: [0; INLINE_RANK], len: 0 },
+    };
+
+    pub(crate) fn new(role: &'r str, shape: ShapeBuf, data: TensorData<'a>) -> Self {
+        Self { role, data, shape }
+    }
+
+    #[inline]
+    pub(crate) fn shape(&self) -> &[usize] {
+        self.shape.as_slice()
+    }
+}
+
 struct Cand {
     score: f32,
     class_id: usize,
@@ -533,8 +592,9 @@ fn decode_boxes_typed<E: Sample>(
     Ok(cands)
 }
 
-fn output<'a, 'b>(outs: &'a RawOutputs<'b>, role: &str) -> CResult<&'a (Vec<usize>, TensorData<'b>)> {
-    outs.get(role)
+fn output<'x, 'r, 'a>(outs: &'x [OutputRef<'r, 'a>], role: &str) -> CResult<&'x OutputRef<'r, 'a>> {
+    outs.iter()
+        .find(|o| o.role == role)
         .ok_or_else(|| CErr::package("bindings", format!("required output role `{role}` missing from graph outputs")))
 }
 
@@ -544,6 +604,27 @@ pub fn decode(
     pd: &ProfileData,
     params: &Params,
     outs: &RawOutputs<'_>,
+    batch_index: usize,
+    orig_w: u32,
+    orig_h: u32,
+    input_size: InputSize,
+) -> CResult<ItemOutput> {
+    let refs: Vec<OutputRef<'_, '_>> = outs
+        .iter()
+        .map(|(role, (shape, data))| {
+            OutputRef::new(role.as_str(), ShapeBuf::from_dims(shape.iter().copied()), data.clone())
+        })
+        .collect();
+    decode_refs(task, pd, params, &refs, batch_index, orig_w, orig_h, input_size)
+}
+
+/// Decode from a borrowed, allocation-free output view (engine hot path).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_refs(
+    task: Task,
+    pd: &ProfileData,
+    params: &Params,
+    outs: &[OutputRef<'_, '_>],
     batch_index: usize,
     orig_w: u32,
     orig_h: u32,
@@ -563,8 +644,13 @@ pub fn decode(
     }
 }
 
-fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
-    let (shape, data) = output(outs, "scores")?;
+fn decode_classification(
+    ctx: &DecodeCtx<'_>,
+    outs: &[OutputRef<'_, '_>],
+    batch_index: usize,
+) -> CResult<ItemOutput> {
+    let o = output(outs, "scores")?;
+    let (shape, data) = (o.shape(), &o.data);
     match data {
         TensorData::F32(d) => decode_classification_typed(ctx, d.as_ref(), shape, batch_index),
         TensorData::F16(d) => decode_classification_typed(ctx, d.as_ref(), shape, batch_index),
@@ -635,8 +721,13 @@ fn decode_classification_typed<E: Sample>(
     Ok(ItemOutput { detections: vec![], scores })
 }
 
-fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
-    let (shape, data) = output(outs, "detections")?;
+fn decode_detection(
+    ctx: &DecodeCtx<'_>,
+    outs: &[OutputRef<'_, '_>],
+    batch_index: usize,
+) -> CResult<ItemOutput> {
+    let o = output(outs, "detections")?;
+    let (shape, data) = (o.shape(), &o.data);
     let nc = ctx.pd.labels.len();
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, 0)?;
     let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false)?;
@@ -656,8 +747,9 @@ fn decode_detection(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usi
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
-fn decode_obb(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
-    let (shape, data) = output(outs, "detections")?;
+fn decode_obb(ctx: &DecodeCtx<'_>, outs: &[OutputRef<'_, '_>], batch_index: usize) -> CResult<ItemOutput> {
+    let o = output(outs, "detections")?;
+    let (shape, data) = (o.shape(), &o.data);
     match data {
         TensorData::F32(d) => decode_obb_typed(ctx, d.as_ref(), shape, batch_index),
         TensorData::F16(d) => decode_obb_typed(ctx, d.as_ref(), shape, batch_index),
@@ -762,8 +854,9 @@ fn decode_obb_typed<E: Sample>(
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
-fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
-    let (shape, data) = output(outs, "pose_detections")?;
+fn decode_pose(ctx: &DecodeCtx<'_>, outs: &[OutputRef<'_, '_>], batch_index: usize) -> CResult<ItemOutput> {
+    let o = output(outs, "pose_detections")?;
+    let (shape, data) = (o.shape(), &o.data);
     let nc = ctx.pd.labels.len();
     let nk = ctx.pd.keypoint_names.len();
     let extra = 3 * nk;
@@ -1232,9 +1325,15 @@ impl SegDecode<'_, '_> {
     }
 }
 
-fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
-    let (shape, data) = output(outs, "detections")?;
-    let (pshape, pdata) = output(outs, "prototypes")?;
+fn decode_segmentation(
+    ctx: &DecodeCtx<'_>,
+    outs: &[OutputRef<'_, '_>],
+    batch_index: usize,
+) -> CResult<ItemOutput> {
+    let o = output(outs, "detections")?;
+    let po = output(outs, "prototypes")?;
+    let (shape, data) = (o.shape(), &o.data);
+    let (pshape, pdata) = (po.shape(), &po.data);
     let nc = ctx.pd.labels.len();
     let nm = 32usize;
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, nm)?;

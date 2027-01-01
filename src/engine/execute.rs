@@ -1,6 +1,6 @@
 //! Engine execution: inference runs, preprocessing and payload snapshots.
 
-use crate::decode::{self, Params as DecodeParams, RawOutputs};
+use crate::decode::{self, Params as DecodeParams, ShapeBuf};
 use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams};
 use crate::geom;
 use crate::manifest::{ColorFormat, InputSize, Precision, Task};
@@ -274,7 +274,7 @@ fn run_inference_prec_cuda<T: RunElem>(
         let t0 = Instant::now();
         let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
             let mapped = map_outputs_prec::<T>(slot, &output.outs)?;
-            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+            decode_items(slot, &prepared.params, mapped.as_slice(), &prepared.items, prepared.input_size, workers)
         }) {
             Ok(v) => v,
             Err(e) => return CudaAttempt::Done(Err(e)),
@@ -328,7 +328,7 @@ fn run_inference_prec_cuda<T: RunElem>(
         };
         let t0 = Instant::now();
         let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+            decode_items(slot, &prepared.params, mapped.as_slice(), &prepared.items, prepared.input_size, workers)
         }) {
             Ok(v) => v,
             Err(e) => return CudaAttempt::Done(Err(e)),
@@ -488,7 +488,7 @@ fn run_inference_prec_cuda<T: RunElem>(
                 };
                 let t0 = Instant::now();
                 let decoded = match stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                    decode_items(slot, &prepared.params, &mapped, items, prepared.input_size, workers)
+                    decode_items(slot, &prepared.params, mapped.as_slice(), items, prepared.input_size, workers)
                 }) {
                     Ok(v) => v,
                     Err(e) => return CudaAttempt::Done(Err(e)),
@@ -658,7 +658,7 @@ fn run_inference_prec_cpu<T: RunElem>(
         let t0 = Instant::now();
         let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
             let mapped = map_outputs_prec::<T>(slot, &output.outs)?;
-            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+            decode_items(slot, &prepared.params, mapped.as_slice(), &prepared.items, prepared.input_size, workers)
         })?;
         postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         decoded
@@ -694,7 +694,7 @@ fn run_inference_prec_cpu<T: RunElem>(
         let mapped = map_outputs_prec::<T>(slot, &output.outs)?;
         let t0 = Instant::now();
         let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-            decode_items(slot, &prepared.params, &mapped, &prepared.items, prepared.input_size, workers)
+            decode_items(slot, &prepared.params, mapped.as_slice(), &prepared.items, prepared.input_size, workers)
         })?;
         postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
         decoded
@@ -831,7 +831,7 @@ fn run_inference_prec_cpu<T: RunElem>(
                     let mapped = map_outputs_prec::<T>(slot, &outs)?;
                     let t0 = Instant::now();
                     let decoded = stage_guard(&slot.model_id, request_id, STAGE_POSTPROCESS, || {
-                        decode_items(slot, &prepared.params, &mapped, items, prepared.input_size, workers)
+                        decode_items(slot, &prepared.params, mapped.as_slice(), items, prepared.input_size, workers)
                     })?;
                     postprocess_ns = postprocess_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     results.extend(decoded);
@@ -1090,13 +1090,13 @@ pub(crate) fn preprocess_batch<T: geom::TensorElem, P: AsRef<[u8]> + Sync>(
 pub(crate) fn decode_item(
     slot: &ModelSlot,
     params: &DecodeParams,
-    outs: &RawOutputs<'_>,
+    outs: &[decode::OutputRef<'_, '_>],
     batch_index: usize,
     item: &PreparedItem,
     input_size: InputSize,
 ) -> CResult<pb::ItemResult> {
     let pd = &slot.manifest.profile_data;
-    let out = decode::decode(
+    let out = decode::decode_refs(
         slot.manifest.task,
         pd,
         params,
@@ -1202,7 +1202,7 @@ pub(crate) fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(u
 pub(crate) fn decode_items(
     slot: &ModelSlot,
     params: &DecodeParams,
-    outs: &RawOutputs<'_>,
+    outs: &[decode::OutputRef<'_, '_>],
     items: &[PreparedItem],
     input_size: InputSize,
     workers: usize,
@@ -1215,7 +1215,7 @@ pub(crate) fn decode_items(
 pub(crate) fn decode_items_offset(
     slot: &ModelSlot,
     params: &DecodeParams,
-    outs: &RawOutputs<'_>,
+    outs: &[decode::OutputRef<'_, '_>],
     items: &[PreparedItem],
     offset: usize,
     input_size: InputSize,
@@ -1256,12 +1256,12 @@ pub(crate) fn decode_window_into(
     if pending.len() == 1 {
         let (i, outs) = &pending[0];
         let mapped = map_outputs(slot, outs)?;
-        out.push(decode_item(slot, params, &mapped, 0, &items[*i], input_size)?);
+        out.push(decode_item(slot, params, mapped.as_slice(), 0, &items[*i], input_size)?);
         return Ok(());
     }
     let slots = parallel_map_slots(pending.len(), workers, |k| {
         let (i, outs) = &pending[k];
-        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i], input_size))
+        map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, mapped.as_slice(), 0, &items[*i], input_size))
     });
     let mut results = Vec::with_capacity(pending.len());
     let mut errors: Vec<(usize, CErr)> = Vec::new();
@@ -1394,26 +1394,68 @@ impl RunOutput {
     }
 }
 
-/// Borrow tensor data from the still-alive session outputs into `RawOutputs`.
-pub(crate) fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {
+/// Borrowed output view holding up to [`INLINE_OUTPUTS`] mapped outputs without allocating.
+pub(crate) struct OutputRefs<'a> {
+    inline: [decode::OutputRef<'a, 'a>; INLINE_OUTPUTS],
+    inline_len: usize,
+    heap: Vec<decode::OutputRef<'a, 'a>>,
+}
+
+/// Manifest outputs beyond this count fall back to a heap `Vec`.
+const INLINE_OUTPUTS: usize = 4;
+
+impl<'a> OutputRefs<'a> {
+    pub(crate) fn as_slice(&self) -> &[decode::OutputRef<'_, '_>] {
+        if self.heap.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+}
+
+/// Borrow tensor data from the still-alive session outputs without cloning roles or shapes.
+pub(crate) fn map_outputs<'a>(slot: &'a ModelSlot, outs: &'a RawSessionOutputs) -> CResult<OutputRefs<'a>> {
     match slot.precision {
         Precision::Float32 => map_outputs_prec::<f32>(slot, outs),
         Precision::Float16 => map_outputs_prec::<half::f16>(slot, outs),
     }
 }
 
-fn map_outputs_prec<'a, T: RunElem>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {
-    let mut map = RawOutputs::new();
-    for b in &slot.manifest.outputs {
-        if let Some((_, value)) = outs.iter().find(|(name, _)| &**name == b.name.as_str()) {
-            let (shape, data) = value.try_extract_tensor::<T>().map_err(|e| {
-                CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name))
-            })?;
-            let shape: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-            map.insert(b.role.clone(), (shape, T::output(data)));
+fn map_outputs_prec<'a, T: RunElem>(slot: &'a ModelSlot, outs: &'a RawSessionOutputs) -> CResult<OutputRefs<'a>> {
+    if slot.manifest.outputs.len() <= INLINE_OUTPUTS {
+        let mut inline: [decode::OutputRef<'a, 'a>; INLINE_OUTPUTS] = std::array::from_fn(|_| decode::OutputRef::EMPTY);
+        let mut inline_len = 0;
+        for b in &slot.manifest.outputs {
+            if let Some((_, value)) = outs.iter().find(|(name, _)| &**name == b.name.as_str()) {
+                let (shape, data) = value.try_extract_tensor::<T>().map_err(|e| {
+                    CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name))
+                })?;
+                inline[inline_len] = decode::OutputRef::new(
+                    b.role.as_str(),
+                    ShapeBuf::from_dims(shape.iter().map(|&d| d as usize)),
+                    T::output(data),
+                );
+                inline_len += 1;
+            }
         }
+        Ok(OutputRefs { inline, inline_len, heap: Vec::new() })
+    } else {
+        let mut v = Vec::with_capacity(slot.manifest.outputs.len());
+        for b in &slot.manifest.outputs {
+            if let Some((_, value)) = outs.iter().find(|(name, _)| &**name == b.name.as_str()) {
+                let (shape, data) = value.try_extract_tensor::<T>().map_err(|e| {
+                    CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name))
+                })?;
+                v.push(decode::OutputRef::new(
+                    b.role.as_str(),
+                    ShapeBuf::from_dims(shape.iter().map(|&d| d as usize)),
+                    T::output(data),
+                ));
+            }
+        }
+        Ok(OutputRefs { inline: std::array::from_fn(|_| decode::OutputRef::EMPTY), inline_len: 0, heap: v })
     }
-    Ok(map)
 }
 
 // ---------------------------------------------------------------------------

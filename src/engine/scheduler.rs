@@ -1453,6 +1453,7 @@ impl Engine {
                 return wait_entry_result(&delivery.leader_entry);
             }
         };
+        let mapped = mapped.as_slice();
 
         // Only the work queue shrinks. Each job still reads its original ORT output row.
         work.retain(|job| !delivery.members[job.member].delivered);
@@ -1460,7 +1461,7 @@ impl Engine {
             let job = &work[i];
             let m = &delivery.members[job.member];
             batch_stage(&slot.model_id, &m.entry.request_id, STAGE_POSTPROCESS, || {
-                decode_item(slot, &m.request.params, &mapped, job.batch, &m.request.items[job.local], batch_size)
+                decode_item(slot, &m.request.params, mapped, job.batch, &m.request.items[job.local], batch_size)
             })
         });
         let mut remaining = post.as_mut_slice();
@@ -1471,7 +1472,7 @@ impl Engine {
                     decode_items_offset(
                         slot,
                         &m.request.params,
-                        &mapped,
+                        mapped,
                         &m.request.items,
                         m.offset,
                         batch_size,
