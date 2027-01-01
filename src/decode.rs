@@ -373,6 +373,9 @@ impl NmsBucket {
 
 fn try_nms(cands: &[Cand], iou_threshold: f32, max_det: usize, agnostic: bool, is_obb: bool) -> CResult<Vec<usize>> {
     let mut keep = Vec::<usize>::new();
+    // keep holds at most max_det entries (plus the single push when max_det is 0), so reserve
+    // up front instead of growing one by one; push still keeps a fallible guard.
+    keep.try_reserve(cands.len().min(max_det)).map_err(|_| oom())?;
     let mut buckets = HashMap::<usize, NmsBucket>::new();
     let class = |c: &Cand| if agnostic { 0 } else { c.class_id };
     // Only earlier survivors can suppress this candidate. Preserve the argument order of
@@ -489,6 +492,11 @@ fn decode_boxes_typed<E: Sample>(
             &data[base + 3 * a..base + 4 * a],
         ];
         for anchor in 0..a {
+            // Skip below-threshold anchors before touching the four box rows.
+            let best = best_score[anchor];
+            if !best.is_finite() || best <= conf {
+                continue;
+            }
             let cx = rows[0][anchor].to_f32();
             let cy = rows[1][anchor].to_f32();
             let w = rows[2][anchor].to_f32();
@@ -497,10 +505,6 @@ fn decode_boxes_typed<E: Sample>(
                 continue;
             }
             if w <= 0.0 || h <= 0.0 {
-                continue;
-            }
-            let best = best_score[anchor];
-            if !best.is_finite() || best <= conf {
                 continue;
             }
             let best_cls = best_cls[anchor] as usize;
@@ -688,6 +692,11 @@ fn decode_obb_typed<E: Sample>(
     with_det_scratch(a, |best_score, best_cls| {
         scan_best_class(data, base, a, nc, 8, best_score, best_cls);
         for anchor in 0..a {
+            // Skip below-threshold anchors before reading corners or computing the area.
+            let best = best_score[anchor];
+            if !best.is_finite() || best <= conf {
+                continue;
+            }
             // corners in canvas
             let mut q: Quad = [(0.0, 0.0); 4];
             let mut ok = true;
@@ -704,10 +713,6 @@ fn decode_obb_typed<E: Sample>(
                 continue;
             }
             if quad_area(&q) <= 0.0 {
-                continue;
-            }
-            let best = best_score[anchor];
-            if !best.is_finite() || best <= conf {
                 continue;
             }
             let best_cls = best_cls[anchor] as usize;
@@ -1099,7 +1104,15 @@ impl SegDecode<'_, '_> {
                         let bb = p01 * omx + p11 * fx;
                         let v = t * omy + bb * fy;
                         let cx = (start + col) as f32 + 0.5;
-                        let fg = 1.0 / (1.0 + (-v).exp()) > 0.5;
+                        // Sigmoid > 0.5 shortcuts: v <= 0 gives exp(-v) >= 1 so the ratio is <= 0.5;
+                        // v >= 1e-3 gives a ratio of at least ~0.50025. NaN keeps the original path.
+                        let fg = if v <= 0.0 {
+                            false
+                        } else if v >= 1e-3 {
+                            true
+                        } else {
+                            1.0 / (1.0 + (-v).exp()) > 0.5
+                        };
                         stripe[col * height + (y - top)] =
                             u8::from(fg && cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]);
                     }
