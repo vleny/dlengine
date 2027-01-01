@@ -3,6 +3,7 @@
 //! aborting the process.
 
 use crate::err::{CErr, Code, CResult};
+use std::alloc::{alloc_zeroed, Layout};
 use std::collections::TryReserveError;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -14,6 +15,31 @@ pub fn zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, TryReserveError>
     v.try_reserve_exact(len)?;
     v.resize(len, T::default());
     Ok(v)
+}
+
+/// Allocate a zero-filled byte vector through the global allocator's zeroed path
+/// (`alloc_zeroed`), returning `None` instead of aborting when the allocation fails.
+///
+/// Unlike `zeroed::<u8>`, this does not memset the buffer: the allocator may hand back
+/// lazily-zeroed pages that are only materialized when written, which avoids touching tens of
+/// megabytes for large image decode buffers. The returned bytes are guaranteed to be zero.
+pub fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    // `Vec::from_raw_parts` requires the total size not to exceed `isize::MAX`.
+    if len > isize::MAX as usize {
+        return None;
+    }
+    let layout = Layout::array::<u8>(len).ok()?;
+    // SAFETY: `layout` has non-zero size (checked above) and alignment 1, and matches the
+    // layout `Vec<u8>` passes to the global allocator on deallocation.
+    let ptr = unsafe { alloc_zeroed(layout) };
+    let ptr = std::ptr::NonNull::new(ptr)?;
+    // SAFETY: `ptr` came from the global allocator with `layout` (size `len`, align 1) and is
+    // non-null; `len` bytes are initialized to zero by `alloc_zeroed`, and the capacity is
+    // exactly `len`.
+    Some(unsafe { Vec::from_raw_parts(ptr.as_ptr(), len, len) })
 }
 
 /// Allocate an empty vector with capacity for `len` elements without aborting on failure.
