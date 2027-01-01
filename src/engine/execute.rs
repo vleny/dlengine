@@ -1022,8 +1022,8 @@ pub(super) fn preprocess_item<P: AsRef<[u8]>, T: geom::TensorElem>(
 }
 
 /// Preprocess every item into its contiguous `per`-element slot in `buf`, splitting the items
-/// across up to `preprocess_workers(n_items)` threads. On failure the error of the lowest
-/// failing item index is returned, matching serial item order.
+/// across up to `preprocess_workers(n_items)` threads. The caller runs the first chunk inline;
+/// on failure the error of the lowest failing item index is returned, matching serial item order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn preprocess_batch<T: geom::TensorElem, P: AsRef<[u8]> + Sync>(
     items: &[PreparedItem<P>],
@@ -1045,11 +1045,12 @@ pub(crate) fn preprocess_batch<T: geom::TensorElem, P: AsRef<[u8]> + Sync>(
         return Ok(());
     }
     let chunk_len = n.div_ceil(workers);
+    let spawned = n.div_ceil(chunk_len).saturating_sub(1);
     let mut errors: Vec<(usize, CErr)> = Vec::new();
+    let (first, mut rest) = buf.split_at_mut(chunk_len * per);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        let mut rest: &mut [T] = buf;
-        let mut start = 0usize;
+        let mut handles = Vec::with_capacity(spawned);
+        let mut start = chunk_len;
         while start < n {
             let len = chunk_len.min(n - start);
             let (region, tail) = rest.split_at_mut(len * per);
@@ -1064,6 +1065,13 @@ pub(crate) fn preprocess_batch<T: geom::TensorElem, P: AsRef<[u8]> + Sync>(
                 Ok(())
             }));
             start += len;
+        }
+        for (k, item) in items[..chunk_len].iter().enumerate() {
+            let dst = &mut first[k * per..(k + 1) * per];
+            if let Err(e) = preprocess_item(item, dst, size, dst_color, task, request_id, k) {
+                errors.push((k, e));
+                break;
+            }
         }
         for handle in handles {
             match handle.join() {
@@ -1140,8 +1148,9 @@ pub(crate) fn item_result_from(out: decode::ItemOutput, width: u32, height: u32)
 }
 
 /// Run `f` over indices `0..n`, split across up to `workers` threads, storing each result
-/// in a preallocated slot. A panic in a worker is re-raised on the caller's thread after all
-/// workers have joined, matching serial panic propagation.
+/// in a preallocated slot. The caller runs the first chunk inline, so a panic there propagates
+/// immediately like serial execution; a panic in a spawned worker is re-raised on the caller's
+/// thread after all workers have joined.
 pub(crate) fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<Option<T>> {
     let workers = workers.min(n).max(1);
     let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
@@ -1152,12 +1161,13 @@ pub(crate) fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(u
         return slots;
     }
     let chunk_len = n.div_ceil(workers);
+    let spawned = n.div_ceil(chunk_len).saturating_sub(1);
     let f = &f;
     let mut panic_payload = None;
+    let (first, mut rest) = slots.split_at_mut(chunk_len);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        let mut rest: &mut [Option<T>] = &mut slots;
-        let mut start = 0usize;
+        let mut handles = Vec::with_capacity(spawned);
+        let mut start = chunk_len;
         while start < n {
             let len = chunk_len.min(n - start);
             let (region, tail) = rest.split_at_mut(len);
@@ -1168,6 +1178,9 @@ pub(crate) fn parallel_map_slots<T: Send>(n: usize, workers: usize, f: impl Fn(u
                 }
             }));
             start += len;
+        }
+        for (k, slot) in first.iter_mut().enumerate() {
+            *slot = Some(f(k));
         }
         for handle in handles {
             if let Err(payload) = handle.join() {
@@ -1209,6 +1222,9 @@ pub(crate) fn decode_items_offset(
     workers: usize,
 ) -> CResult<Vec<pb::ItemResult>> {
     let n = items.len();
+    if n == 1 {
+        return Ok(vec![decode_item(slot, params, outs, offset, &items[0], input_size)?]);
+    }
     let slots = parallel_map_slots(n, workers, |i| decode_item(slot, params, outs, offset + i, &items[i], input_size));
     let mut results = Vec::with_capacity(n);
     let mut errors: Vec<(usize, CErr)> = Vec::new();
@@ -1237,6 +1253,12 @@ pub(crate) fn decode_window_into(
     workers: usize,
     out: &mut Vec<pb::ItemResult>,
 ) -> CResult<()> {
+    if pending.len() == 1 {
+        let (i, outs) = &pending[0];
+        let mapped = map_outputs(slot, outs)?;
+        out.push(decode_item(slot, params, &mapped, 0, &items[*i], input_size)?);
+        return Ok(());
+    }
     let slots = parallel_map_slots(pending.len(), workers, |k| {
         let (i, outs) = &pending[k];
         map_outputs(slot, outs).and_then(|mapped| decode_item(slot, params, &mapped, 0, &items[*i], input_size))

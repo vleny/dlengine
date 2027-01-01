@@ -641,12 +641,13 @@ fn decode_encoded_window(
         return;
     }
     let chunk_len = n.div_ceil(workers);
+    let spawned = n.div_ceil(chunk_len).saturating_sub(1);
     let mut slots: Vec<Option<(usize, CResult<imaging::DecodedImage>)>> = (0..n).map(|_| None).collect();
     let mut panic_payload = None;
+    let (first, mut rest) = slots.split_at_mut(chunk_len);
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        let mut rest: &mut [Option<(usize, CResult<imaging::DecodedImage>)>] = &mut slots;
-        let mut start = 0usize;
+        let mut handles = Vec::with_capacity(spawned);
+        let mut start = chunk_len;
         while start < n {
             let len = chunk_len.min(n - start);
             let (region, tail) = rest.split_at_mut(len);
@@ -658,6 +659,10 @@ fn decode_encoded_window(
                 }
             }));
             start += len;
+        }
+        // The caller runs the first chunk inline so a panic there propagates immediately.
+        for (k, job) in window[..chunk_len].iter().enumerate() {
+            first[k] = Some((job.idx, decode_encoded_item(job.data, job.declared, job.idx as u32)));
         }
         for handle in handles {
             if let Err(payload) = handle.join() {
