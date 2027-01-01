@@ -569,6 +569,27 @@ impl Drop for ReplicaGuard {
 }
 
 impl Engine {
+    /// Claim an idle replica immediately when the model is ready and no waiters are queued.
+    /// Returns `None` when the caller must take the queued path (waiters, not ready, or every
+    /// replica busy/unhealthy).
+    fn try_claim_idle_replica(self: &Arc<Self>, slot: &Arc<ModelSlot>) -> Option<ReplicaGuard> {
+        let inner = lock(&slot.inner);
+        if !inner.state.is_ready() || !inner.waiters.is_empty() {
+            return None;
+        }
+        let replica = inner
+            .replicas
+            .iter()
+            .find(|r| {
+                !r.is_unhealthy()
+                    && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            })
+            .cloned()?;
+        *lock(&replica.idle_since) = None;
+        slot.touch_last_used();
+        Some(ReplicaGuard { slot: slot.clone(), replica: Some(replica), engine: Arc::clone(self) })
+    }
+
     /// Acquire an idle replica for one request, loading the model and expanding the replica
     /// pool on demand when every existing replica is busy. Waits are bounded by `deadline`,
     /// cancellation and the shutdown drain deadline.
@@ -586,23 +607,8 @@ impl Engine {
         check_wait_abort(self, cancel, deadline)?;
         // Uncontended fast path: with no queued waiters, a ready idle replica can go straight
         // to this request without registering a waiter and its wake event.
-        {
-            let inner = lock(&slot.inner);
-            if inner.state.is_ready() && inner.waiters.is_empty() {
-                let claimed = inner.replicas.iter().find(|r| {
-                    !r.is_unhealthy()
-                        && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-                }).cloned();
-                if let Some(replica) = claimed {
-                    *lock(&replica.idle_since) = None;
-                    slot.touch_last_used();
-                    return Ok(ReplicaGuard {
-                        slot: slot.clone(),
-                        replica: Some(replica),
-                        engine: Arc::clone(self),
-                    });
-                }
-            }
+        if let Some(guard) = self.try_claim_idle_replica(slot) {
+            return Ok(guard);
         }
         if let Some(token) = cancel {
             token.watch_slot(slot);
@@ -737,6 +743,18 @@ impl Engine {
         check_wait_abort(self, cancel, deadline)?;
         if !self.batch_enabled(slot) {
             let guard = self.acquire_replica_with(slot, cancel, deadline)?;
+            check_wait_abort(self, cancel, deadline)?;
+            let wait_ns = start.elapsed().as_nanos() as u64;
+            let mut result = run_inference(slot, guard, self, &prepared, request_id, cancel, deadline)?;
+            if let Some(t) = result.timing.as_mut() {
+                t.wait_ns = wait_ns;
+            }
+            return Ok(result);
+        }
+        // Uncontended fast path: with no queued waiters, an idle ready replica runs this request
+        // directly as a single batch, skipping the batch entry, wake event and queue registration
+        // that the batch path would immediately remove again.
+        if let Some(guard) = self.try_claim_idle_replica(slot) {
             check_wait_abort(self, cancel, deadline)?;
             let wait_ns = start.elapsed().as_nanos() as u64;
             let mut result = run_inference(slot, guard, self, &prepared, request_id, cancel, deadline)?;
