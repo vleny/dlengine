@@ -1627,13 +1627,17 @@ pub(crate) enum CudaRunOutcome {
 }
 
 pub struct Backend {
-    // Field order matters: `session` drops before `cuda_pre`, which owns the compute stream
-    // configured on the CUDA/TensorRT execution providers.
+    // Field order matters: `cuda_alloc` (created from `session`) drops before `session`, and
+    // `session` drops before `cuda_pre`, which owns the compute stream configured on the
+    // CUDA/TensorRT execution providers.
+    cuda_alloc: Option<Allocator>,
     session: Session,
     input_name: String,
     output_names: Vec<String>,
     device: BackendDevice,
     cuda_pre: Option<CudaPreprocessor>,
+    /// Cached pinned output memory info for [`Self::cuda_run`], created on first use.
+    cuda_out_mem: Option<MemoryInfo<'static>>,
 }
 
 /// Where a session should be created.
@@ -1728,7 +1732,7 @@ impl Backend {
             return Err("model has no input tensor".to_string());
         };
         let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
-        Ok(Self { session, input_name, output_names, device, cuda_pre })
+        Ok(Self { cuda_alloc: None, session, input_name, output_names, device, cuda_pre, cuda_out_mem: None })
     }
 
     /// Run one warmup forward pass at `[batch, 3, height, width]`.
@@ -1776,23 +1780,25 @@ impl Backend {
     /// session, keeping the zero-copy path and avoiding the ort rc.15 self-deadlock on borrowed
     /// device tensors.
     pub(crate) fn cuda_input_tensor<T: PrimitiveTensorElementType + Clone + std::fmt::Debug + 'static>(
-        &self,
+        &mut self,
         shape: &[usize],
     ) -> CResult<Tensor<T>> {
-        let Some(pre) = self.cuda_pre.as_ref().filter(|pre| pre.is_available()) else {
-            return Err(CErr::new(Code::EngineUnavailable, "CUDA preprocessing is not active"));
+        let device_id = match self.cuda_pre.as_ref().filter(|pre| pre.is_available()) {
+            Some(pre) => pre.device_id(),
+            None => return Err(CErr::new(Code::EngineUnavailable, "CUDA preprocessing is not active")),
         };
-        let mem_info = MemoryInfo::new(
-            AllocationDevice::CUDA,
-            pre.device_id(),
-            AllocatorType::Device,
-            MemoryType::Default,
-        )
-        .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA memory info: {e}")))?;
-        let allocator = Allocator::new(&self.session, mem_info)
-            .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA allocator: {e}")))?;
+        // Reuse one session-bound CUDA allocator across requests instead of creating and tearing
+        // down a memory info and allocator (plus its arena) on every request.
+        if self.cuda_alloc.is_none() {
+            let mem_info = MemoryInfo::new(AllocationDevice::CUDA, device_id, AllocatorType::Device, MemoryType::Default)
+                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA memory info: {e}")))?;
+            let allocator = Allocator::new(&self.session, mem_info)
+                .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create CUDA allocator: {e}")))?;
+            self.cuda_alloc = Some(allocator);
+        }
+        let allocator = self.cuda_alloc.as_ref().expect("CUDA allocator initialized above");
         let ort_shape = Shape::new(shape.iter().map(|&d| d as i64));
-        Tensor::<T>::new(&allocator, ort_shape)
+        Tensor::<T>::new(allocator, ort_shape)
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to allocate CUDA input tensor: {e}")))
     }
 
@@ -1832,17 +1838,15 @@ impl Backend {
         let Some(device_id) = self.cuda_pre.as_ref().filter(|pre| pre.is_available()).map(|pre| pre.device_id()) else {
             return CudaRunOutcome::Fallback;
         };
-        let out_mem = match MemoryInfo::new(
-            AllocationDevice::CUDA_PINNED,
-            device_id,
-            AllocatorType::Device,
-            MemoryType::CPUOutput,
-        ) {
-            Ok(mem) => mem,
-            Err(e) => {
-                return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to create output memory info: {e}"));
+        if self.cuda_out_mem.is_none() {
+            match MemoryInfo::new(AllocationDevice::CUDA_PINNED, device_id, AllocatorType::Device, MemoryType::CPUOutput) {
+                Ok(mem) => self.cuda_out_mem = Some(mem),
+                Err(e) => {
+                    return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to create output memory info: {e}"));
+                }
             }
-        };
+        }
+        let out_mem = self.cuda_out_mem.as_ref().expect("output memory info initialized above");
         let mut binding = match self.session.create_binding() {
             Ok(binding) => binding,
             Err(e) => {
@@ -1853,7 +1857,7 @@ impl Backend {
             return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to bind input tensor: {e}"));
         }
         for name in &self.output_names {
-            if let Err(e) = binding.bind_output_to_device(name.as_str(), &out_mem) {
+            if let Err(e) = binding.bind_output_to_device(name.as_str(), out_mem) {
                 let reason = format!("Failed to bind output '{name}': {e}");
                 return Self::cuda_disable_preprocess(&mut self.cuda_pre, reason);
             }
