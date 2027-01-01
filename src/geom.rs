@@ -1919,39 +1919,141 @@ fn write_resize_pil_crop_planes<T: TensorElem>(
     }
     // Horizontal pass: only the crop columns are produced when the width changes, mapped to
     // `dst_color`.
-    let inter: Option<Image> = if dst_w != src.width {
+    if dst_w != src.width {
         let plan = cached_pil_plan(src.width as usize, dst_w as usize, sch)?;
-        let sw = src.width as usize;
-        let dw = dst_w as usize;
-        let mut inter = Image::try_new(target_w, src.height, dst_color)?;
-        for y in 0..src.height as usize {
-            let src_row = &src.pix[y * sw * sch..(y + 1) * sw * sch];
-            let dst_row = &mut inter.pix[y * tw * dch..(y + 1) * tw * dch];
-            for i in 0..tw {
-                let x = left as usize + i;
-                if x >= dw {
-                    break;
-                }
-                let mut sums = [1i64 << 21; 3];
-                for t in &plan.taps[plan.offsets[x]..plan.offsets[x + 1]] {
+        let inter_bytes = tw
+            .checked_mul(src.height as usize)
+            .and_then(|v| v.checked_mul(dch))
+            .ok_or(())?;
+        let mut fill_inter = |inter: &mut [u8]| -> Result<(), ()> {
+            let sw = src.width as usize;
+            let dw = dst_w as usize;
+            let crop_left = left as usize;
+            let written = tw.min(dw.saturating_sub(crop_left));
+            for y in 0..src.height as usize {
+                let src_row = &src.pix[y * sw * sch..(y + 1) * sw * sch];
+                let dst_row = &mut inter[y * tw * dch..(y + 1) * tw * dch];
+                for i in 0..written {
+                    let x = crop_left + i;
+                    let mut sums = [1i64 << 21; 3];
+                    for t in &plan.taps[plan.offsets[x]..plan.offsets[x + 1]] {
+                        for c in 0..dch {
+                            sums[c] += src_row[t.off + map[c]] as i64 * t.w as i64;
+                        }
+                    }
                     for c in 0..dch {
-                        sums[c] += src_row[t.off + map[c]] as i64 * t.w as i64;
+                        dst_row[i * dch + c] = clip8_fixed(sums[c]);
                     }
                 }
-                for c in 0..dch {
-                    dst_row[i * dch + c] = clip8_fixed(sums[c]);
+                // Out-of-range crop columns keep the zero-filled intermediate semantics even when
+                // the scratch buffer is reused.
+                if written < tw {
+                    dst_row[written * dch..].fill(0);
                 }
             }
+            pil_crop_vertical_planes(
+                src, dst_h, left, top, target_w, target_h, &map, Some(inter), r_plane, g_plane, b_plane, lut,
+            )
+        };
+        return with_pil_inter(inter_bytes, &mut fill_inter);
+    }
+    pil_crop_vertical_planes(src, dst_h, left, top, target_w, target_h, &map, None, r_plane, g_plane, b_plane, lut)
+}
+
+/// Stack-storable bytes in the inline horizontal intermediate for PIL crop preprocessing.
+const PIL_INTER_INLINE: usize = 24 * 1024;
+/// Maximum reusable heap capacity for the thread-local horizontal intermediate; larger
+/// intermediates are allocated per call.
+const PIL_INTER_HEAP_MAX: usize = 4 * 1024 * 1024;
+
+struct PilInterScratch {
+    inline: [u8; PIL_INTER_INLINE],
+    heap: Vec<u8>,
+}
+
+impl Default for PilInterScratch {
+    fn default() -> Self {
+        Self { inline: [0; PIL_INTER_INLINE], heap: Vec::new() }
+    }
+}
+
+thread_local! {
+    /// Per-thread reusable horizontal intermediate for PIL crop preprocessing, avoiding a fresh
+    /// zeroed allocation per image while staying bounded.
+    static PIL_INTER_SCRATCH: RefCell<PilInterScratch> = RefCell::new(PilInterScratch::default());
+}
+
+/// Run `f` with a scratch buffer of `len` bytes for the horizontal intermediate. Newly grown
+/// bytes are zeroed once; callers overwrite the columns they read. `f` must not call back into
+/// this helper.
+fn with_pil_inter<R>(
+    len: usize,
+    f: &mut impl FnMut(&mut [u8]) -> Result<R, ()>,
+) -> Result<R, ()> {
+    if len <= PIL_INTER_INLINE {
+        let slot = PIL_INTER_SCRATCH.try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut scratch) => Some(f(&mut scratch.inline[..len])),
+            Err(_) => None,
+        });
+        if let Ok(Some(res)) = slot {
+            return res;
         }
-        Some(inter)
-    } else {
-        None
-    };
+        let mut buf = crate::alloc::zeroed::<u8>(len).map_err(|_| ())?;
+        return f(&mut buf);
+    }
+    if len > PIL_INTER_HEAP_MAX {
+        let mut buf = crate::alloc::zeroed::<u8>(len).map_err(|_| ())?;
+        return f(&mut buf);
+    }
+    // `Err(())` from the slot closure means the scratch could not be borrowed or grown, in which
+    // case a one-off allocation still serves the request.
+    let res = PIL_INTER_SCRATCH.try_with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            return Err(());
+        };
+        let heap = &mut scratch.heap;
+        if heap.len() < len {
+            crate::alloc::reserve_exact(heap, len - heap.len()).map_err(|_| ())?;
+            heap.resize(len, 0);
+        }
+        f(&mut heap[..len])
+    });
+    match res {
+        Ok(r) => r,
+        Err(_) => {
+            let mut buf = crate::alloc::zeroed::<u8>(len).map_err(|_| ())?;
+            f(&mut buf)
+        }
+    }
+}
+
+/// Vertical pass (and height-unchanged crop copy) of [`write_resize_pil_crop_planes`]. `inter` is
+/// the horizontal intermediate in `dst_color` with the crop columns, or `None` when the width is
+/// unchanged and the source is sampled directly.
+#[allow(clippy::too_many_arguments)]
+fn pil_crop_vertical_planes<T: TensorElem>(
+    src: ImageRef<'_>,
+    dst_h: u32,
+    left: u32,
+    top: u32,
+    target_w: u32,
+    target_h: u32,
+    map: &[usize; 3],
+    inter: Option<&[u8]>,
+    r_plane: &mut [T],
+    g_plane: &mut [T],
+    b_plane: &mut [T],
+    lut: &[f32; 256],
+) -> Result<(), ()> {
+    let sch = src.color.channels();
+    let dch = 3usize;
+    let tw = target_w as usize;
+    let inter_w = target_w;
     if dst_h != src.height {
         // The vertical pass reads the horizontal intermediate (already in `dst_color`) when the
         // width changed, otherwise the source directly (in `src.color`, mapped via `map`).
-        let (cur_w, cur_pix, cur_ch): (u32, &[u8], usize) = match &inter {
-            Some(im) => (im.width, im.pix.as_slice(), dch),
+        let (cur_w, cur_pix, cur_ch): (u32, &[u8], usize) = match inter {
+            Some(pix) => (inter_w, pix, dch),
             None => (src.width, src.pix, sch),
         };
         let cur_w = cur_w as usize;
@@ -1989,10 +2091,10 @@ fn write_resize_pil_crop_planes<T: TensorElem>(
     // Height unchanged: the horizontal intermediate is already in `dst_color` and has the crop
     // columns; copy the crop rows.
     let inter = inter.ok_or(())?;
-    let row_stride = target_w as usize * dch;
+    let row_stride = tw * dch;
     for y in 0..target_h {
         let sy = top + y;
-        if sy >= inter.height {
+        if sy >= src.height {
             continue;
         }
         let s = sy as usize * row_stride;
@@ -2000,9 +2102,9 @@ fn write_resize_pil_crop_planes<T: TensorElem>(
         for i in 0..tw {
             let si = s + i * dch;
             let di = di_row + i;
-            r_plane[di] = T::from_f32(lut[inter.pix[si] as usize]);
-            g_plane[di] = T::from_f32(lut[inter.pix[si + 1] as usize]);
-            b_plane[di] = T::from_f32(lut[inter.pix[si + 2] as usize]);
+            r_plane[di] = T::from_f32(lut[inter[si] as usize]);
+            g_plane[di] = T::from_f32(lut[inter[si + 1] as usize]);
+            b_plane[di] = T::from_f32(lut[inter[si + 2] as usize]);
         }
     }
     Ok(())
