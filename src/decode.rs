@@ -1008,7 +1008,6 @@ impl SegScratch {
 struct SegDecode<'a, 'b> {
     ctx: &'a DecodeCtx<'b>,
     data: &'a TensorData<'b>,
-    proto: &'a TensorData<'b>,
     nc: usize,
     nm: usize,
     hm: usize,
@@ -1082,11 +1081,23 @@ impl SegDecode<'_, '_> {
         rle.finish().map_err(|_| oom())
     }
 
-    fn run(&self, scratch: &mut SegScratch) -> CResult<ItemOutput> {
+    fn run(&self, scratch: &mut SegScratch, proto: &TensorData<'_>) -> CResult<ItemOutput> {
+        match (self.data, proto) {
+            (TensorData::F32(d), TensorData::F32(p)) => self.run_typed(scratch, d.as_ref(), p.as_ref()),
+            (TensorData::F32(d), TensorData::F16(p)) => self.run_typed(scratch, d.as_ref(), p.as_ref()),
+            (TensorData::F16(d), TensorData::F32(p)) => self.run_typed(scratch, d.as_ref(), p.as_ref()),
+            (TensorData::F16(d), TensorData::F16(p)) => self.run_typed(scratch, d.as_ref(), p.as_ref()),
+        }
+    }
+
+    fn run_typed<D: Sample, E: Sample>(
+        &self,
+        scratch: &mut SegScratch,
+        data: &[D],
+        proto: &[E],
+    ) -> CResult<ItemOutput> {
         let SegDecode {
             ctx,
-            data,
-            proto,
             nc,
             nm,
             hm,
@@ -1099,8 +1110,9 @@ impl SegDecode<'_, '_> {
             keep,
             to_canvas,
             to_orig,
+            ..
         } = *self;
-        let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
+        let at = |ch: usize, anchor: usize| data[base + ch * a + anchor].to_f32();
         let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
         for &i in keep {
             let cd = &cands[i];
@@ -1148,15 +1160,17 @@ impl SegDecode<'_, '_> {
             for py in py_lo..=py_hi {
                 logits[py * wm + px_lo..py * wm + px_hi + 1].fill(0.0);
             }
+            let width = px_hi - px_lo + 1;
             for j in 0..nm {
                 let coef = at(4 + nc + j, cd.anchor);
                 let plane_base = j * hm * wm;
                 for py in py_lo..=py_hi {
                     let row = py * wm;
+                    let src_off = plane_base + row + px_lo;
+                    let src = &proto[src_off..src_off + width];
                     let dst = &mut logits[row + px_lo..row + px_hi + 1];
-                    for (k, d) in dst.iter_mut().enumerate() {
-                        let s = proto.get(plane_base + row + px_lo + k);
-                        *d += coef * s;
+                    for (d, &raw) in dst.iter_mut().zip(src) {
+                        *d += coef * raw.to_f32();
                     }
                 }
             }
@@ -1225,7 +1239,6 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         let seg = SegDecode {
             ctx,
             data,
-            proto,
             nc,
             nm,
             hm,
@@ -1241,7 +1254,7 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
         };
         let decode_with = |scratch: &mut SegScratch| -> CResult<ItemOutput> {
             grow_scratch(&mut scratch.logits, proto_cells)?;
-            seg.run(scratch)
+            seg.run(scratch, proto)
         };
         if proto_bytes <= SEG_SCRATCH_MAX_BYTES {
             if let Some(res) = SEG_SCRATCH.with(|cell| {
