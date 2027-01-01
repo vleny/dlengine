@@ -553,10 +553,17 @@ fn release_replica(slot: &Arc<ModelSlot>, engine: &Arc<Engine>, replica: Arc<Rep
     // A replica became free: only the queue head may claim it (lower-priority waiters stay
     // parked until it is their turn).
     let next_head = queue_head_seq(&inner.waiters, Instant::now());
+    // `slot.cv` is only awaited by `ensure_ready_inner`: for a Ready slot with no resident
+    // replica, or while Loading/Warming. This replica stays in `inner.replicas`, so a Ready slot
+    // with no other head waiter has nobody parked on `slot.cv`; every transition into that state
+    // (publish, clear, discard, eviction) notifies through `notify_waiters`. Still wake everyone
+    // on any other state.
+    let wake_all = next_head.is_none()
+        && (!inner.state.is_ready() || inner.replicas.is_empty() || inner.unloaded);
     drop(inner);
     if let Some(seq) = next_head {
         slot.notify_waiter(seq);
-    } else {
+    } else if wake_all {
         slot.cv.notify_all();
     }
 }
