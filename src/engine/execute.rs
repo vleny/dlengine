@@ -1343,7 +1343,7 @@ pub(crate) fn cuda_run_session<T: RunElem>(
     }
 }
 
-pub(crate) type RawSessionOutputs = Vec<(String, DynValue)>;
+pub(crate) type RawSessionOutputs = Vec<(Arc<str>, DynValue)>;
 
 /// Owner guards are never read; they only keep the session and replica alive until `outs` drops.
 #[allow(dead_code)]
@@ -1383,7 +1383,7 @@ pub(crate) fn map_outputs<'a>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> 
 fn map_outputs_prec<'a, T: RunElem>(slot: &ModelSlot, outs: &'a RawSessionOutputs) -> CResult<RawOutputs<'a>> {
     let mut map = RawOutputs::new();
     for b in &slot.manifest.outputs {
-        if let Some((_, value)) = outs.iter().find(|(name, _)| *name == b.name) {
+        if let Some((_, value)) = outs.iter().find(|(name, _)| &**name == b.name.as_str()) {
             let (shape, data) = value.try_extract_tensor::<T>().map_err(|e| {
                 CErr::new(Code::EngineUnavailable, format!("Failed to extract output '{}': {e}", b.name))
             })?;

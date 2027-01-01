@@ -26,7 +26,7 @@ use crate::cuda_preprocess::{CudaImage, CudaPreprocessParams, CudaPreprocessor, 
 use crate::manifest::Precision;
 use std::path::{Path, PathBuf};
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const CUDA_EP_NAME: &str = "CUDAExecutionProvider";
 #[cfg(feature = "tensorrt")]
@@ -1633,7 +1633,7 @@ pub struct Backend {
     cuda_alloc: Option<Allocator>,
     session: Session,
     input_name: String,
-    output_names: Vec<String>,
+    output_names: Vec<Arc<str>>,
     device: BackendDevice,
     cuda_pre: Option<CudaPreprocessor>,
     /// Cached pinned output memory info for [`Self::cuda_run`], created on first use.
@@ -1654,7 +1654,7 @@ pub enum LoadTarget {
 
 /// Raw graph outputs as `(name, value)` in graph output order. The values stay owned by the
 /// caller so downstream consumers can read tensor data without copying it.
-pub type RawOutputs = Vec<(String, DynValue)>;
+pub type RawOutputs = Vec<(Arc<str>, DynValue)>;
 
 impl Backend {
     /// Load an ONNX model on an explicit target device and run one warmup pass at
@@ -1731,7 +1731,7 @@ impl Backend {
             drop(session);
             return Err("model has no input tensor".to_string());
         };
-        let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
+        let output_names: Vec<Arc<str>> = session.outputs().iter().map(|o| Arc::from(o.name())).collect();
         Ok(Self { cuda_alloc: None, session, input_name, output_names, device, cuda_pre, cuda_out_mem: None })
     }
 
@@ -1857,7 +1857,7 @@ impl Backend {
             return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to bind input tensor: {e}"));
         }
         for name in &self.output_names {
-            if let Err(e) = binding.bind_output_to_device(name.as_str(), out_mem) {
+            if let Err(e) = binding.bind_output_to_device(&**name, out_mem) {
                 let reason = format!("Failed to bind output '{name}': {e}");
                 return Self::cuda_disable_preprocess(&mut self.cuda_pre, reason);
             }
@@ -1880,21 +1880,23 @@ impl Backend {
             return Self::cuda_disable_preprocess(&mut self.cuda_pre, format!("Failed to synchronize outputs: {e}"));
         }
         let names_match = outputs.len() == self.output_names.len()
-            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
+            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == &**want);
         let mut out = Vec::with_capacity(self.output_names.len());
         if names_match {
-            for (name, value) in outputs {
-                out.push((name.to_string(), value));
+            // Graph outputs arrive in `session.outputs()` order: reuse the cached name handles
+            // instead of allocating a new `String` per output on every run.
+            for (want, (_, value)) in self.output_names.iter().zip(outputs) {
+                out.push((Arc::clone(want), value));
             }
             return CudaRunOutcome::Outputs(out);
         }
         for name in &self.output_names {
-            let Some(value) = outputs.remove(name.as_str()) else {
+            let Some(value) = outputs.remove(&**name) else {
                 let reason = format!("Output '{name}' not found");
                 drop(outputs);
                 return Self::cuda_disable_preprocess(&mut self.cuda_pre, reason);
             };
-            out.push((name.clone(), value));
+            out.push((Arc::clone(name), value));
         }
         CudaRunOutcome::Outputs(out)
     }
@@ -1906,26 +1908,28 @@ impl Backend {
         // `&[usize]` implements `ToShape`; no per-run heap `Vec<i64>` is allocated.
         let tensor = TensorRef::from_array_view((shape, input))
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Failed to create input tensor: {e}")))?;
+        // The passed model has exactly one graph input (validated on package load), so the
+        // unnamed array form avoids the per-run `Vec` allocation of `inputs![name => tensor]`.
         let mut outputs = self
             .session
-            .run(ort::inputs![self.input_name.as_str() => tensor])
+            .run(ort::inputs![tensor])
             .map_err(|e| CErr::new(Code::EngineUnavailable, format!("Inference failed: {e}")))?;
         let names_match = outputs.len() == self.output_names.len()
-            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == want);
+            && outputs.keys().zip(self.output_names.iter()).all(|(got, want)| got == &**want);
         let mut out = Vec::with_capacity(self.output_names.len());
         if names_match {
-            // Graph outputs arrive in `session.outputs()` order: move each value out directly
-            // instead of looking up names one by one and cloning the value handles.
-            for (name, value) in outputs {
-                out.push((name.to_string(), value));
+            // Graph outputs arrive in `session.outputs()` order: reuse the cached name handles
+            // instead of allocating a new `String` per output on every run.
+            for (want, (_, value)) in self.output_names.iter().zip(outputs) {
+                out.push((Arc::clone(want), value));
             }
             return Ok(out);
         }
         for name in &self.output_names {
             let value = outputs
-                .remove(name.as_str())
+                .remove(&**name)
                 .ok_or_else(|| CErr::new(Code::EngineUnavailable, format!("Output '{name}' not found")))?;
-            out.push((name.clone(), value));
+            out.push((Arc::clone(name), value));
         }
         Ok(out)
     }
