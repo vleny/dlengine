@@ -15,6 +15,7 @@ mod collect;
 mod upload;
 
 use collect::CollectStream;
+pub use upload::DEFAULT_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS;
 use upload::{read_source_inspect, read_source_load, StreamSource, UploadFile};
 
 pub fn server(engine: Arc<Engine>) -> InferenceServiceServer<DlService> {

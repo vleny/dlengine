@@ -18,7 +18,7 @@ pub use opencv::{resize_opencv_into, try_letterbox, try_resize_opencv};
 pub use opencv::{letterbox, resize_opencv};
 #[cfg(test)]
 pub use pil::{resize_center_crop, resize_center_crop_with_offset, resize_pil};
-pub use pil::{try_resize_center_crop_with_offset, try_resize_pil};
+pub use pil::{CenterCrop, try_resize_center_crop_with_offset, try_resize_pil};
 #[cfg(windows)]
 pub(crate) use pil::{PilPlan, cached_pil_plan, center_crop_plan};
 pub use preprocess::{

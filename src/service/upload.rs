@@ -13,7 +13,7 @@ use super::shutdown_status;
 
 /// Default idle time allowed between two `package_chunk` messages of a streaming
 /// `LoadModel` / `InspectModel` upload (`VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS`).
-pub(super) const DEFAULT_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS: u64 = 30_000;
 
 /// Idle timeout for streaming package uploads: `VLENY_PACKAGE_UPLOAD_IDLE_TIMEOUT_MS`,
 /// `0` disables the idle timeout (a `grpc-timeout` deadline is still honored), invalid values

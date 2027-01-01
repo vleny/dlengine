@@ -125,7 +125,7 @@ pub(super) struct AxisSample {
 }
 
 #[derive(Default)]
-pub(super) struct SampleScratch {
+struct SampleScratch {
     xs: Vec<AxisSample>,
     ys: Vec<AxisSample>,
 }

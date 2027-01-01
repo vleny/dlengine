@@ -468,25 +468,61 @@ pub fn host_platform() -> Platform {
     }
 }
 
-#[cfg(unix)]
-fn host_uid() -> Option<u32> {
-    Some(unsafe { libc::getuid() })
-}
-
-#[cfg(not(unix))]
-fn host_uid() -> Option<u32> {
-    None
-}
-
 /// Resolve the endpoint descriptor path from the process environment for the host platform.
-/// Errors use the CLI form `ENDPOINT_PATH_INVALID(path): ...` expected by the server and
+/// Errors use the CLI form `ENDPOINT_PATH_INVALID(<value>): ...` expected by the server and
 /// `status` commands; `doctor` formats `EndpointError` itself.
 pub fn resolve_endpoint_path() -> Result<std::path::PathBuf, String> {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
-    let platform = host_platform();
-    resolve_path(platform, &env, host_uid())
-        .map(std::path::PathBuf::from)
-        .map_err(|e| format!("ENDPOINT_PATH_INVALID({}): {}", e.field_path, e.message))
+    use std::path::PathBuf;
+    fn absolute(p: PathBuf) -> Result<PathBuf, String> {
+        if !p.is_absolute() {
+            return Err(format!(
+                "ENDPOINT_PATH_INVALID({}): endpoint path must be absolute",
+                p.display()
+            ));
+        }
+        Ok(p)
+    }
+    if let Ok(p) = std::env::var("DEPLOY_CONFIG_PATH") {
+        return absolute(PathBuf::from(p));
+    }
+    if let Ok(p) = std::env::var("VLENY_ENDPOINT_PATH") {
+        return absolute(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    {
+        let lad = std::env::var("LOCALAPPDATA").map_err(|_| {
+            "ENDPOINT_PATH_INVALID(path): LOCALAPPDATA is not set".to_string()
+        })?;
+        let base = PathBuf::from(lad);
+        if !base.is_absolute() {
+            return Err(format!(
+                "ENDPOINT_PATH_INVALID({}): LOCALAPPDATA must be absolute",
+                base.display()
+            ));
+        }
+        return Ok(base.join("vleny").join("engine-endpoint.json"));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                let base = PathBuf::from(xdg);
+                if !base.is_absolute() {
+                    return Err(format!(
+                        "ENDPOINT_PATH_INVALID({}): XDG_RUNTIME_DIR must be absolute",
+                        base.display()
+                    ));
+                }
+                return Ok(base.join("vleny").join("engine-endpoint.json"));
+            }
+        }
+        return Ok(PathBuf::from(format!(
+            "/tmp/vleny-{}/engine-endpoint.json",
+            unsafe { libc::getuid() }
+        )));
+    }
+    #[allow(unreachable_code)]
+    absolute(std::env::temp_dir().join("vleny").join("engine-endpoint.json"))
 }
 
 fn windows_dacl_ok(dacl: Option<&[DaclEntry]>, expected_user: &str) -> bool {

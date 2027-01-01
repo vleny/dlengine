@@ -154,7 +154,7 @@ pub fn try_resize_pil(src: ImageRef<'_>, dst_w: u32, dst_h: u32) -> Result<Image
 /// are read through the channel mapping to `dst_color`, producing an image in `dst_color`
 /// without an intermediate full-size converted copy. Same arithmetic as converting first and
 /// then calling [`try_resize_pil`], so results are bit-identical.
-pub(super) fn try_resize_pil_mapped(
+fn try_resize_pil_mapped(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,
@@ -265,7 +265,7 @@ pub struct CenterCrop {
 /// Two-pass PIL bilinear resize producing only the crop window `[left, left + target_w)` ×
 /// `[top, top + target_h)` of the `dst_w`×`dst_h` resized image. Same arithmetic and sample
 /// plans as [`resize_pil`]; out-of-range crop pixels stay zero.
-pub(super) fn try_resize_pil_crop(
+fn try_resize_pil_crop(
     src: ImageRef<'_>,
     dst_w: u32,
     dst_h: u32,

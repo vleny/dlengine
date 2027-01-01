@@ -14,7 +14,7 @@
 //! symbols, module load error, device allocation/launch error) falls back to CPU preprocessing
 //! with a visible `dlengine: CUDA preprocessing unavailable (...); falling back to CPU` warning.
 //!
-//! Result tolerance relative to the CPU path (`src/geom.rs`):
+//! Result tolerance relative to the CPU path (`src/geom/`):
 //! - letterbox: sample coordinates are computed in f64 from host-precomputed axis scales (the
 //!   CPU sample tables are f64 too), the bilinear weights are applied in f32 and normalization
 //!   uses a host-uploaded 256-entry table bit-identical to `q as f32 / 255.0`, so elements
