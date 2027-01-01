@@ -1,6 +1,19 @@
 use crate::pb;
-use crate::proto::google::rpc;
-use prost::Message;
+use prost::encoding::{self, WireType};
+
+const ENGINE_ERROR_TYPE_URL: &str = "type.googleapis.com/dl.engine.v1.EngineError";
+
+#[inline]
+fn str_field_len(tag: u32, value: &str) -> usize {
+    encoding::key_len(tag) + encoding::encoded_len_varint(value.len() as u64) + value.len()
+}
+
+#[inline]
+fn put_str_field(tag: u32, value: &str, buf: &mut Vec<u8>) {
+    encoding::encode_key(tag, WireType::LengthDelimited, buf);
+    encoding::encode_varint(value.len() as u64, buf);
+    buf.extend_from_slice(value.as_bytes());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
@@ -117,21 +130,61 @@ impl CErr {
             item_index: self.item_index,
         }
     }
+    /// Encodes `google.rpc.Status` carrying one `EngineError` detail in a single buffer, matching
+    /// the prost wire order of `rpc::Status { code, message, details: [Any { type_url, value }] }`
+    /// without materializing intermediate `EngineError`/`Any` values or cloning the message more
+    /// than once for `tonic::Status`.
     pub fn to_status(&self, request_id: &str) -> tonic::Status {
-        let ee = self.to_engine_error(request_id);
-        let mut buf = Vec::with_capacity(ee.encoded_len());
-        let _ = ee.encode(&mut buf);
-        let st = rpc::Status {
-            code: self.code.grpc() as i32,
-            message: self.message.clone(),
-            details: vec![prost_types::Any {
-                type_url: "type.googleapis.com/dl.engine.v1.EngineError".to_string(),
-                value: buf,
-            }],
-        };
-        let mut sbuf = Vec::with_capacity(st.encoded_len());
-        let _ = st.encode(&mut sbuf);
-        tonic::Status::with_details(self.code.grpc(), self.message.clone(), bytes::Bytes::from(sbuf))
+        let grpc = self.code.grpc();
+        let grpc_code = grpc as i32;
+        let ee_code = self.code.proto() as i32;
+        let message = self.message.as_str();
+        let url = ENGINE_ERROR_TYPE_URL;
+
+        let mut ee_len = encoding::key_len(1) + encoding::encoded_len_varint(ee_code as u64);
+        if !message.is_empty() {
+            ee_len += str_field_len(2, message);
+        }
+        if !request_id.is_empty() {
+            ee_len += str_field_len(3, request_id);
+        }
+        if let Some(idx) = self.item_index {
+            ee_len += encoding::key_len(4) + encoding::encoded_len_varint(u64::from(idx));
+        }
+        let any_len = str_field_len(1, url)
+            + encoding::key_len(2)
+            + encoding::encoded_len_varint(ee_len as u64)
+            + ee_len;
+        let mut len = encoding::key_len(1) + encoding::encoded_len_varint(grpc_code as u64);
+        len += encoding::key_len(3)
+            + encoding::encoded_len_varint(any_len as u64)
+            + any_len;
+        if !message.is_empty() {
+            len += str_field_len(2, message);
+        }
+
+        let mut buf = Vec::with_capacity(len);
+        encoding::int32::encode(1, &grpc_code, &mut buf);
+        if !message.is_empty() {
+            put_str_field(2, message, &mut buf);
+        }
+        encoding::encode_key(3, WireType::LengthDelimited, &mut buf);
+        encoding::encode_varint(any_len as u64, &mut buf);
+        put_str_field(1, url, &mut buf);
+        encoding::encode_key(2, WireType::LengthDelimited, &mut buf);
+        encoding::encode_varint(ee_len as u64, &mut buf);
+        encoding::int32::encode(1, &ee_code, &mut buf);
+        if !message.is_empty() {
+            put_str_field(2, message, &mut buf);
+        }
+        if !request_id.is_empty() {
+            put_str_field(3, request_id, &mut buf);
+        }
+        if let Some(idx) = self.item_index {
+            encoding::uint32::encode(4, &idx, &mut buf);
+        }
+        debug_assert_eq!(buf.len(), len);
+        tonic::Status::with_details(grpc, self.message.clone(), bytes::Bytes::from(buf))
     }
 }
 
