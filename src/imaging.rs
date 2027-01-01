@@ -210,10 +210,6 @@ fn alloc_zeroed(bytes: usize) -> Result<Vec<u8>, ImgError> {
     crate::alloc::zeroed(bytes).map_err(|_| ImgError::TooLarge("out of memory allocating image buffer".into()))
 }
 
-fn alloc_capacity(bytes: usize) -> Result<Vec<u8>, ImgError> {
-    crate::alloc::with_capacity(bytes).map_err(|_| ImgError::TooLarge("out of memory allocating image buffer".into()))
-}
-
 /// Allocate a zero-filled image buffer while holding a decode-budget reservation for it.
 fn budgeted_zeroed(bytes: usize) -> Result<(Vec<u8>, crate::alloc::BudgetPermit), ImgError> {
     let permit = decode_permit(bytes)?;
@@ -355,27 +351,39 @@ pub fn apply_orientation(
 
 // ---------- Shared pixel helpers ----------
 
-fn strip_alpha(
-    data: &[u8],
+/// Keep the colour channels of `data` and drop alpha. `data` is the zeroed decoder buffer that
+/// is always discarded afterwards, so the kept channels are compacted in place instead of
+/// allocating a second full-size buffer, then truncated to its logical length.
+fn strip_alpha_in_place(
+    data: &mut Vec<u8>,
     channels_in: usize,
     channels_out: usize,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, ImgError> {
+) -> Result<(), ImgError> {
     let expected_in = expected_len(width, height, channels_in)?;
     if data.len() != expected_in {
         return Err(decode_failed("decoder pixel buffer size mismatch"));
     }
     let expected_out = expected_len(width, height, channels_out)?;
     let _permit = decode_permit(expected_out)?;
-    let mut out = alloc_capacity(expected_out)?;
-    for px in data.chunks_exact(channels_in) {
-        out.extend_from_slice(&px[..channels_out]);
+    if channels_out == channels_in {
+        data.truncate(expected_out);
+        return Ok(());
     }
-    if out.len() != expected_out {
+    if channels_out > channels_in {
         return Err(decode_failed("decoder pixel buffer size mismatch"));
     }
-    Ok(out)
+    // Compact forward: `dst <= src` for every byte, so each read happens before it is overwritten.
+    for i in 0..expected_out / channels_out {
+        let src = i * channels_in;
+        let dst = i * channels_out;
+        for c in 0..channels_out {
+            data[dst + c] = data[src + c];
+        }
+    }
+    data.truncate(expected_out);
+    Ok(())
 }
 
 // ---------- Orientation metadata ----------
@@ -806,14 +814,14 @@ fn decode_png(data: &[u8]) -> Result<DecodedImage, ImgError> {
             Ok(budgeted_image(w, h, logical, buf, permit))
         }
         png::ColorType::Rgba => {
-            let pixels = strip_alpha(&buf[..len], 4, 3, w, h)?;
-            drop(buf);
-            Ok(budgeted_image(w, h, logical, pixels, permit))
+            buf.truncate(len);
+            strip_alpha_in_place(&mut buf, 4, 3, w, h)?;
+            Ok(budgeted_image(w, h, logical, buf, permit))
         }
         png::ColorType::GrayscaleAlpha => {
-            let pixels = strip_alpha(&buf[..len], 2, 1, w, h)?;
-            drop(buf);
-            Ok(budgeted_image(w, h, logical, pixels, permit))
+            buf.truncate(len);
+            strip_alpha_in_place(&mut buf, 2, 1, w, h)?;
+            Ok(budgeted_image(w, h, logical, buf, permit))
         }
         png::ColorType::Indexed => Err(decode_failed("indexed png not expanded")),
     }
@@ -1016,9 +1024,8 @@ fn decode_webp_with(data: &[u8], reject_alpha: bool) -> Result<DecodedImage, Img
     let (mut buf, permit) = budgeted_zeroed(expected)?;
     image::ImageDecoder::read_image(dec, &mut buf).map_err(|e| ImgError::DecodeFailed(format!("webp decode: {e}")))?;
     if alpha {
-        let rgb = strip_alpha(&buf, 4, 3, w, h)?;
-        drop(buf);
-        Ok(budgeted_image(w, h, ColorFormat::Rgb, rgb, permit))
+        strip_alpha_in_place(&mut buf, 4, 3, w, h)?;
+        Ok(budgeted_image(w, h, ColorFormat::Rgb, buf, permit))
     } else {
         Ok(budgeted_image(w, h, ColorFormat::Rgb, buf, permit))
     }
