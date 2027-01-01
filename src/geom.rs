@@ -1858,11 +1858,8 @@ fn resize_center_crop_to_planes<T: TensorElem>(
         return Ok(LetterboxGeom { content_w: target_w, content_h: target_h, left: 0, top: 0 });
     }
     let (rw, rh, left, top) = center_crop_plan(src, target_w, target_h);
-    // Out-of-range crop pixels stay 0 (as in the zero-initialized u8 canvas).
-    let zero = T::from_f32(0.0);
-    r_plane.fill(zero);
-    g_plane.fill(zero);
-    b_plane.fill(zero);
+    // The crop window always lies inside the resized bounds, so every output pixel is
+    // overwritten below and the planes need no prior zero fill.
     write_resize_pil_crop_planes(
         src, rw, rh, left, top, target_w, target_h, dst_color, r_plane, g_plane, b_plane, lut,
     )?;

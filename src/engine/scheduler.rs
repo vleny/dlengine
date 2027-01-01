@@ -836,7 +836,7 @@ impl Engine {
             delivered: false,
         });
 
-        if can_merge {
+        if can_merge && !inner.waiters.is_empty() {
             let mut sorted: Vec<Waiter> = inner.waiters.clone();
             sorted.sort_by(|a, b| {
                 if waiter_precedes(a, b, now) {
