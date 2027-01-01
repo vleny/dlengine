@@ -33,11 +33,20 @@ pub fn reserve_exact<T>(v: &mut Vec<T>, additional: usize) -> Result<(), TryRese
     v.try_reserve_exact(additional)
 }
 
+/// Byte accounting plus the number of threads currently parked on the condvar. Both live under
+/// the same mutex so a release either observes the waiter (and wakes it) or the waiter observes
+/// the released bytes before parking.
+#[derive(Debug)]
+struct BudgetState {
+    used: usize,
+    waiters: usize,
+}
+
 /// A counting byte semaphore. A limit of `0` means unlimited (permits carry no reservation).
 #[derive(Debug)]
 pub struct ByteBudget {
     max: usize,
-    used: Mutex<usize>,
+    state: Mutex<BudgetState>,
     cv: Condvar,
 }
 
@@ -53,10 +62,15 @@ impl Drop for BudgetPermit {
         if self.bytes == 0 {
             return;
         }
-        let mut used = lock(&self.budget.used);
-        *used = used.saturating_sub(self.bytes);
-        drop(used);
-        self.budget.cv.notify_all();
+        let mut state = lock(&self.budget.state);
+        state.used = state.used.saturating_sub(self.bytes);
+        // Only wake parked threads when there are any; `waiters` is checked under the same mutex
+        // the waiter increments before releasing it in `wait_timeout`.
+        let wake = state.waiters > 0;
+        drop(state);
+        if wake {
+            self.budget.cv.notify_all();
+        }
     }
 }
 
@@ -77,7 +91,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl ByteBudget {
     pub fn new(max: usize) -> Self {
-        Self { max, used: Mutex::new(0), cv: Condvar::new() }
+        Self { max, state: Mutex::new(BudgetState { used: 0, waiters: 0 }), cv: Condvar::new() }
     }
 
     pub fn max(&self) -> usize {
@@ -92,11 +106,11 @@ impl ByteBudget {
         if bytes > self.max {
             return None;
         }
-        let mut used = lock(&self.used);
-        if used.saturating_add(bytes) > self.max {
+        let mut state = lock(&self.state);
+        if state.used.saturating_add(bytes) > self.max {
             return None;
         }
-        *used += bytes;
+        state.used += bytes;
         Some(BudgetPermit { budget: self, bytes })
     }
 
@@ -115,18 +129,20 @@ impl ByteBudget {
                 format!("memory request of {bytes} bytes exceeds the configured budget of {} bytes", self.max),
             ));
         }
-        let mut used = lock(&self.used);
+        let mut state = lock(&self.state);
         loop {
-            if used.saturating_add(bytes) <= self.max {
-                *used += bytes;
+            if state.used.saturating_add(bytes) <= self.max {
+                state.used += bytes;
                 return Ok(BudgetPermit { budget: self, bytes });
             }
             let dur = wait()?;
+            state.waiters += 1;
             let (guard, _) = self
                 .cv
-                .wait_timeout(used, dur)
+                .wait_timeout(state, dur)
                 .unwrap_or_else(|p| p.into_inner());
-            used = guard;
+            state = guard;
+            state.waiters -= 1;
         }
     }
 
@@ -143,7 +159,7 @@ impl ByteBudget {
             let _ = bytes()?;
             return Ok(BudgetPermit { budget: self, bytes: 0 });
         }
-        let mut used = lock(&self.used);
+        let mut state = lock(&self.state);
         loop {
             let n = bytes()?;
             if n > self.max {
@@ -152,16 +168,18 @@ impl ByteBudget {
                     format!("memory request of {n} bytes exceeds the configured budget of {} bytes", self.max),
                 ));
             }
-            if used.saturating_add(n) <= self.max {
-                *used += n;
+            if state.used.saturating_add(n) <= self.max {
+                state.used += n;
                 return Ok(BudgetPermit { budget: self, bytes: n });
             }
             let dur = wait()?;
+            state.waiters += 1;
             let (guard, _) = self
                 .cv
-                .wait_timeout(used, dur)
+                .wait_timeout(state, dur)
                 .unwrap_or_else(|p| p.into_inner());
-            used = guard;
+            state = guard;
+            state.waiters -= 1;
         }
     }
 }
