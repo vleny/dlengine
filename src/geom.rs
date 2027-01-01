@@ -904,20 +904,65 @@ fn try_resize_opencv_into(
         return Ok(());
     }
     with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, ch, |xs, ys| {
+        if ch != 3 {
+            for (j, yj) in ys.iter().enumerate() {
+                let row = dst_off + j * dst_stride;
+                for (i, s) in xs.iter().enumerate() {
+                    let d = row + i * ch;
+                    for c in 0..ch {
+                        let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
+                        let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
+                        let p01 = src.pix[yj.i1 + s.i0 + c] as f64;
+                        let p11 = src.pix[yj.i1 + s.i1 + c] as f64;
+                        let top = p00 * s.omf + p10 * s.f;
+                        let bot = p01 * s.omf + p11 * s.f;
+                        let v = top * yj.omf + bot * yj.f;
+                        dst[d + c] = clamp_u8(v);
+                    }
+                }
+            }
+            return;
+        }
         for (j, yj) in ys.iter().enumerate() {
             let row = dst_off + j * dst_stride;
+            let yi0 = yj.i0;
+            let yi1 = yj.i1;
+            let yomf = yj.omf;
+            let yf = yj.f;
             for (i, s) in xs.iter().enumerate() {
-                let d = row + i * ch;
-                for c in 0..ch {
-                    let p00 = src.pix[yj.i0 + s.i0 + c] as f64;
-                    let p10 = src.pix[yj.i0 + s.i1 + c] as f64;
-                    let p01 = src.pix[yj.i1 + s.i0 + c] as f64;
-                    let p11 = src.pix[yj.i1 + s.i1 + c] as f64;
-                    let top = p00 * s.omf + p10 * s.f;
-                    let bot = p01 * s.omf + p11 * s.f;
-                    let v = top * yj.omf + bot * yj.f;
-                    dst[d + c] = clamp_u8(v);
-                }
+                let d = row + i * 3;
+                let si0 = s.i0;
+                let si1 = s.i1;
+                let sf = s.f;
+                let somf = s.omf;
+                let r0 = yi0 + si0;
+                let r1 = yi0 + si1;
+                let r2 = yi1 + si0;
+                let r3 = yi1 + si1;
+                let p00 = src.pix[r0] as f64;
+                let p10 = src.pix[r1] as f64;
+                let p01 = src.pix[r2] as f64;
+                let p11 = src.pix[r3] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v0 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + 1] as f64;
+                let p10 = src.pix[r1 + 1] as f64;
+                let p01 = src.pix[r2 + 1] as f64;
+                let p11 = src.pix[r3 + 1] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v1 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + 2] as f64;
+                let p10 = src.pix[r1 + 2] as f64;
+                let p01 = src.pix[r2 + 2] as f64;
+                let p11 = src.pix[r3 + 2] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v2 = top * yomf + bot * yf;
+                dst[d] = clamp_u8(v0);
+                dst[d + 1] = clamp_u8(v1);
+                dst[d + 2] = clamp_u8(v2);
             }
         }
     })
