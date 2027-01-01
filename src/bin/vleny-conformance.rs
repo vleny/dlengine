@@ -790,7 +790,7 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
                     field_path: path.clone(),
                     message: format!("undeclared parameter `{k}` for {} profile", task.as_str()),
                 })?;
-                let value = manifest::check_param_json(&decl, v).map_err(|e| ExecError::Spec {
+                let value = manifest::check_param_json(decl, v).map_err(|e| ExecError::Spec {
                     code: "BAD_INPUT".into(),
                     field_path: path.clone(),
                     message: e,
@@ -801,8 +801,8 @@ fn run_decode(input: &Value) -> Result<Value, ExecError> {
     }
     let mut defaults: BTreeMap<String, ParamValue> = BTreeMap::new();
     for decl in manifest::param_decl_list(task) {
-        if let Some(def) = decl.default {
-            defaults.insert(decl.name.to_string(), def);
+        if let Some(def) = &decl.default {
+            defaults.insert(decl.name.to_string(), def.clone());
         }
     }
     let params = decode::Params::from_effective(&defaults, &request_params);

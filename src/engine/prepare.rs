@@ -242,7 +242,7 @@ pub fn color_from_proto(v: i32) -> Option<ColorFormat> {
 /// buffers with the queued request or copy just the active bytes of padded rows.
 enum ItemData<'a> {
     Pixels { frame: pb::Frame, pixels: &'a Bytes },
-    Shm { s: pb::ShmSlot, frame: pb::Frame },
+    Shm { data_size: u64, frame: pb::Frame },
     /// Encoded item whose decoded pixels stay in `encoded_decoded` until the request passes
     /// whole-request validation, so encoded and decoded copies are not held at the same time.
     Encoded { idx: usize },
@@ -369,8 +369,9 @@ pub fn prepare_bound(
 
     let mut checked: Vec<CheckedItem<'_>> = Vec::with_capacity(req.items.len());
     let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
-    let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
-    let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
+    // Borrowed keys avoid cloning shm session/pool names per item; `req` outlives this pass.
+    let mut seen_identity: BTreeSet<(&str, &str, u32)> = BTreeSet::new();
+    let mut seen_physical: BTreeSet<(&str, u32)> = BTreeSet::new();
 
     for (idx, item) in req.items.iter().enumerate() {
         let idx_u32 = idx as u32;
@@ -421,11 +422,11 @@ pub fn prepare_bound(
                     reg.expire();
                     check_shm_static(&reg, slot_ref, idx_u32)?;
                 }
-                let identity = (slot_ref.session_id.clone(), slot_ref.pool_name.clone(), slot_ref.slot_index);
+                let identity = (slot_ref.session_id.as_str(), slot_ref.pool_name.as_str(), slot_ref.slot_index);
                 if !seen_identity.insert(identity) {
                     return Err(CErr::input_item(idx_u32, "duplicate shm slot reference"));
                 }
-                if !seen_physical.insert((slot_ref.pool_name.clone(), slot_ref.slot_index)) {
+                if !seen_physical.insert((slot_ref.pool_name.as_str(), slot_ref.slot_index)) {
                     return Err(CErr::input_item(idx_u32, "duplicate physical shm slot reference"));
                 }
                 shm_refs.push((idx, slot_ref.clone()));
@@ -433,7 +434,7 @@ pub fn prepare_bound(
                     orig_w: w,
                     orig_h: h,
                     color: cf,
-                    data: ItemData::Shm { s: slot_ref.clone(), frame },
+                    data: ItemData::Shm { data_size: bytes, frame },
                 });
             }
             pb::pixel_payload::Storage::Encoded(_) => {
@@ -490,8 +491,8 @@ pub fn prepare_bound(
                     .map_or(0, |d| d.pixels.len() as u64);
                 add_running_totals(&mut total, &mut inline, &mut decoded_total, 0, 0, n)?;
             }
-            ItemData::Shm { s, .. } => {
-                let n = s.data_size;
+            ItemData::Shm { data_size, .. } => {
+                let n = *data_size;
                 add_running_totals(&mut total, &mut inline, &mut decoded_total, n, 0, 0)?;
             }
         }
@@ -568,7 +569,7 @@ pub fn prepare_bound(
                         pixels: d.pixels.into(),
                     });
                 }
-                ItemData::Shm { s: _, frame } => {
+                ItemData::Shm { data_size: _, frame } => {
                     let Some((_, raw)) = shm_iter.next() else {
                         return Err(CErr::input_item(idx as u32, "shm data missing"));
                     };
