@@ -1910,6 +1910,9 @@ fn write_resize_pil_crop_planes<T: TensorElem>(
         map_src_channel(src.color, dst_color, 1),
         map_src_channel(src.color, dst_color, 2),
     ];
+    // Clamp broadcast channels (Gray source: sch = 1) to the last valid source byte so the
+    // horizontal/vertical tap loops never index past a row.
+    let map: [usize; 3] = [map[0].min(sch - 1), map[1].min(sch - 1), map[2].min(sch - 1)];
     let tw = target_w as usize;
     let mut put = |di: usize, pix: &[u8], si: usize| {
         r_plane[di] = T::from_f32(lut[pix[si + map[0]] as usize]);
