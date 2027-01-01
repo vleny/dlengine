@@ -1317,6 +1317,98 @@ fn decode_segmentation(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: 
     })
 }
 
+/// Validate `params` and resolve them over `defaults` directly into [`Params`], avoiding the
+/// intermediate request map and its per-parameter name allocations. Validation order and
+/// messages match [`validate_infer_params`] followed by [`Params::from_effective`].
+pub fn validate_effective_params(
+    task: Task,
+    defaults: &BTreeMap<String, ParamValue>,
+    params: &[crate::pb::Param],
+) -> CResult<Params> {
+    use crate::pb::param_value::Kind;
+    if params.len() > 64 {
+        return Err(CErr::bad_path("params", "too many params (max 64)"));
+    }
+    let mut p = Params { conf_threshold: None, iou_threshold: 0.5, max_det: 1000, agnostic_nms: false };
+    let get = |name: &str| defaults.get(name);
+    if let Some(ParamValue::Number(n)) = get("conf_threshold") {
+        p.conf_threshold = Some(*n);
+    }
+    if let Some(ParamValue::Number(n)) = get("iou_threshold") {
+        p.iou_threshold = *n;
+    }
+    if let Some(ParamValue::Integer(i)) = get("max_det") {
+        p.max_det = (*i).max(0) as usize;
+    }
+    if let Some(ParamValue::Bool(b)) = get("agnostic_nms") {
+        p.agnostic_nms = *b;
+    }
+    let mut seen: [&str; 64] = [""; 64];
+    for (n_seen, req) in params.iter().enumerate() {
+        let bad = |message: String| {
+            let path = format!("params.{}", req.name);
+            CErr::bad_path(&path, message)
+        };
+        if req.name.is_empty() {
+            return Err(CErr::bad_path("params", "param name must be non-empty"));
+        }
+        if req.name.len() > 64 {
+            return Err(CErr::bad_path("params", "param name exceeds 64 bytes"));
+        }
+        let d = param_decl(task, &req.name)
+            .ok_or_else(|| bad(format!("undeclared parameter `{}`", req.name)))?;
+        if !d.infer_passable {
+            return Err(bad(format!("parameter `{}` cannot be passed in Infer", req.name)));
+        }
+        if seen[..n_seen].contains(&req.name.as_str()) {
+            return Err(bad(format!("duplicate parameter `{}`", req.name)));
+        }
+        let Some(val) = &req.value else {
+            return Err(bad("param value is not set".to_string()));
+        };
+        let Some(kind) = &val.kind else {
+            return Err(bad("param value kind is not set".to_string()));
+        };
+        let pv = match kind {
+            Kind::Number(n) => ParamValue::Number(*n),
+            Kind::Integer(i) => ParamValue::Integer(*i),
+            Kind::Boolean(b) => ParamValue::Bool(*b),
+            Kind::StringValue(s) => {
+                if s.len() > 1024 {
+                    return Err(bad("string_value exceeds 1024 bytes".to_string()));
+                }
+                ParamValue::String(s.clone())
+            }
+        };
+        crate::manifest::check_param(d, &pv).map_err(bad)?;
+        seen[n_seen] = &req.name;
+        match req.name.as_str() {
+            "conf_threshold" => {
+                if let ParamValue::Number(n) = pv {
+                    p.conf_threshold = Some(n);
+                }
+            }
+            "iou_threshold" => {
+                if let ParamValue::Number(n) = pv {
+                    p.iou_threshold = n;
+                }
+            }
+            "max_det" => {
+                if let ParamValue::Integer(i) = pv {
+                    p.max_det = i.max(0) as usize;
+                }
+            }
+            "agnostic_nms" => {
+                if let ParamValue::Bool(b) = pv {
+                    p.agnostic_nms = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(p)
+}
+
 /// Validate infer params (name declared, passable, type/range, count<=64, name<=64B, string<=1024B).
 pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult<BTreeMap<String, ParamValue>> {
     use crate::pb::param_value::Kind;
