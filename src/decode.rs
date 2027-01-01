@@ -561,6 +561,18 @@ pub fn decode(
 
 fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -> CResult<ItemOutput> {
     let (shape, data) = output(outs, "scores")?;
+    match data {
+        TensorData::F32(d) => decode_classification_typed(ctx, d.as_ref(), shape, batch_index),
+        TensorData::F16(d) => decode_classification_typed(ctx, d.as_ref(), shape, batch_index),
+    }
+}
+
+fn decode_classification_typed<E: Sample>(
+    ctx: &DecodeCtx<'_>,
+    data: &[E],
+    shape: &[usize],
+    batch_index: usize,
+) -> CResult<ItemOutput> {
     if shape.len() != 2 {
         return Err(CErr::package("outputs", "scores output must be rank 2"));
     }
@@ -576,6 +588,7 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
         return Err(CErr::package("outputs", "scores output data length mismatch"));
     }
     let row_start = batch_index * nc;
+    let row = &data[row_start..row_start + nc];
     let label = |i: usize| ctx.pd.labels.get(i).cloned().unwrap_or_default();
     let mut scores: Vec<ClassScore> = Vec::new();
     match ctx.params.conf_threshold {
@@ -584,8 +597,8 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
             let mut best = f32::NEG_INFINITY;
             let mut best_i = 0usize;
             let mut any = false;
-            for i in 0..nc {
-                let s = data.get(row_start + i);
+            for (i, &raw) in row.iter().enumerate() {
+                let s = raw.to_f32();
                 if !s.is_finite() {
                     continue;
                 }
@@ -601,9 +614,11 @@ fn decode_classification(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index
         }
         Some(t) => {
             let t = t as f32;
-            let mut items: Vec<(usize, f32)> = (0..nc)
-                .filter_map(|i| {
-                    let s = data.get(row_start + i);
+            let mut items: Vec<(usize, f32)> = row
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &raw)| {
+                    let s = raw.to_f32();
                     (s.is_finite() && s > t).then_some((i, s))
                 })
                 .collect();
@@ -753,9 +768,26 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
     let c = 4 + nc + extra;
     let a = shape[2];
     let base = batch_index * c * a;
-    let at = |ch: usize, anchor: usize| data.get(base + ch * a + anchor);
-    let detections = keep
-        .iter()
+    let detections = match data {
+        TensorData::F32(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep),
+        TensorData::F16(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep),
+    };
+    Ok(ItemOutput { detections, scores: vec![] })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pose_detections<E: Sample>(
+    ctx: &DecodeCtx<'_>,
+    data: &[E],
+    base: usize,
+    a: usize,
+    nc: usize,
+    nk: usize,
+    cands: &[Cand],
+    keep: &[usize],
+) -> Vec<Detection> {
+    let at = |ch: usize, anchor: usize| data[base + ch * a + anchor].to_f32();
+    keep.iter()
         .map(|&i| {
             let c0 = &cands[i];
             let mut kpts = Vec::with_capacity(nk);
@@ -781,8 +813,7 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &RawOutputs<'_>, batch_index: usize) -
                 ..Default::default()
             }
         })
-        .collect();
-    Ok(ItemOutput { detections, scores: vec![] })
+        .collect()
 }
 
 type BilinearSample = (usize, usize, f32, f32);
