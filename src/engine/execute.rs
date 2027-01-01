@@ -1446,10 +1446,35 @@ pub fn snapshot_payloads(
     same_machine: bool,
 ) -> PayloadSnapshot {
     let mut items: Vec<SnapshotItem> = Vec::with_capacity(items_in.len());
-    let mut shm_pending: Vec<(usize, pb::ShmSlot)> = Vec::new();
-    let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
-    let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
-    let mut has_reject = false;
+    // Borrowed keys avoid cloning shm session/pool names per item; `items_in` outlives the scan.
+    let mut shm_reject: BTreeMap<usize, CErr> = BTreeMap::new();
+    {
+        let mut seen_identity: BTreeSet<(&str, &str, u32)> = BTreeSet::new();
+        let mut seen_physical: BTreeSet<(&str, u32)> = BTreeSet::new();
+        for (idx, item) in items_in.iter().enumerate() {
+            let Some(Some(pb::pixel_payload::Storage::Shm(s))) =
+                item.payload.as_ref().map(|p| p.storage.as_ref())
+            else {
+                continue;
+            };
+            let err = if !same_machine {
+                Some(CErr::input_item(idx as u32, "shm requires same-machine connection"))
+            } else if s.session_id.is_empty() {
+                Some(CErr::input_item(idx as u32, "unknown shm session"))
+            } else if !seen_identity.insert((s.session_id.as_str(), s.pool_name.as_str(), s.slot_index)) {
+                Some(CErr::input_item(idx as u32, "duplicate shm slot reference"))
+            } else if !seen_physical.insert((s.pool_name.as_str(), s.slot_index)) {
+                Some(CErr::input_item(idx as u32, "duplicate physical shm slot"))
+            } else {
+                None
+            };
+            if let Some(e) = err {
+                shm_reject.insert(idx, e);
+            }
+        }
+    }
+    let mut has_reject = !shm_reject.is_empty();
+    let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
     for (idx, item) in items_in.into_iter().enumerate() {
         let frame = item.frame;
         let payload = match item.payload {
@@ -1482,28 +1507,17 @@ pub fn snapshot_payloads(
                 items.push(SnapshotItem { frame, storage: SnapshotStorage::Encoded { data: e.data, format: e.format } })
             }
             Some(pb::pixel_payload::Storage::Shm(s)) => {
-                let err = if !same_machine {
-                    Some(CErr::input_item(idx as u32, "shm requires same-machine connection"))
-                } else if s.session_id.is_empty() {
-                    Some(CErr::input_item(idx as u32, "unknown shm session"))
-                } else if !seen_identity.insert((s.session_id.clone(), s.pool_name.clone(), s.slot_index)) {
-                    Some(CErr::input_item(idx as u32, "duplicate shm slot reference"))
-                } else if !seen_physical.insert((s.pool_name.clone(), s.slot_index)) {
-                    Some(CErr::input_item(idx as u32, "duplicate physical shm slot"))
-                } else {
-                    None
-                };
-                if let Some(e) = err {
+                if let Some(e) = shm_reject.remove(&idx) {
                     has_reject = true;
                     items.push(SnapshotItem { frame, storage: SnapshotStorage::Reject(e) });
                 } else {
-                    shm_pending.push((idx, s.clone()));
+                    shm_refs.push((idx, s.clone()));
                     items.push(SnapshotItem { frame, storage: SnapshotStorage::PendingShm(s) });
                 }
             }
         }
     }
-    if !shm_pending.is_empty() {
+    if !shm_refs.is_empty() {
         // Declare the lease first: even on panic the registry guard must drop before it.
         let mut lease = ShmLease::empty(engine.clone());
         let mut reads = Vec::new();
@@ -1511,8 +1525,9 @@ pub fn snapshot_payloads(
         let mut reg = lock(&engine.shm);
         reg.expire();
         if !has_reject {
-            // A static rejection does not prevent snapshotting the other valid slots.
-            let mut valid = shm_pending;
+            // Static problems and occupancy/seq checks never mutate the registry; release reads
+            // happen after the guard drops below.
+            let mut valid = shm_refs;
             valid.retain(|(idx, s)| match check_shm_static(&reg, s, *idx as u32) {
                 Ok(()) => true,
                 Err(e) => {
