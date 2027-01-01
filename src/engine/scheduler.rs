@@ -583,6 +583,27 @@ impl Engine {
         cancel: Option<&CancelToken>,
         deadline: Option<Instant>,
     ) -> CResult<ReplicaGuard> {
+        check_wait_abort(self, cancel, deadline)?;
+        // Uncontended fast path: with no queued waiters, a ready idle replica can go straight
+        // to this request without registering a waiter and its wake event.
+        {
+            let inner = lock(&slot.inner);
+            if inner.state.is_ready() && inner.waiters.is_empty() {
+                let claimed = inner.replicas.iter().find(|r| {
+                    !r.is_unhealthy()
+                        && r.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                }).cloned();
+                if let Some(replica) = claimed {
+                    *lock(&replica.idle_since) = None;
+                    slot.touch_last_used();
+                    return Ok(ReplicaGuard {
+                        slot: slot.clone(),
+                        replica: Some(replica),
+                        engine: Arc::clone(self),
+                    });
+                }
+            }
+        }
         if let Some(token) = cancel {
             token.watch_slot(slot);
         }
