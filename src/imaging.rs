@@ -375,11 +375,63 @@ fn strip_alpha_in_place(
         return Err(decode_failed("decoder pixel buffer size mismatch"));
     }
     // Compact forward: `dst <= src` for every byte, so each read happens before it is overwritten.
-    for i in 0..expected_out / channels_out {
-        let src = i * channels_in;
-        let dst = i * channels_out;
-        for c in 0..channels_out {
-            data[dst + c] = data[src + c];
+    // For the common alpha layouts, a block of pixels starting far enough from the front has all
+    // its source bytes beyond the already-written prefix, so the block is copied between two
+    // disjoint slices without per-byte bounds checks.
+    let pixels = expected_out / channels_out;
+    let buf = data.as_mut_slice();
+    const BLOCK: usize = 128;
+    match (channels_in, channels_out) {
+        (4, 3) => {
+            // A block of `n` pixels at `start` is disjoint once `3 * n <= start`.
+            let prefix = pixels.min(3 * BLOCK);
+            for i in 0..prefix {
+                let src = i * 4;
+                let dst = i * 3;
+                buf[dst] = buf[src];
+                buf[dst + 1] = buf[src + 1];
+                buf[dst + 2] = buf[src + 2];
+            }
+            let mut start = prefix;
+            while start < pixels {
+                let n = (pixels - start).min(BLOCK);
+                let (head, tail) = buf.split_at_mut(start * 4);
+                let dst = &mut head[start * 3..(start + n) * 3];
+                let src = &tail[..n * 4];
+                for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                }
+                start += n;
+            }
+        }
+        (2, 1) => {
+            // A block of `n` pixels at `start` is disjoint once `n <= start`.
+            let prefix = pixels.min(BLOCK);
+            for i in 0..prefix {
+                buf[i] = buf[i * 2];
+            }
+            let mut start = prefix;
+            while start < pixels {
+                let n = (pixels - start).min(BLOCK);
+                let (head, tail) = buf.split_at_mut(start * 2);
+                let dst = &mut head[start..start + n];
+                let src = &tail[..n * 2];
+                for (d, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                    *d = s[0];
+                }
+                start += n;
+            }
+        }
+        _ => {
+            for i in 0..pixels {
+                let src = i * channels_in;
+                let dst = i * channels_out;
+                for c in 0..channels_out {
+                    buf[dst + c] = buf[src + c];
+                }
+            }
         }
     }
     data.truncate(expected_out);
@@ -1235,38 +1287,43 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, ImgError> {
         let row = &data[row_start..row_start + hdr.row_bytes];
         match hdr.bpp {
             8 => {
-                for x in 0..w {
-                    let idx = row[x] as usize;
-                    if idx >= hdr.palette_entries {
-                        return Err(decode_failed("BMP palette index out of range"));
+                if color == ColorFormat::Gray {
+                    let dst_row = &mut out[y * w..(y + 1) * w];
+                    for (d, &idx) in dst_row.iter_mut().zip(row.iter()) {
+                        let idx = idx as usize;
+                        if idx >= hdr.palette_entries {
+                            return Err(decode_failed("BMP palette index out of range"));
+                        }
+                        *d = data[hdr.palette_offset + idx * 4];
                     }
-                    let o = hdr.palette_offset + idx * 4;
-                    if color == ColorFormat::Gray {
-                        out[y * w + x] = data[o];
-                    } else {
-                        let d = (y * w + x) * 3;
-                        out[d] = data[o + 2];
-                        out[d + 1] = data[o + 1];
-                        out[d + 2] = data[o];
+                } else {
+                    let dst_row = &mut out[y * w * 3..(y + 1) * w * 3];
+                    for (d, &idx) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.iter()) {
+                        let idx = idx as usize;
+                        if idx >= hdr.palette_entries {
+                            return Err(decode_failed("BMP palette index out of range"));
+                        }
+                        let o = hdr.palette_offset + idx * 4;
+                        d[0] = data[o + 2];
+                        d[1] = data[o + 1];
+                        d[2] = data[o];
                     }
                 }
             }
             24 => {
-                for x in 0..w {
-                    let s = x * 3;
-                    let d = (y * w + x) * 3;
-                    out[d] = row[s + 2];
-                    out[d + 1] = row[s + 1];
-                    out[d + 2] = row[s];
+                let dst_row = &mut out[y * w * 3..(y + 1) * w * 3];
+                for (d, s) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<3>().0) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
                 }
             }
             32 => {
-                for x in 0..w {
-                    let s = x * 4;
-                    let d = (y * w + x) * 3;
-                    out[d] = row[s + 2];
-                    out[d + 1] = row[s + 1];
-                    out[d + 2] = row[s];
+                let dst_row = &mut out[y * w * 3..(y + 1) * w * 3];
+                for (d, s) in dst_row.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
                 }
             }
             _ => unreachable!(),
