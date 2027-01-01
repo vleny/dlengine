@@ -984,13 +984,28 @@ fn fill_opencv_samples(
     Ok(())
 }
 
+/// Rounds a positive finite value in `(0, 255)` to the nearest integer, ties away from zero,
+/// bit-identical to `f64::round` for that range. Uses the `2^52` exponent shift so the
+/// round-to-nearest-even add runs inline instead of a `round` libm call per channel per pixel;
+/// an exact tie that landed on the even lower integer is corrected by `+1`.
+#[inline]
+fn round_half_away_pos(v: f64) -> f64 {
+    const MAGIC: f64 = 4503599627370496.0;
+    let r = (v + MAGIC) - MAGIC;
+    if v - r == 0.5 {
+        r + 1.0
+    } else {
+        r
+    }
+}
+
 fn clamp_u8(v: f64) -> u8 {
     if v <= 0.0 {
         0
     } else if v >= 255.0 {
         255
     } else {
-        v.round() as u8
+        round_half_away_pos(v) as u8
     }
 }
 
