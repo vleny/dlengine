@@ -1040,12 +1040,6 @@ pub fn parse_onnx_with_caps(
     parse_onnx_buf(data, manifest, caps)
 }
 
-/// Decode and validate a model from a file without loading it into memory. Initializer
-/// `raw_data` payloads are skipped, not copied. I/O failures are returned as `Err`.
-pub fn parse_onnx_file(path: &Path, manifest: &Manifest) -> io::Result<CResult<GraphInfo>> {
-    Ok(parse_onnx_file_with_sha256(path, manifest)?.graph)
-}
-
 /// Metadata extracted from an ONNX model without decoding weight payloads or validating against
 /// a manifest. Used by `dlengine pack` to preset manifest fields from the model itself.
 #[derive(Debug, Clone, Default)]

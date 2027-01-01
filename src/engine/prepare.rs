@@ -36,7 +36,6 @@ pub struct PreparedItem<P = Bytes> {
 }
 
 pub struct PreparedRequest {
-    pub model: Arc<ModelSlot>,
     pub params: DecodeParams,
     pub items: Vec<PreparedItem>,
     pub input_size: InputSize,
@@ -616,7 +615,6 @@ pub fn prepare_bound(
     }
     Ok((
         PreparedRequest {
-            model: slot.clone(),
             params,
             items: out_items,
             input_size,

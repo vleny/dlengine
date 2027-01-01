@@ -161,21 +161,8 @@ fn write_atomic(path: &Path, data: &[u8], what: &str) -> Result<(), String> {
                 .map_err(|e| format!("cannot create output directory `{}`: {e}", parent.display()))?;
         }
     }
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
-    let tmp = path.with_file_name(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-    ));
-    if let Err(e) = std::fs::write(&tmp, data) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {what} `{}`: {e}", path.display()));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write {what} `{}`: {e}", path.display()));
-    }
-    Ok(())
+    crate::fsutil::write_atomic_inner(path, data, false)
+        .map_err(|e| format!("cannot write {what} `{}`: {e}", path.display()))
 }
 
 fn check_no_generation_flags(args: &PackArgs) -> Result<(), String> {

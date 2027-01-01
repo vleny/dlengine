@@ -7,7 +7,7 @@
 //   clang -x cuda --cuda-device-only -nocudalib -nocudainc --cuda-gpu-arch=sm_60 -O3 -S \
 //         -o src/cuda/preprocess.ptx src/cuda/preprocess.cu
 //
-// Arithmetic mirrors src/geom.rs:
+// Arithmetic mirrors src/geom/:
 // - letterbox: OpenCV half-pixel bilinear. Sample coordinates are computed in f64 from the
 //   host-precomputed axis scales (the CPU sample tables use f64 as well), the bilinear weights
 //   are applied in f32 and the u8 rounding is half away from zero. The result equals the CPU

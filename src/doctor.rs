@@ -4,7 +4,7 @@
 //! descriptor or lock file is written, and no dependency is downloaded.
 
 use crate::cli::DoctorArgs;
-use crate::endpoint::{self, Platform};
+use crate::endpoint;
 use crate::engine;
 use crate::err::CErr;
 use crate::inspect;
@@ -359,13 +359,6 @@ fn check_cuda() -> Check {
 // Endpoint path, directory permissions and single-instance locks
 // ---------------------------------------------------------------------------
 
-fn current_platform() -> Platform {
-    if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Posix
-    }
-}
 
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
@@ -379,7 +372,7 @@ fn current_uid() -> Option<u32> {
 
 fn resolve_endpoint() -> Result<PathBuf, String> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    endpoint::resolve_path(current_platform(), &env, current_uid())
+    endpoint::resolve_path(endpoint::host_platform(), &env, current_uid())
         .map(PathBuf::from)
         .map_err(|e| format!("{}: {}", e.code, e.message))
 }

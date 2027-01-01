@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use dlengine::cli::{self, Cli, Command};
-use dlengine::endpoint::{MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION};
+use dlengine::endpoint::{self, ENDPOINT_VERSION, MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTO_PACKAGE};
 use dlengine::engine::{self, Engine};
 use dlengine::runtime;
 use std::net::SocketAddr;
@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_stream::StreamExt as _;
 
-const ENDPOINT_VERSION: u32 = 1;
-const PROTO_PACKAGE: &str = "dl.engine.v1";
 /// Upper bound for waiting on leftover blocking tasks when dropping the Tokio runtime after the
 /// graceful drain deadline has passed.
 const SHUTDOWN_RUNTIME_DRAIN: Duration = Duration::from_secs(1);
@@ -40,56 +38,7 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Resolve the endpoint descriptor path: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform
 /// default. Every source must yield an absolute path; errors carry `ENDPOINT_PATH_INVALID(path)`.
 fn resolve_endpoint_path() -> Result<PathBuf, String> {
-    fn absolute(p: PathBuf) -> Result<PathBuf, String> {
-        if !p.is_absolute() {
-            return Err(format!(
-                "ENDPOINT_PATH_INVALID({}): endpoint path must be absolute",
-                p.display()
-            ));
-        }
-        Ok(p)
-    }
-    if let Ok(p) = std::env::var("DEPLOY_CONFIG_PATH") {
-        return absolute(PathBuf::from(p));
-    }
-    if let Ok(p) = std::env::var("VLENY_ENDPOINT_PATH") {
-        return absolute(PathBuf::from(p));
-    }
-    #[cfg(windows)]
-    {
-        let lad = std::env::var("LOCALAPPDATA").map_err(|_| {
-            "ENDPOINT_PATH_INVALID(path): LOCALAPPDATA is not set".to_string()
-        })?;
-        let base = PathBuf::from(lad);
-        if !base.is_absolute() {
-            return Err(format!(
-                "ENDPOINT_PATH_INVALID({}): LOCALAPPDATA must be absolute",
-                base.display()
-            ));
-        }
-        return Ok(base.join("vleny").join("engine-endpoint.json"));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-            if !xdg.is_empty() {
-                let base = PathBuf::from(xdg);
-                if !base.is_absolute() {
-                    return Err(format!(
-                        "ENDPOINT_PATH_INVALID({}): XDG_RUNTIME_DIR must be absolute",
-                        base.display()
-                    ));
-                }
-                return Ok(base.join("vleny").join("engine-endpoint.json"));
-            }
-        }
-        return Ok(PathBuf::from(format!(
-            "/tmp/vleny-{}/engine-endpoint.json",
-            unsafe { libc::getuid() }
-        )));
-    }
-    #[allow(unreachable_code)]
-    absolute(std::env::temp_dir().join("vleny").join("engine-endpoint.json"))
+    endpoint::resolve_endpoint_path()
 }
 
 fn validate_endpoint_path(p: &Path) -> Result<(), String> {

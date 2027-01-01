@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+pub mod collection;
 pub mod execute;
 pub mod prepare;
 pub mod registry;
 pub mod residency;
 pub mod scheduler;
+pub mod snapshot;
 
 pub const MAX_ITEMS: usize = 64;
 pub const MAX_MODEL_ID_BYTES: usize = 256;
@@ -496,16 +498,6 @@ pub struct CollectionSlot {
     pub notify: Arc<tokio::sync::Notify>,
 }
 
-/// Per-device placement state: VRAM budget and what is currently committed to the device.
-pub struct DeviceBudget {
-    /// Estimated total bytes of the device.
-    pub total_bytes: u64,
-    /// Estimated bytes of resident (ready or loading) sessions on the device.
-    pub committed_bytes: u64,
-    /// Number of resident sessions on the device.
-    pub sessions: usize,
-}
-
 /// Placement / residency policy derived from the environment.
 #[derive(Debug, Clone)]
 pub struct ResidencyPolicy {
@@ -943,10 +935,8 @@ pub(crate) fn wait_budget(engine: &Engine, deadline: Option<Instant>, cap: Durat
     d
 }
 
-pub use execute::{
-    execute_bound, execute_prepared, execute_validated_bound, SnapshotItem, SnapshotStorage, PayloadSnapshot,
-    snapshot_payloads, snapshot_to_request,
-};
+pub use execute::{execute_bound, execute_prepared, execute_validated_bound};
+pub use snapshot::{PayloadSnapshot, SnapshotItem, SnapshotStorage, snapshot_payloads, snapshot_to_request};
 pub use prepare::{
     color_from_proto, img_format_from_proto, prepare_bound, validate_and_prepare, validate_bound_request,
     validate_request_level, PreparedItem, PreparedRequest, ShmLease,
