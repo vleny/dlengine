@@ -1,7 +1,7 @@
 //! `dlengine status`: read the endpoint descriptor, query the running engine's
 //! `GetSystemInfo` and print a human-readable or JSON summary.
 
-use crate::endpoint::{self, Platform, ValidatedDescriptor};
+use crate::endpoint::{self, ValidatedDescriptor};
 use crate::manifest::Precision;
 use crate::pb;
 use clap::Args;
@@ -22,74 +22,11 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
-/// Resolve the endpoint descriptor path: `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > platform
-/// default. Every source must yield an absolute path; errors carry `ENDPOINT_PATH_INVALID(path)`.
-pub fn resolve_endpoint_path() -> Result<PathBuf, String> {
-    fn absolute(p: PathBuf) -> Result<PathBuf, String> {
-        if !p.is_absolute() {
-            return Err(format!(
-                "ENDPOINT_PATH_INVALID({}): endpoint path must be absolute",
-                p.display()
-            ));
-        }
-        Ok(p)
-    }
-    if let Ok(p) = std::env::var("DEPLOY_CONFIG_PATH") {
-        return absolute(PathBuf::from(p));
-    }
-    if let Ok(p) = std::env::var("VLENY_ENDPOINT_PATH") {
-        return absolute(PathBuf::from(p));
-    }
-    #[cfg(windows)]
-    {
-        let lad = std::env::var("LOCALAPPDATA").map_err(|_| {
-            "ENDPOINT_PATH_INVALID(path): LOCALAPPDATA is not set".to_string()
-        })?;
-        let base = PathBuf::from(lad);
-        if !base.is_absolute() {
-            return Err(format!(
-                "ENDPOINT_PATH_INVALID({}): LOCALAPPDATA must be absolute",
-                base.display()
-            ));
-        }
-        return Ok(base.join("vleny").join("engine-endpoint.json"));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-            if !xdg.is_empty() {
-                let base = PathBuf::from(xdg);
-                if !base.is_absolute() {
-                    return Err(format!(
-                        "ENDPOINT_PATH_INVALID({}): XDG_RUNTIME_DIR must be absolute",
-                        base.display()
-                    ));
-                }
-                return Ok(base.join("vleny").join("engine-endpoint.json"));
-            }
-        }
-        return Ok(PathBuf::from(format!(
-            "/tmp/vleny-{}/engine-endpoint.json",
-            unsafe { libc::getuid() }
-        )));
-    }
-    #[allow(unreachable_code)]
-    absolute(std::env::temp_dir().join("vleny").join("engine-endpoint.json"))
-}
-
-/// Host platform selector for descriptor validation.
-fn host_platform() -> Platform {
-    if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Posix
-    }
-}
 
 /// Validate a descriptor JSON value and return the plaintext TCP `http://host:port` URL.
 /// TLS and unix transports are rejected because `status` only speaks plaintext TCP.
 pub fn tcp_url_from_descriptor(descriptor: &serde_json::Value) -> Result<String, String> {
-    match endpoint::validate_descriptor(descriptor, host_platform()) {
+    match endpoint::validate_descriptor(descriptor, endpoint::host_platform()) {
         Ok(ValidatedDescriptor::Tcp { host, port, tls_enabled: false, .. }) => {
             if host.contains(':') {
                 Ok(format!("http://[{host}]:{port}"))
@@ -309,7 +246,7 @@ fn resolve_status_path(args: &StatusArgs) -> Result<PathBuf, String> {
             }
             Ok(p.clone())
         }
-        None => resolve_endpoint_path(),
+        None => endpoint::resolve_endpoint_path(),
     }
 }
 

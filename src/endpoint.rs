@@ -459,6 +459,36 @@ pub fn resolve_path(
     }
 }
 
+/// Current host platform for runtime path resolution.
+pub fn host_platform() -> Platform {
+    if cfg!(windows) {
+        Platform::Windows
+    } else {
+        Platform::Posix
+    }
+}
+
+#[cfg(unix)]
+fn host_uid() -> Option<u32> {
+    Some(unsafe { libc::getuid() })
+}
+
+#[cfg(not(unix))]
+fn host_uid() -> Option<u32> {
+    None
+}
+
+/// Resolve the endpoint descriptor path from the process environment for the host platform.
+/// Errors use the CLI form `ENDPOINT_PATH_INVALID(path): ...` expected by the server and
+/// `status` commands; `doctor` formats `EndpointError` itself.
+pub fn resolve_endpoint_path() -> Result<std::path::PathBuf, String> {
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let platform = host_platform();
+    resolve_path(platform, &env, host_uid())
+        .map(std::path::PathBuf::from)
+        .map_err(|e| format!("ENDPOINT_PATH_INVALID({}): {}", e.field_path, e.message))
+}
+
 fn windows_dacl_ok(dacl: Option<&[DaclEntry]>, expected_user: &str) -> bool {
     let Some(entries) = dacl else { return false };
     let allowed = |principal: &str| {

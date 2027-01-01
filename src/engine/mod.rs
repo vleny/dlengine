@@ -496,16 +496,6 @@ pub struct CollectionSlot {
     pub notify: Arc<tokio::sync::Notify>,
 }
 
-/// Per-device placement state: VRAM budget and what is currently committed to the device.
-pub struct DeviceBudget {
-    /// Estimated total bytes of the device.
-    pub total_bytes: u64,
-    /// Estimated bytes of resident (ready or loading) sessions on the device.
-    pub committed_bytes: u64,
-    /// Number of resident sessions on the device.
-    pub sessions: usize,
-}
-
 /// Placement / residency policy derived from the environment.
 #[derive(Debug, Clone)]
 pub struct ResidencyPolicy {

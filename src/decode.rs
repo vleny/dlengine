@@ -1425,7 +1425,7 @@ fn decode_segmentation(
 
 /// Validate `params` and resolve them over `defaults` directly into [`Params`], avoiding the
 /// intermediate request map and its per-parameter name allocations. Validation order and
-/// messages match [`validate_infer_params`] followed by [`Params::from_effective`].
+/// messages match `validate_infer_params` followed by [`Params::from_effective`].
 pub fn validate_effective_params(
     task: Task,
     defaults: &BTreeMap<String, ParamValue>,
@@ -1513,56 +1513,6 @@ pub fn validate_effective_params(
         }
     }
     Ok(p)
-}
-
-/// Validate infer params (name declared, passable, type/range, count<=64, name<=64B, string<=1024B).
-pub fn validate_infer_params(task: Task, params: &[crate::pb::Param]) -> CResult<BTreeMap<String, ParamValue>> {
-    use crate::pb::param_value::Kind;
-    let mut out = BTreeMap::new();
-    if params.len() > 64 {
-        return Err(CErr::bad_path("params", "too many params (max 64)"));
-    }
-    for p in params {
-        // Build the `params.<name>` path only on error; valid requests allocate no path string.
-        let bad = |message: String| {
-            let path = format!("params.{}", p.name);
-            CErr::bad_path(&path, message)
-        };
-        if p.name.is_empty() {
-            return Err(CErr::bad_path("params", "param name must be non-empty"));
-        }
-        if p.name.len() > 64 {
-            return Err(CErr::bad_path("params", "param name exceeds 64 bytes"));
-        }
-        let d = param_decl(task, &p.name)
-            .ok_or_else(|| bad(format!("undeclared parameter `{}`", p.name)))?;
-        if !d.infer_passable {
-            return Err(bad(format!("parameter `{}` cannot be passed in Infer", p.name)));
-        }
-        if out.contains_key(&p.name) {
-            return Err(bad(format!("duplicate parameter `{}`", p.name)));
-        }
-        let Some(val) = &p.value else {
-            return Err(bad("param value is not set".to_string()));
-        };
-        let Some(kind) = &val.kind else {
-            return Err(bad("param value kind is not set".to_string()));
-        };
-        let pv = match kind {
-            Kind::Number(n) => ParamValue::Number(*n),
-            Kind::Integer(i) => ParamValue::Integer(*i),
-            Kind::Boolean(b) => ParamValue::Bool(*b),
-            Kind::StringValue(s) => {
-                if s.len() > 1024 {
-                    return Err(bad("string_value exceeds 1024 bytes".to_string()));
-                }
-                ParamValue::String(s.clone())
-            }
-        };
-        crate::manifest::check_param(d, &pv).map_err(bad)?;
-        out.insert(p.name.clone(), pv);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

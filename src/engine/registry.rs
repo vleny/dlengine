@@ -5,6 +5,7 @@ use crate::err::{CErr, CResult, Code};
 use crate::pb;
 use crate::shm::ShmRegistry;
 use crate::vlenym;
+use crate::fsutil::{write_atomic, write_atomic_unsynced};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,40 +29,6 @@ use super::{
 /// Precision persisted in `meta.json` (lowercase or proto enum name), if present and valid.
 fn meta_precision(meta: &Value) -> Option<Precision> {
     meta.get("precision").and_then(|v| v.as_str()).and_then(Precision::parse)
-}
-
-pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_inner(path, data, true)
-}
-
-/// Write `data` to a temp sibling and rename it into place without flushing to disk. Used for
-/// `meta.json` after `model.onnx` has already been synced: a missing or partial `meta.json` is
-/// treated as an incomplete persist by `restore_persisted`, so the rename itself is the commit.
-fn write_atomic_unsynced(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_inner(path, data, false)
-}
-
-fn write_atomic_inner(path: &Path, data: &[u8], sync: bool) -> std::io::Result<()> {
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
-        std::process::id(),
-        REQ_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        if sync {
-            f.sync_all()?;
-        }
-        drop(f);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
 }
 
 /// Temp persistence dir produced while unpacking a package for `register_model`.
