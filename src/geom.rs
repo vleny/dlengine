@@ -1062,21 +1062,71 @@ fn try_resize_mapped_into(
         return Ok(());
     }
     with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, sch, |xs, ys| {
+        if dch != 3 {
+            for (j, yj) in ys.iter().enumerate() {
+                let row = dst_off + j * dst_stride;
+                for (i, s) in xs.iter().enumerate() {
+                    let d = row + i * dch;
+                    for c in 0..dch {
+                        let sc = map_src_channel(src.color, dst_color, c);
+                        let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
+                        let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
+                        let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
+                        let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
+                        let top = p00 * s.omf + p10 * s.f;
+                        let bot = p01 * s.omf + p11 * s.f;
+                        let v = top * yj.omf + bot * yj.f;
+                        dst[d + c] = clamp_u8(v);
+                    }
+                }
+            }
+            return;
+        }
+        let [m0, m1, m2] = [
+            map_src_channel(src.color, dst_color, 0),
+            map_src_channel(src.color, dst_color, 1),
+            map_src_channel(src.color, dst_color, 2),
+        ];
         for (j, yj) in ys.iter().enumerate() {
             let row = dst_off + j * dst_stride;
+            let yi0 = yj.i0;
+            let yi1 = yj.i1;
+            let yomf = yj.omf;
+            let yf = yj.f;
             for (i, s) in xs.iter().enumerate() {
-                let d = row + i * dch;
-                for c in 0..dch {
-                    let sc = map_src_channel(src.color, dst_color, c);
-                    let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
-                    let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
-                    let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
-                    let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
-                    let top = p00 * s.omf + p10 * s.f;
-                    let bot = p01 * s.omf + p11 * s.f;
-                    let v = top * yj.omf + bot * yj.f;
-                    dst[d + c] = clamp_u8(v);
-                }
+                let d = row + i * 3;
+                let si0 = s.i0;
+                let si1 = s.i1;
+                let sf = s.f;
+                let somf = s.omf;
+                let r0 = yi0 + si0;
+                let r1 = yi0 + si1;
+                let r2 = yi1 + si0;
+                let r3 = yi1 + si1;
+                let p00 = src.pix[r0 + m0] as f64;
+                let p10 = src.pix[r1 + m0] as f64;
+                let p01 = src.pix[r2 + m0] as f64;
+                let p11 = src.pix[r3 + m0] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v0 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + m1] as f64;
+                let p10 = src.pix[r1 + m1] as f64;
+                let p01 = src.pix[r2 + m1] as f64;
+                let p11 = src.pix[r3 + m1] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v1 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + m2] as f64;
+                let p10 = src.pix[r1 + m2] as f64;
+                let p01 = src.pix[r2 + m2] as f64;
+                let p11 = src.pix[r3 + m2] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v2 = top * yomf + bot * yf;
+                dst[d] = clamp_u8(v0);
+                dst[d + 1] = clamp_u8(v1);
+                dst[d + 2] = clamp_u8(v2);
             }
         }
     })
@@ -1780,25 +1830,71 @@ fn resize_opencv_into_planes<T: TensorElem>(
         return Ok(());
     }
     with_opencv_samples(src.width as usize, src.height as usize, dst_w as usize, dst_h as usize, sch, |xs, ys| {
+        if dch != 3 {
+            for (j, yj) in ys.iter().enumerate() {
+                let row = dst_off + j * dst_row_stride;
+                for (i, s) in xs.iter().enumerate() {
+                    let d = row + i;
+                    let mut out = [0f32; 3];
+                    for (c, o) in out.iter_mut().enumerate() {
+                        let sc = map[c];
+                        let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
+                        let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
+                        let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
+                        let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
+                        let top = p00 * s.omf + p10 * s.f;
+                        let bot = p01 * s.omf + p11 * s.f;
+                        let v = top * yj.omf + bot * yj.f;
+                        *o = lut[clamp_u8(v) as usize];
+                    }
+                    r_plane[d] = T::from_f32(out[0]);
+                    g_plane[d] = T::from_f32(out[1]);
+                    b_plane[d] = T::from_f32(out[2]);
+                }
+            }
+            return;
+        }
+        let [m0, m1, m2] = map;
         for (j, yj) in ys.iter().enumerate() {
             let row = dst_off + j * dst_row_stride;
+            let yi0 = yj.i0;
+            let yi1 = yj.i1;
+            let yomf = yj.omf;
+            let yf = yj.f;
             for (i, s) in xs.iter().enumerate() {
                 let d = row + i;
-                let mut out = [0f32; 3];
-                for (c, o) in out.iter_mut().enumerate() {
-                    let sc = map[c];
-                    let p00 = src.pix[yj.i0 + s.i0 + sc] as f64;
-                    let p10 = src.pix[yj.i0 + s.i1 + sc] as f64;
-                    let p01 = src.pix[yj.i1 + s.i0 + sc] as f64;
-                    let p11 = src.pix[yj.i1 + s.i1 + sc] as f64;
-                    let top = p00 * s.omf + p10 * s.f;
-                    let bot = p01 * s.omf + p11 * s.f;
-                    let v = top * yj.omf + bot * yj.f;
-                    *o = lut[clamp_u8(v) as usize];
-                }
-                r_plane[d] = T::from_f32(out[0]);
-                g_plane[d] = T::from_f32(out[1]);
-                b_plane[d] = T::from_f32(out[2]);
+                let si0 = s.i0;
+                let si1 = s.i1;
+                let sf = s.f;
+                let somf = s.omf;
+                let r0 = yi0 + si0;
+                let r1 = yi0 + si1;
+                let r2 = yi1 + si0;
+                let r3 = yi1 + si1;
+                let p00 = src.pix[r0 + m0] as f64;
+                let p10 = src.pix[r1 + m0] as f64;
+                let p01 = src.pix[r2 + m0] as f64;
+                let p11 = src.pix[r3 + m0] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v0 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + m1] as f64;
+                let p10 = src.pix[r1 + m1] as f64;
+                let p01 = src.pix[r2 + m1] as f64;
+                let p11 = src.pix[r3 + m1] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v1 = top * yomf + bot * yf;
+                let p00 = src.pix[r0 + m2] as f64;
+                let p10 = src.pix[r1 + m2] as f64;
+                let p01 = src.pix[r2 + m2] as f64;
+                let p11 = src.pix[r3 + m2] as f64;
+                let top = p00 * somf + p10 * sf;
+                let bot = p01 * somf + p11 * sf;
+                let v2 = top * yomf + bot * yf;
+                r_plane[d] = T::from_f32(lut[clamp_u8(v0) as usize]);
+                g_plane[d] = T::from_f32(lut[clamp_u8(v1) as usize]);
+                b_plane[d] = T::from_f32(lut[clamp_u8(v2) as usize]);
             }
         }
     })
