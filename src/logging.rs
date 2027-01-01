@@ -5,7 +5,6 @@
 use crate::err::CErr;
 use crate::pb;
 use std::fmt;
-use std::fmt::Write as _;
 use tracing::field::{Field, Visit};
 use tracing::Event;
 use tracing_subscriber::fmt::format::Writer;
@@ -54,20 +53,24 @@ fn first_non_empty(keys: &[&str]) -> String {
 /// lines so existing scripts and stderr assertions keep working.
 struct TextFormat;
 
-struct MessageVisitor {
-    message: Option<String>,
+/// Streams the event message straight into the output writer; no per-event `String` is built.
+struct MessageWriter<'a> {
+    writer: Writer<'a>,
+    seen: bool,
 }
 
-impl Visit for MessageVisitor {
+impl Visit for MessageWriter<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
+        if field.name() == "message" && !self.seen {
+            self.seen = true;
+            let _ = write!(self.writer, "{value:?}");
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
+        if field.name() == "message" && !self.seen {
+            self.seen = true;
+            let _ = self.writer.write_str(value);
         }
     }
 }
@@ -78,9 +81,10 @@ where
     N: for<'a> FormatFields<'a> + 'static,
 {
     fn format_event(&self, _ctx: &FmtContext<'_, S, N>, mut writer: Writer<'_>, event: &Event<'_>) -> fmt::Result {
-        let mut visitor = MessageVisitor { message: None };
+        writer.write_str("dlengine: ")?;
+        let mut visitor = MessageWriter { writer, seen: false };
         event.record(&mut visitor);
-        writeln!(writer, "dlengine: {}", visitor.message.as_deref().unwrap_or(""))
+        visitor.writer.write_str("\n")
     }
 }
 
@@ -88,16 +92,23 @@ fn optional_id(id: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-fn request_label(model_id: Option<&str>, request_id: Option<&str>) -> String {
-    let capacity = model_id.map_or(0, |m| m.len() + 13) + request_id.map_or(0, |r| r.len() + 12);
-    let mut label = String::with_capacity(capacity);
-    if let Some(model_id) = model_id {
-        let _ = write!(label, " for model `{model_id}`");
+/// Formats the model/request suffix without allocating; written straight into the message.
+#[derive(Debug)]
+struct RequestLabel<'a> {
+    model_id: Option<&'a str>,
+    request_id: Option<&'a str>,
+}
+
+impl fmt::Display for RequestLabel<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(model_id) = self.model_id {
+            write!(f, " for model `{model_id}`")?;
+        }
+        if let Some(request_id) = self.request_id {
+            write!(f, " (request `{request_id}`)")?;
+        }
+        Ok(())
     }
-    if let Some(request_id) = request_id {
-        let _ = write!(label, " (request `{request_id}`)");
-    }
-    label
 }
 
 /// One terminal event for a successful inference request, shared by Infer, InferStream and
@@ -109,7 +120,7 @@ pub(crate) fn inference_ok(model_id: &str, request_id: &str, result: &pb::InferR
     }
     let model_id = optional_id(model_id);
     let request_id = optional_id(request_id);
-    let label = request_label(model_id, request_id);
+    let label = RequestLabel { model_id, request_id };
     let timing = result.timing.as_ref();
     let wait_ns = timing.map(|t| t.wait_ns);
     let preprocess_ns = timing.map(|t| t.preprocess_ns);
@@ -138,13 +149,13 @@ pub(crate) fn inference_ok(model_id: &str, request_id: &str, result: &pb::InferR
 
 /// One terminal event for a failed inference request. `error_code` is omitted when there is
 /// no engine error code (e.g. an internal task join failure).
-pub(crate) fn inference_failed(model_id: &str, request_id: &str, error_code: Option<&str>, detail: &str) {
+pub(crate) fn inference_failed(model_id: &str, request_id: &str, error_code: Option<&str>, detail: impl fmt::Display) {
     if !tracing::enabled!(target: "dlengine::inference", tracing::Level::WARN) {
         return;
     }
     let model_id = optional_id(model_id);
     let request_id = optional_id(request_id);
-    let label = request_label(model_id, request_id);
+    let label = RequestLabel { model_id, request_id };
     tracing::warn!(
         target: "dlengine::inference",
         model_id,
@@ -157,6 +168,18 @@ pub(crate) fn inference_failed(model_id: &str, request_id: &str, error_code: Opt
     );
 }
 
+/// `"<code>: <message>"` without allocating.
+struct ErrorDetail<'a> {
+    code: &'a str,
+    message: &'a str,
+}
+
+impl fmt::Display for ErrorDetail<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
 /// One terminal event for a failed inference request carrying an engine error. A request whose
 /// panic event (`dlengine::panic`) was already emitted is skipped so each request logs once.
 pub(crate) fn inference_error(model_id: &str, request_id: &str, err: &CErr) {
@@ -164,7 +187,7 @@ pub(crate) fn inference_error(model_id: &str, request_id: &str, err: &CErr) {
         return;
     }
     let code = err.code.proto().as_str_name();
-    let detail = format!("{code}: {}", err.message);
+    let detail = ErrorDetail { code, message: &err.message };
     inference_failed(model_id, request_id, Some(code), &detail);
 }
 
@@ -179,7 +202,7 @@ pub(crate) fn inference_response(model_id: &str, response: &pb::InferResponse) {
             let code = pb::ErrorCode::try_from(err.code)
                 .map(|c| c.as_str_name())
                 .unwrap_or("ERROR_CODE_UNSPECIFIED");
-            let detail = format!("{code}: {}", err.message);
+            let detail = ErrorDetail { code, message: &err.message };
             inference_failed(model_id, &response.request_id, Some(code), &detail);
         }
         None => inference_failed(model_id, &response.request_id, None, "missing result"),
