@@ -1937,13 +1937,13 @@ fn write_resize_pil_crop_planes<T: TensorElem>(
                     let x = crop_left + i;
                     let mut sums = [1i64 << 21; 3];
                     for t in &plan.taps[plan.offsets[x]..plan.offsets[x + 1]] {
-                        for c in 0..dch {
-                            sums[c] += src_row[t.off + map[c]] as i64 * t.w as i64;
-                        }
+                        sums[0] += src_row[t.off + map[0]] as i64 * t.w as i64;
+                        sums[1] += src_row[t.off + map[1]] as i64 * t.w as i64;
+                        sums[2] += src_row[t.off + map[2]] as i64 * t.w as i64;
                     }
-                    for c in 0..dch {
-                        dst_row[i * dch + c] = clip8_fixed(sums[c]);
-                    }
+                    dst_row[i * dch] = clip8_fixed(sums[0]);
+                    dst_row[i * dch + 1] = clip8_fixed(sums[1]);
+                    dst_row[i * dch + 2] = clip8_fixed(sums[2]);
                 }
                 // Out-of-range crop columns keep the zero-filled intermediate semantics even when
                 // the scratch buffer is reused.
@@ -2059,6 +2059,12 @@ fn pil_crop_vertical_planes<T: TensorElem>(
         let cur_w = cur_w as usize;
         let row_stride = cur_w * cur_ch;
         let plan = cached_pil_plan(src.height as usize, dst_h as usize, row_stride)?;
+        // Intermediate pixels are already in `dst_color` (channels 0,1,2); direct source
+        // sampling uses the src-order channel map.
+        let ch_map: [usize; 3] = if inter.is_some() { [0, 1, 2] } else { *map };
+        // With a horizontal intermediate its columns are already the crop columns; otherwise the
+        // source is full-width and the crop offset applies here.
+        let x_base = if inter.is_some() { 0 } else { left as usize };
         for y in 0..target_h as usize {
             let sy = top as usize + y;
             if sy >= dst_h as usize {
@@ -2066,19 +2072,16 @@ fn pil_crop_vertical_planes<T: TensorElem>(
             }
             let di_row = y * tw;
             for i in 0..tw {
-                // With a horizontal intermediate its columns are already the crop columns;
-                // otherwise the source is full-width and the crop offset applies here.
-                let x = if inter.is_some() { i } else { left as usize + i };
+                let x = x_base + i;
                 if x >= cur_w {
                     break;
                 }
                 let mut sums = [1i64 << 21; 3];
                 for t in &plan.taps[plan.offsets[sy]..plan.offsets[sy + 1]] {
                     let p = t.off + x * cur_ch;
-                    for c in 0..dch {
-                        let sc = if inter.is_some() { c } else { map[c] };
-                        sums[c] += cur_pix[p + sc] as i64 * t.w as i64;
-                    }
+                    sums[0] += cur_pix[p + ch_map[0]] as i64 * t.w as i64;
+                    sums[1] += cur_pix[p + ch_map[1]] as i64 * t.w as i64;
+                    sums[2] += cur_pix[p + ch_map[2]] as i64 * t.w as i64;
                 }
                 let di = di_row + i;
                 r_plane[di] = T::from_f32(lut[clip8_fixed(sums[0]) as usize]);
