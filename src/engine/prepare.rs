@@ -321,8 +321,10 @@ pub fn prepare_bound(
     // Cheap structural pre-scan of encoded payloads. Pixel decoding happens in parallel
     // windows during the ordered validation pass below, so the first failing item index and
     // check precedence match serial order and at most `workers` images are decoded ahead.
-    let mut encoded_jobs: Vec<EncodedJob<'_>> = crate::alloc::with_capacity(req.items.len().min(MAX_ITEMS))
-        .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory preparing request payload"))?;
+    // Left empty (no allocation) for requests without encoded payloads; capacity is reserved
+    // fallibly only once the first encoded item appears.
+    let mut encoded_jobs: Vec<EncodedJob<'_>> = Vec::new();
+    let mut encoded_jobs_reserved = false;
     let mut encoded_errors: BTreeMap<usize, CErr> = BTreeMap::new();
     for (idx, item) in req.items.iter().enumerate() {
         let Some(payload) = item.payload.as_ref() else { continue };
@@ -353,6 +355,12 @@ pub fn prepare_bound(
             );
             continue;
         }
+        if !encoded_jobs_reserved {
+            encoded_jobs
+                .try_reserve_exact(req.items.len().min(MAX_ITEMS))
+                .map_err(|_| CErr::new(Code::EngineUnavailable, "out of memory preparing request payload"))?;
+            encoded_jobs_reserved = true;
+        }
         encoded_jobs.push(EncodedJob { idx, data: enc.data.as_ref(), declared });
     }
     let mut encoded_decoded: BTreeMap<usize, CResult<imaging::DecodedImage>> = BTreeMap::new();
@@ -363,10 +371,6 @@ pub fn prepare_bound(
     let mut shm_refs: Vec<(usize, pb::ShmSlot)> = Vec::new();
     let mut seen_identity: BTreeSet<(String, String, u32)> = BTreeSet::new();
     let mut seen_physical: BTreeSet<(String, u32)> = BTreeSet::new();
-    // Whole-request totals are only checked after every item passes (§3.1).
-    let mut total: u64 = 0;
-    let mut inline: u64 = 0;
-    let mut decoded_total: u64 = 0;
 
     for (idx, item) in req.items.iter().enumerate() {
         let idx_u32 = idx as u32;
@@ -390,7 +394,6 @@ pub fn prepare_bound(
                 }
                 validate_raw_pixels(w, h, cf, frame.stride, bytes, idx_u32)?;
                 check_color_compat(cf, target_color, idx_u32)?;
-                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, 0);
                 checked.push(CheckedItem {
                     orig_w: w,
                     orig_h: h,
@@ -425,7 +428,6 @@ pub fn prepare_bound(
                 if !seen_physical.insert((slot_ref.pool_name.clone(), slot_ref.slot_index)) {
                     return Err(CErr::input_item(idx_u32, "duplicate physical shm slot reference"));
                 }
-                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, 0, 0);
                 shm_refs.push((idx, slot_ref.clone()));
                 checked.push(CheckedItem {
                     orig_w: w,
@@ -434,7 +436,7 @@ pub fn prepare_bound(
                     data: ItemData::Shm { s: slot_ref.clone(), frame },
                 });
             }
-            pb::pixel_payload::Storage::Encoded(enc) => {
+            pb::pixel_payload::Storage::Encoded(_) => {
                 if let Some(e) = encoded_errors.remove(&idx) {
                     return Err(e);
                 }
@@ -452,13 +454,13 @@ pub fn prepare_bound(
                     Some(Err(e)) => return Err(e),
                     None => return Err(CErr::input_item(idx_u32, "encoded image: not decoded")),
                 };
-                let bytes = enc.data.len() as u64;
-                let decoded_bytes = (decoded.width as u64)
+                // Item-level arithmetic overflow check keeps its validation-pass precedence;
+                // the resulting byte count is only summed in the whole-request pass below.
+                let _decoded_bytes = (decoded.width as u64)
                     .checked_mul(decoded.height as u64)
                     .and_then(|v| v.checked_mul(decoded.color.channels() as u64))
                     .ok_or_else(|| CErr::input_item(idx_u32, "arithmetic overflow"))?;
                 check_color_compat(decoded.color, target_color, idx_u32)?;
-                let _ = add_running_totals(&mut total, &mut inline, &mut decoded_total, bytes, bytes, decoded_bytes);
                 let (orig_w, orig_h, color) = (decoded.width, decoded.height, decoded.color);
                 decoded_ok.insert(idx, decoded);
                 checked.push(CheckedItem {

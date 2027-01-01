@@ -189,13 +189,16 @@ mod imp {
             }
             out.clear();
             out.try_reserve_exact(len).map_err(|_| ReadError::OutOfMemory)?;
-            out.resize(len, 0);
             let mut done = 0usize;
             while done < len {
+                // `try_reserve_exact` guarantees capacity for `len` bytes. `pread` fills the
+                // uninitialized spare capacity directly, so the payload is not zero-filled and
+                // written twice; only the written prefix is exposed via `set_len`.
+                let dst = unsafe { out.as_mut_ptr().add(done) };
                 let n = unsafe {
                     libc::pread(
                         self.fd,
-                        out[done..].as_mut_ptr() as *mut libc::c_void,
+                        dst.cast::<libc::c_void>(),
                         len - done,
                         (start + done) as libc::off_t,
                     )
@@ -213,6 +216,8 @@ mod imp {
                 }
                 done += n as usize;
             }
+            // SAFETY: every byte in `0..len` was written by successful `pread` calls above.
+            unsafe { out.set_len(len) };
             Ok(())
         }
     }

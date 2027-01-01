@@ -8,6 +8,7 @@ use dlengine::runtime;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio_stream::StreamExt as _;
 
 const ENDPOINT_VERSION: u32 = 1;
 const PROTO_PACKAGE: &str = "dl.engine.v1";
@@ -422,7 +423,16 @@ async fn async_main(cli: Cli, endpoint_path: PathBuf) {
         }
     });
     let service = dlengine::service::server(engine.clone());
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    // `serve_with_incoming*` ignores `Server::tcp_nodelay` (tonic documents that setting as
+    // disabled for caller-provided incoming streams), so set TCP_NODELAY on each accepted socket
+    // here; otherwise Nagle can hold small gRPC request/response writes until an ACK arrives.
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).map(|accepted| {
+        accepted.inspect(|stream| {
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::warn!(error = %e, "cannot set TCP_NODELAY on accepted connection");
+            }
+        })
+    });
     tracing::info!(
         address = %local_addr,
         endpoint = %endpoint_path.display(),

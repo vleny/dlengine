@@ -5,6 +5,7 @@
 use crate::err::CErr;
 use crate::pb;
 use std::fmt;
+use std::fmt::Write as _;
 use tracing::field::{Field, Visit};
 use tracing::Event;
 use tracing_subscriber::fmt::format::Writer;
@@ -88,12 +89,13 @@ fn optional_id(id: &str) -> Option<&str> {
 }
 
 fn request_label(model_id: Option<&str>, request_id: Option<&str>) -> String {
-    let mut label = String::new();
+    let capacity = model_id.map_or(0, |m| m.len() + 13) + request_id.map_or(0, |r| r.len() + 12);
+    let mut label = String::with_capacity(capacity);
     if let Some(model_id) = model_id {
-        label.push_str(&format!(" for model `{model_id}`"));
+        let _ = write!(label, " for model `{model_id}`");
     }
     if let Some(request_id) = request_id {
-        label.push_str(&format!(" (request `{request_id}`)"));
+        let _ = write!(label, " (request `{request_id}`)");
     }
     label
 }
@@ -101,6 +103,10 @@ fn request_label(model_id: Option<&str>, request_id: Option<&str>) -> String {
 /// One terminal event for a successful inference request, shared by Infer, InferStream and
 /// Submit/Collect.
 pub(crate) fn inference_ok(model_id: &str, request_id: &str, result: &pb::InferResult) {
+    // Skip building the label and timing fields when the event is filtered out.
+    if !tracing::enabled!(target: "dlengine::inference", tracing::Level::INFO) {
+        return;
+    }
     let model_id = optional_id(model_id);
     let request_id = optional_id(request_id);
     let label = request_label(model_id, request_id);
@@ -133,6 +139,9 @@ pub(crate) fn inference_ok(model_id: &str, request_id: &str, result: &pb::InferR
 /// One terminal event for a failed inference request. `error_code` is omitted when there is
 /// no engine error code (e.g. an internal task join failure).
 pub(crate) fn inference_failed(model_id: &str, request_id: &str, error_code: Option<&str>, detail: &str) {
+    if !tracing::enabled!(target: "dlengine::inference", tracing::Level::WARN) {
+        return;
+    }
     let model_id = optional_id(model_id);
     let request_id = optional_id(request_id);
     let label = request_label(model_id, request_id);
