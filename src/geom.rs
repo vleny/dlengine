@@ -71,8 +71,13 @@ impl WindowRle {
     }
 
     fn flush(&mut self) -> Result<(), std::collections::TryReserveError> {
-        // A u64 varint needs at most ten bytes. Reserve before append_varint's infallible pushes.
-        self.out.try_reserve(10)?;
+        // A u64 varint needs at most ten bytes. Reserve before append_varint's infallible pushes;
+        // the first reservation sizes the buffer for a typical mask so it grows fewer times.
+        if self.out.capacity() == 0 {
+            self.out.try_reserve(64)?;
+        } else {
+            self.out.try_reserve(10)?;
+        }
         append_varint(&mut self.out, self.run);
         self.run = 0;
         Ok(())
