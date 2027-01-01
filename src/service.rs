@@ -9,7 +9,6 @@ use std::io::{Seek, Write};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Arc as StdArc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -296,7 +295,7 @@ async fn shutdown_signal(engine: &Engine) {
 
 /// Cancels the shared token when the owning handler future is dropped (client cancel, timeout or
 /// transport failure).
-struct CancelOnDrop(StdArc<CancelToken>);
+struct CancelOnDrop(CancelToken);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {

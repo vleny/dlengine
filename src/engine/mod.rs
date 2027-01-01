@@ -670,8 +670,8 @@ pub fn shutdown_grace() -> Duration {
 }
 
 /// Cooperative cancellation token shared between an RPC handler and its blocking work.
-/// Cloning is cheap and shares the same cancellation state (used to hand a token to a batch
-/// leader that executes waiting requests on their behalf).
+/// Cloning is cheap (one `Arc` refcount bump) and shares the same cancellation state (used to
+/// hand a token to a batch leader that executes waiting requests on their behalf).
 #[derive(Clone)]
 pub struct CancelToken {
     inner: Arc<CancelInner>,
@@ -685,14 +685,16 @@ struct CancelInner {
 }
 
 impl CancelToken {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+    /// Creates a token with a single heap allocation; callers hold `CancelToken` by value and
+    /// clone it to share state (no outer `Arc` wrapper).
+    pub fn new() -> Self {
+        Self {
             inner: Arc::new(CancelInner {
                 cancelled: AtomicBool::new(false),
                 notify: tokio::sync::Notify::new(),
                 slots: Mutex::new(Vec::new()),
             }),
-        })
+        }
     }
 
     /// Register `slot` so its waiters are woken when this token cancels, allowing event-driven
@@ -732,6 +734,12 @@ impl CancelToken {
             return;
         }
         notified.await;
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
