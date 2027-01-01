@@ -77,12 +77,13 @@ pub fn validate_bound_request(
     if req.items.is_empty() || req.items.len() > MAX_ITEMS {
         return Err(CErr::bad_path("items", "items must contain 1..64 entries"));
     }
-    let req_params = decode::validate_infer_params(slot.manifest.task, &req.params)?;
+    let params =
+        decode::validate_effective_params(slot.manifest.task, &slot.manifest.inference_params, &req.params)?;
     let _ = request_input_size(&slot.manifest.profile_data.input, req)?;
     if check_request_id_len && request_id.len() > MAX_REQUEST_ID_BYTES {
         return Err(CErr::bad_path("request_id", "request_id exceeds 256 bytes"));
     }
-    Ok(DecodeParams::from_effective(&slot.manifest.inference_params, &req_params))
+    Ok(params)
 }
 
 /// Validate request-level fields and resolve the current registration (legacy entry point; new
