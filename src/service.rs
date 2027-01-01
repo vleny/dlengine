@@ -34,10 +34,6 @@ fn same_machine<T>(req: &Request<T>) -> bool {
     }
 }
 
-fn echo_request_id(req: &pb::InferRequest) -> String {
-    req.request_id.clone().unwrap_or_default()
-}
-
 fn map_err(e: CErr, request_id: &str) -> Status {
     e.to_status(request_id)
 }
@@ -867,9 +863,9 @@ impl InferenceService for DlService {
         }
         let deadline = request_deadline(&request);
         let sm = same_machine(&request);
-        let req = request.into_inner();
-        let request_id = echo_request_id(&req);
+        let mut req = request.into_inner();
         let model_id = req.model_id.clone();
+        let request_id = req.request_id.take().unwrap_or_default();
         let start = Instant::now();
         // Bind the registration snapshot at receipt so a later UnloadModel does not affect this
         // request and the model stays in-flight until the terminal response is produced.
