@@ -293,6 +293,18 @@ mod win {
         src_bytes: usize,
     }
 
+    /// Host-side planning scratch reused across preprocessing calls on the same thread.
+    #[derive(Default)]
+    struct HostPlans {
+        common: Vec<CommonPlan>,
+        geoms: Vec<geom::LetterboxGeom>,
+        classify: Vec<ClassifyPlan>,
+    }
+
+    thread_local! {
+        static HOST_PLANS: std::cell::RefCell<HostPlans> = std::cell::RefCell::new(HostPlans::default());
+    }
+
     impl Inner {
         pub(super) fn new(ordinal: usize, max_bytes: usize) -> Result<Self, String> {
             if ordinal > i32::MAX as usize {
@@ -368,27 +380,6 @@ mod win {
             }
             // Validation failures (color reduction, >512 MiB tensor, zero-sized image, mismatched
             // pixel buffer) are left to the CPU path so it produces the exact error and item index.
-            for img in images {
-                if !geom::color_fallback_allowed(img.color, params.dst_color) {
-                    return false;
-                }
-                if img.width == 0 || img.height == 0 {
-                    return false;
-                }
-                let canvas = (params.target_w as u64)
-                    .checked_mul(params.target_h as u64)
-                    .and_then(|v| v.checked_mul(3))
-                    .and_then(|v| v.checked_mul(if params.f16 { 2 } else { 4 }));
-                if canvas.is_none_or(|b| b > 512 * 1024 * 1024) {
-                    return false;
-                }
-                let expected = (img.width as usize)
-                    .checked_mul(img.height as usize)
-                    .and_then(|v| v.checked_mul(img.color.channels()));
-                if expected != Some(img.pixels.len()) {
-                    return false;
-                }
-            }
             let elem_size = if params.f16 { 2usize } else { 4usize };
             let slot_elems = match 3usize
                 .checked_mul(params.target_h as usize)
@@ -401,6 +392,10 @@ mod win {
                 Some(v) => v,
                 None => return false,
             };
+            // Same per-image canvas limit as before (`target_w * target_h * 3 * elem`).
+            if slot_bytes > 512 * 1024 * 1024 {
+                return false;
+            }
             let n = images.len();
             let tensor_bytes = match n.checked_mul(slot_bytes) {
                 Some(v) => v,
@@ -411,32 +406,62 @@ mod win {
                 return false;
             }
 
-            // Build per-item geometry / PIL sample plans on the host.
-            let mut common: Vec<CommonPlan> = Vec::with_capacity(n);
+            // Build per-item geometry / PIL sample plans on the host, reusing thread-local
+            // scratch vectors so steady-state requests do not allocate fresh planning buffers.
+            HOST_PLANS.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut plans) => self.preprocess_planned(&mut plans, images, params, dest, slot_bytes),
+                Err(_) => {
+                    let mut fallback = HostPlans::default();
+                    self.preprocess_planned(&mut fallback, images, params, dest, slot_bytes)
+                }
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn preprocess_planned(
+            &mut self,
+            plans: &mut HostPlans,
+            images: &[CudaImage<'_>],
+            params: &CudaPreprocessParams,
+            dest: *mut c_void,
+            slot_bytes: usize,
+        ) -> bool {
+            let n = images.len();
+            let tensor_bytes = match n.checked_mul(slot_bytes) {
+                Some(v) => v,
+                None => return false,
+            };
+            plans.common.clear();
+            plans.geoms.clear();
+            plans.classify.clear();
+            plans.common.reserve(n);
             let mut src_total = 0usize;
             for img in images {
-                let ch = img.color.channels();
+                if !geom::color_fallback_allowed(img.color, params.dst_color) {
+                    return false;
+                }
+                if img.width == 0 || img.height == 0 {
+                    return false;
+                }
                 let bytes = match (img.width as usize)
                     .checked_mul(img.height as usize)
-                    .and_then(|v| v.checked_mul(ch))
+                    .and_then(|v| v.checked_mul(img.color.channels()))
                 {
-                    Some(v) => v,
-                    None => return false,
+                    Some(v) if v == img.pixels.len() => v,
+                    _ => return false,
                 };
                 // Keep each uploaded image 16-byte aligned inside the shared source buffer.
                 let src_off = match src_total.checked_add(15) {
                     Some(v) => v & !15,
                     None => return false,
                 };
-                common.push(CommonPlan { src_off, src_bytes: bytes });
+                plans.common.push(CommonPlan { src_off, src_bytes: bytes });
                 src_total = match src_off.checked_add(bytes) {
                     Some(v) => v,
                     None => return false,
                 };
             }
 
-            let mut geoms: Vec<geom::LetterboxGeom> = Vec::new();
-            let mut classify: Vec<ClassifyPlan> = Vec::new();
             let mut plan_data: Vec<i64> = Vec::new();
             let mut inter_total = 0usize;
 
@@ -486,7 +511,7 @@ mod win {
                             None => return false,
                         };
                     }
-                    classify.push(ClassifyPlan {
+                    plans.classify.push(ClassifyPlan {
                         dst_w_resized: dw,
                         dst_h_resized: dh,
                         left,
@@ -499,9 +524,11 @@ mod win {
                     });
                 }
             } else {
-                geoms.reserve_exact(n);
+                plans.geoms.reserve_exact(n);
                 for img in images {
-                    geoms.push(geom::letterbox_geom(img.width, img.height, params.target_w, params.target_h));
+                    plans
+                        .geoms
+                        .push(geom::letterbox_geom(img.width, img.height, params.target_w, params.target_h));
                 }
             }
             let plan_bytes = match plan_data.len().checked_mul(8) {
@@ -541,15 +568,15 @@ mod win {
             }
 
             let stream = self.stream.raw();
-            if let Err(e) = self.upload(&common, images, &plan_data, plan_bytes, stream) {
+            if let Err(e) = self.upload(&plans.common, images, &plan_data, plan_bytes, stream) {
                 return self.fail(e);
             }
 
             let dest = dest as u64;
             let launch = if params.task == Task::Classification {
-                self.launch_classification(&classify, &common, images, params, dest, slot_bytes, stream)
+                self.launch_classification(&plans.classify, &plans.common, images, params, dest, slot_bytes, stream)
             } else {
-                self.launch_letterbox(&geoms, &common, images, params, dest, slot_bytes, stream)
+                self.launch_letterbox(&plans.geoms, &plans.common, images, params, dest, slot_bytes, stream)
             };
             if let Err(e) = launch {
                 return self.fail(e);
