@@ -207,7 +207,7 @@ fn decode_permit(bytes: usize) -> Result<crate::alloc::BudgetPermit, ImgError> {
 }
 
 fn alloc_zeroed(bytes: usize) -> Result<Vec<u8>, ImgError> {
-    crate::alloc::zeroed(bytes).map_err(|_| ImgError::TooLarge("out of memory allocating image buffer".into()))
+    crate::alloc::zeroed_bytes(bytes).ok_or_else(|| ImgError::TooLarge("out of memory allocating image buffer".into()))
 }
 
 /// Allocate a zero-filled image buffer while holding a decode-budget reservation for it.
