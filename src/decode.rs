@@ -680,8 +680,7 @@ fn decode_classification_typed<E: Sample>(
     let row_start = batch_index * nc;
     let row = &data[row_start..row_start + nc];
     let label = |i: usize| ctx.pd.labels.get(i).cloned().unwrap_or_default();
-    let mut scores: Vec<ClassScore> = Vec::new();
-    match ctx.params.conf_threshold {
+    let scores: Vec<ClassScore> = match ctx.params.conf_threshold {
         None => {
             // top-1, tie -> smaller class_id, non-finite scores never win
             let mut best = f32::NEG_INFINITY;
@@ -699,25 +698,37 @@ fn decode_classification_typed<E: Sample>(
                 }
             }
             if any {
+                let mut scores: Vec<ClassScore> = crate::alloc::with_capacity(1).map_err(|_| oom())?;
                 scores.push(ClassScore { class_id: best_i as i32, label: label(best_i), score: best });
+                scores
+            } else {
+                Vec::new()
             }
         }
         Some(t) => {
             let t = t as f32;
-            let mut items: Vec<(usize, f32)> = row
+            // Build the final score list directly with an exact fallible reservation instead of
+            // collecting an intermediate `(class_id, score)` vector and growing `scores` by push.
+            let passing = row
                 .iter()
-                .enumerate()
-                .filter_map(|(i, &raw)| {
+                .filter(|&&raw| {
                     let s = raw.to_f32();
-                    (s.is_finite() && s > t).then_some((i, s))
+                    s.is_finite() && s > t
                 })
-                .collect();
-            items.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            for (i, s) in items {
-                scores.push(ClassScore { class_id: i as i32, label: label(i), score: s });
+                .count();
+            let mut scores: Vec<ClassScore> = crate::alloc::with_capacity(passing).map_err(|_| oom())?;
+            for (i, &raw) in row.iter().enumerate() {
+                let s = raw.to_f32();
+                if s.is_finite() && s > t {
+                    scores.push(ClassScore { class_id: i as i32, label: label(i), score: s });
+                }
             }
+            // score desc, class_id asc; class ids are unique, so the unstable sort keeps the
+            // exact order of the former stable sort without a temporary merge buffer.
+            scores.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then(a.class_id.cmp(&b.class_id)));
+            scores
         }
-    }
+    };
     Ok(ItemOutput { detections: vec![], scores })
 }
 
@@ -731,19 +742,17 @@ fn decode_detection(
     let nc = ctx.pd.labels.len();
     let cands = decode_boxes(ctx, data, shape, batch_index, nc, 0)?;
     let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, false)?;
-    let detections = keep
-        .iter()
-        .map(|&i| {
-            let c = &cands[i];
-            Detection {
-                class_id: c.class_id as i32,
-                label: ctx.pd.labels[c.class_id].clone(),
-                score: c.score,
-                bbox: Some(c.bbox),
-                ..Default::default()
-            }
-        })
-        .collect();
+    let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
+    for &i in &keep {
+        let c = &cands[i];
+        detections.push(Detection {
+            class_id: c.class_id as i32,
+            label: ctx.pd.labels[c.class_id].clone(),
+            score: c.score,
+            bbox: Some(c.bbox),
+            ..Default::default()
+        });
+    }
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
@@ -834,23 +843,21 @@ fn decode_obb_typed<E: Sample>(
     })?;
     cands.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.anchor.cmp(&b.anchor)));
     let keep = try_nms(&cands, ctx.params.iou_threshold as f32, ctx.params.max_det, ctx.params.agnostic_nms, true)?;
-    let detections = keep
-        .iter()
-        .filter_map(|&i| {
-            let c = &cands[i];
-            let q = c.quad?;
-            Some(Detection {
-                class_id: c.class_id as i32,
-                label: ctx.pd.labels[c.class_id].clone(),
-                score: c.score,
-                quad: Some([
-                    q[0].0 as f32, q[0].1 as f32, q[1].0 as f32, q[1].1 as f32, q[2].0 as f32, q[2].1 as f32,
-                    q[3].0 as f32, q[3].1 as f32,
-                ]),
-                ..Default::default()
-            })
-        })
-        .collect();
+    let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
+    for &i in &keep {
+        let c = &cands[i];
+        let Some(q) = c.quad else { continue };
+        detections.push(Detection {
+            class_id: c.class_id as i32,
+            label: ctx.pd.labels[c.class_id].clone(),
+            score: c.score,
+            quad: Some([
+                q[0].0 as f32, q[0].1 as f32, q[1].0 as f32, q[1].1 as f32, q[2].0 as f32, q[2].1 as f32,
+                q[3].0 as f32, q[3].1 as f32,
+            ]),
+            ..Default::default()
+        });
+    }
     Ok(ItemOutput { detections, scores: vec![] })
 }
 
@@ -867,8 +874,8 @@ fn decode_pose(ctx: &DecodeCtx<'_>, outs: &[OutputRef<'_, '_>], batch_index: usi
     let a = shape[2];
     let base = batch_index * c * a;
     let detections = match data {
-        TensorData::F32(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep),
-        TensorData::F16(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep),
+        TensorData::F32(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep)?,
+        TensorData::F16(d) => pose_detections(ctx, d.as_ref(), base, a, nc, nk, &cands, &keep)?,
     };
     Ok(ItemOutput { detections, scores: vec![] })
 }
@@ -883,35 +890,35 @@ fn pose_detections<E: Sample>(
     nk: usize,
     cands: &[Cand],
     keep: &[usize],
-) -> Vec<Detection> {
+) -> CResult<Vec<Detection>> {
     let at = |ch: usize, anchor: usize| data[base + ch * a + anchor].to_f32();
-    keep.iter()
-        .map(|&i| {
-            let c0 = &cands[i];
-            let mut kpts = Vec::with_capacity(nk);
-            for k in 0..nk {
-                let kx = at(4 + nc + 3 * k, c0.anchor);
-                let ky = at(4 + nc + 3 * k + 1, c0.anchor);
-                let kv = at(4 + nc + 3 * k + 2, c0.anchor);
-                // non-finite coordinates make the keypoint invisible; non-finite visibility -> 0
-                let (x, y, visibility) = if kx.is_finite() && ky.is_finite() {
-                    let (x, y) = scale_xy(kx, ky, ctx.ow, ctx.oh, &ctx.geom);
-                    (x, y, if kv.is_finite() { kv } else { 0.0 })
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-                kpts.push(Kpt { name: ctx.pd.keypoint_names[k].clone(), x, y, visibility });
-            }
-            Detection {
-                class_id: c0.class_id as i32,
-                label: ctx.pd.labels[c0.class_id].clone(),
-                score: c0.score,
-                bbox: Some(c0.bbox),
-                keypoints: kpts,
-                ..Default::default()
-            }
-        })
-        .collect()
+    let mut detections = crate::alloc::with_capacity(keep.len()).map_err(|_| oom())?;
+    for &i in keep {
+        let c0 = &cands[i];
+        let mut kpts = crate::alloc::with_capacity(nk).map_err(|_| oom())?;
+        for k in 0..nk {
+            let kx = at(4 + nc + 3 * k, c0.anchor);
+            let ky = at(4 + nc + 3 * k + 1, c0.anchor);
+            let kv = at(4 + nc + 3 * k + 2, c0.anchor);
+            // non-finite coordinates make the keypoint invisible; non-finite visibility -> 0
+            let (x, y, visibility) = if kx.is_finite() && ky.is_finite() {
+                let (x, y) = scale_xy(kx, ky, ctx.ow, ctx.oh, &ctx.geom);
+                (x, y, if kv.is_finite() { kv } else { 0.0 })
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            kpts.push(Kpt { name: ctx.pd.keypoint_names[k].clone(), x, y, visibility });
+        }
+        detections.push(Detection {
+            class_id: c0.class_id as i32,
+            label: ctx.pd.labels[c0.class_id].clone(),
+            score: c0.score,
+            bbox: Some(c0.bbox),
+            keypoints: kpts,
+            ..Default::default()
+        });
+    }
+    Ok(detections)
 }
 
 type BilinearSample = (usize, usize, f32, f32);
