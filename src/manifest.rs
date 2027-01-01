@@ -649,50 +649,54 @@ pub struct ParamDecl {
     pub infer_passable: bool,
 }
 
-pub fn param_decl_list(task: Task) -> Vec<ParamDecl> {
+static CLASSIFICATION_DECLS: [ParamDecl; 1] = [ParamDecl {
+    name: "conf_threshold",
+    kind: ParamKind::Number,
+    default: None,
+    overridable: false,
+    infer_passable: true,
+}];
+
+static DETECTION_DECLS: [ParamDecl; 4] = [
+    ParamDecl {
+        name: "conf_threshold",
+        kind: ParamKind::Number,
+        default: Some(ParamValue::Number(0.25)),
+        overridable: true,
+        infer_passable: true,
+    },
+    ParamDecl {
+        name: "iou_threshold",
+        kind: ParamKind::Number,
+        default: Some(ParamValue::Number(0.5)),
+        overridable: true,
+        infer_passable: true,
+    },
+    ParamDecl {
+        name: "max_det",
+        kind: ParamKind::Integer,
+        default: Some(ParamValue::Integer(1000)),
+        overridable: true,
+        infer_passable: true,
+    },
+    ParamDecl {
+        name: "agnostic_nms",
+        kind: ParamKind::Bool,
+        default: Some(ParamValue::Bool(false)),
+        overridable: true,
+        infer_passable: true,
+    },
+];
+
+pub fn param_decl_list(task: Task) -> &'static [ParamDecl] {
     match task {
-        Task::Classification => vec![ParamDecl {
-            name: "conf_threshold",
-            kind: ParamKind::Number,
-            default: None,
-            overridable: false,
-            infer_passable: true,
-        }],
-        _ => vec![
-            ParamDecl {
-                name: "conf_threshold",
-                kind: ParamKind::Number,
-                default: Some(ParamValue::Number(0.25)),
-                overridable: true,
-                infer_passable: true,
-            },
-            ParamDecl {
-                name: "iou_threshold",
-                kind: ParamKind::Number,
-                default: Some(ParamValue::Number(0.5)),
-                overridable: true,
-                infer_passable: true,
-            },
-            ParamDecl {
-                name: "max_det",
-                kind: ParamKind::Integer,
-                default: Some(ParamValue::Integer(1000)),
-                overridable: true,
-                infer_passable: true,
-            },
-            ParamDecl {
-                name: "agnostic_nms",
-                kind: ParamKind::Bool,
-                default: Some(ParamValue::Bool(false)),
-                overridable: true,
-                infer_passable: true,
-            },
-        ],
+        Task::Classification => &CLASSIFICATION_DECLS,
+        _ => &DETECTION_DECLS,
     }
 }
 
-pub fn param_decl(task: Task, name: &str) -> Option<ParamDecl> {
-    param_decl_list(task).into_iter().find(|d| d.name == name)
+pub fn param_decl(task: Task, name: &str) -> Option<&'static ParamDecl> {
+    param_decl_list(task).iter().find(|d| d.name == name)
 }
 
 pub fn check_param(d: &ParamDecl, v: &ParamValue) -> Result<(), String> {
@@ -1034,8 +1038,8 @@ pub fn validate_profile(shell: &Shell, task: Task) -> CResult<Manifest> {
     // inference.params overrides
     let mut effective: BTreeMap<String, ParamValue> = BTreeMap::new();
     for d in param_decl_list(task) {
-        if let Some(def) = d.default {
-            effective.insert(d.name.to_string(), def);
+        if let Some(def) = &d.default {
+            effective.insert(d.name.to_string(), def.clone());
         }
     }
     let mut explicit: BTreeMap<String, ParamValue> = BTreeMap::new();
@@ -1048,7 +1052,7 @@ pub fn validate_profile(shell: &Shell, task: Task) -> CResult<Manifest> {
             if !d.overridable {
                 return Err(CErr::package(&path, format!("parameter `{k}` cannot be overridden in package")));
             }
-            let pv = check_param_json(&d, v).map_err(|e| CErr::package(&path, e))?;
+            let pv = check_param_json(d, v).map_err(|e| CErr::package(&path, e))?;
             explicit.insert(k.clone(), pv.clone());
             effective.insert(k.clone(), pv);
         }
