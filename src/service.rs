@@ -943,7 +943,7 @@ impl InferenceService for DlService {
         let writer_tx = tx.clone();
         let writer_engine = engine.clone();
         let writer_cancel = cancel.clone();
-        let writer = tokio::spawn(async move {
+        tokio::spawn(async move {
             let shutdown = async {
                 shutdown_signal(&writer_engine).await;
                 if let Some(deadline) = writer_engine.shutdown_deadline() {
@@ -1141,9 +1141,6 @@ impl InferenceService for DlService {
             drop(reader_done);
         };
         tokio::spawn(reader);
-        tokio::spawn(async move {
-            let _ = writer.await;
-        });
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
         Ok(Response::new(Box::pin(stream)))
     }
@@ -1296,7 +1293,6 @@ impl InferenceService for DlService {
             }
             let rid = explicit_rid.clone().unwrap_or_else(engine::new_request_id);
             c.accepted.push(rid.clone());
-            c.accepted_set.insert(rid.clone());
             c.first_accept.insert(
                 rid.clone(),
                 engine::AcceptResponse { collection_id: collection_id.clone(), request_id: rid.clone() },
