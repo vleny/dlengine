@@ -282,6 +282,20 @@ dlengine doctor --json --model /path/model.vlenym
 - 默认文本输出：每项一行 `[status] name: detail`，非 `ok` 时附 `advice:`，末尾输出 `summary: N ok, N warn, N fail`。
 - 退出码：0 无失败项（允许有警告，例如无 CUDA 设备）；1 存在失败项（参数/环境变量非法、ORT 无法加载、端点路径非法、单例锁被占用、模型包校验失败等）；2 参数错误。
 
+**Deps 子命令**（运行时依赖源链接）：纯静态离线输出各运行时依赖的官方下载链接、版本要求、SHA-256（固定直链项）、所需文件、放置位置与环境变量，供用户自行下载或供其他软件作为辅助下载功能集成；不联网、不加载 ONNX Runtime、不探测本机缺失状态（缺失由 `doctor` 报告）。
+
+```bash
+dlengine deps
+dlengine deps --json
+```
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `--json` | 关 | 输出 JSON：`onnx_runtime_version`、`openvino_ep_version`、`tensorrt_version` 与 `dependencies[]`（`id`、`name`、`platform`、`variants`、`required`、`fallback`、`provider` = `bundled`/`host`、`version`、`url`、`pinned`、`sha256`、`files`、`install`、`env`） |
+
+- 条目覆盖 ONNX Runtime（CUDA 13/12 GPU 包、Windows/Linux CPU 包）、OpenVINO EP 插件、NVIDIA 驱动、CUDA Toolkit、cuDNN、TensorRT 与 VC++ 143 运行库；`variants` 取值 `cuda13`/`cuda12`/`tensorrt`/`openvino`/`all`，`required=false` 的条目缺失时按 `fallback` 回退。
+- 默认文本输出逐项列出 `id [platform | variants | required/optional | bundled/host] name` 及 `version`、`url`、`sha256`、`files`、`install`、`env`；退出码恒为 0（仅写 stdout 失败时为 1）。
+
 **Status 子命令**（查询运行中引擎状态）：读取端点描述符（路径规则与 server 一致：`--endpoint PATH` > `DEPLOY_CONFIG_PATH` > `VLENY_ENDPOINT_PATH` > 平台默认），通过明文 TCP 调用 `GetSystemInfo` 并输出引擎版本、协议版本、后端、设备、显存总量/已用、`supported_precisions` 以及各模型状态（含 `precision`）。只读查询，不新增 RPC、不监听端口、不改动端点文件。
 
 ```bash
@@ -410,7 +424,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 
 | 码 | 场景 |
 |---|---|
-| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过；`doctor` 无失败项；`status` 查询成功；`pack` 打包成功 |
+| 0 | `--help`/`--version`；server Ctrl-C / SIGTERM 优雅退出（删除端点文件）；`predict` 成功；`inspect` 校验通过；`doctor` 无失败项；`deps` 输出成功；`status` 查询成功；`pack` 打包成功 |
 | 2 | 参数/设备非法（clap 解析错误、`--listen`/`--port` 取值非法）；端点路径非绝对路径（server 与 `status` 均适用，stderr `dlengine: ...`） |
 | 1 | `predict` 的模型/图像/推理错误；`inspect` 校验失败；`doctor` 发现失败项；`status` 端点缺失/连接或 RPC 失败；`pack` 校验或写入失败；绑定失败 `cannot bind ...`；非回环拒绝 `refusing to listen on non-loopback address ...`；端点发布失败；单实例锁被占用；服务错误 |
 
@@ -477,7 +491,7 @@ dlengine pack /path/model.onnx --manifest /path/manifest.json -o /path/model.vle
 {"timestamp":"2026-01-01T00:00:00.000000Z","level":"INFO","fields":{"message":"inference completed for model `det` (request `req-1`): total_ns=41234567 wait_ns=0 preprocess_ns=1200000 infer_ns=39500000 postprocess_ns=534567","model_id":"det","request_id":"req-1","outcome":"ok","wait_ns":0,"preprocess_ns":1200000,"infer_ns":39500000,"postprocess_ns":534567,"total_ns":41234567},"target":"dlengine::inference"}
 ```
 
-- 子命令（`predict`、`inspect`、`doctor`、`status`、`pack`）与 exit 2 参数/端点路径错误仍使用纯文本 stderr 输出；`predict` 不初始化日志订阅器，引擎内部日志不输出到 stderr。server 启动时初始化订阅器，重复调用不会 panic；库函数在未安装订阅器时不输出也不 panic。
+- 子命令（`predict`、`inspect`、`doctor`、`deps`、`status`、`pack`）与 exit 2 参数/端点路径错误仍使用纯文本 stderr 输出；`predict` 不初始化日志订阅器，引擎内部日志不输出到 stderr。server 启动时初始化订阅器，重复调用不会 panic；库函数在未安装订阅器时不输出也不 panic。
 
 ## 部署（Windows）
 

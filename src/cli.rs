@@ -61,6 +61,8 @@ pub enum Command {
     Inspect(InspectArgs),
     /// Check the local environment (env vars, ONNX Runtime, CUDA, endpoint, locks) before startup
     Doctor(DoctorArgs),
+    /// Print official download links for runtime dependencies (offline, static data)
+    Deps(DepsArgs),
     /// Query a running engine's status via GetSystemInfo
     Status(StatusArgs),
     /// Pack a local ONNX model into a .vlenym package, presetting manifest fields from ONNX
@@ -168,6 +170,13 @@ pub struct DoctorArgs {
     /// Also validate this local .vlenym model package (same checks as `dlengine inspect`).
     #[arg(short, long, value_name = "PATH")]
     pub model: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DepsArgs {
+    /// Output structured JSON instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 fn parse_device(s: &str) -> Result<DeviceRequest, String> {

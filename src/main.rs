@@ -217,6 +217,7 @@ fn main() {
         Some(Command::Predict(args)) => std::process::exit(cli::run_predict(args)),
         Some(Command::Inspect(args)) => std::process::exit(dlengine::inspect::run(args)),
         Some(Command::Doctor(args)) => std::process::exit(dlengine::doctor::run(args)),
+        Some(Command::Deps(args)) => std::process::exit(dlengine::deps::run(args)),
         Some(Command::Status(args)) => std::process::exit(dlengine::status::run_status(args)),
         Some(Command::Pack(args)) => std::process::exit(dlengine::pack::run(args.as_ref())),
         None => {}
