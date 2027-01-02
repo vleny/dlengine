@@ -2,6 +2,7 @@ pub mod alloc;
 pub mod cli;
 pub mod decode;
 mod cuda_preprocess;
+pub mod deps;
 pub mod doctor;
 pub mod endpoint;
 pub mod engine;
